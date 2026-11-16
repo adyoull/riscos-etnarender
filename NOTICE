@@ -1,0 +1,80 @@
+EtnaRender - the i.MX6's GPU (Vivante GC) for RISC OS
+
+Copyright (c) 2026 Andrew Youll
+
+This program is free software; you can redistribute it and/or modify it
+under the terms of version 2 of the GNU General Public License as
+published by the Free Software Foundation (SPDX: GPL-2.0-only). Its text
+is in LICENSE.
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+more details.
+
+(V3DRender, its sister for the Raspberry Pi 4, is GPL-2.0-or-later,
+because Linux's v3d driver is. Linux's etnaviv driver is GPL-2.0, version
+2 only, and so is this.)
+
+
+Material from other projects
+============================
+
+1. The Linux kernel's etnaviv driver (drivers/gpu/drm/etnaviv; the tree
+   at commit 141b164bbe18, 16 November 2026, 7.4-rc4): GPL-2.0,
+   Copyright (C) 2014-2018 Etnaviv Project.
+   - core/etna_hw.c: its first part is etnaviv_gpu.c's
+     etnaviv_gpu_get_param, etnaviv_is_model_rev, etnaviv_hw_specs,
+     etnaviv_hw_identify, etnaviv_gpu_load_clock,
+     etnaviv_gpu_update_clock, etnaviv_hw_reset, etnaviv_gpu_enable_mlcg,
+     etnaviv_gpu_start_fe, etnaviv_gpu_setup_pulse_eater and
+     etnaviv_gpu_hw_init, with Linux's text. Changed: no HWDB lookup, no
+     clock framework calls, no security mode, the reset loop counted
+     rather than timed, messages to the platform's log. The rest of the
+     file follows etnaviv_gpu_init, irq_handler, etnaviv_gpu_recover_hang,
+     etnaviv_gpu_hw_suspend and etnaviv_sched.c's
+     etnaviv_sched_timedout_job.
+   - core/etna_buffer.c is etnaviv_buffer.c and etnaviv_buffer.h's
+     command macros, with Linux's text. Left out: debug dumps, sync
+     points, MMU version 2, the PPU flop reset.
+   - core/etna_cmd.c is etnaviv_cmd_parser.c, with Linux's text.
+   - core/etna_mmu.c follows etnaviv_iommu.c, etnaviv_mmu.c and
+     etnaviv_cmdbuf.c.
+   - core/etna_gem.c, core/etna_submit.c and core/etna_ioctl.c follow
+     etnaviv_gem.c, etnaviv_gem_submit.c, etnaviv_drv.c and
+     etnaviv_sched.c.
+   - core/etna.h has Linux's struct etnaviv_chip_identity, enum
+     etnaviv_gpu_state and struct etnaviv_cmdbuf.
+
+2. The etnaviv project's register headers, generated from its rnndb
+   database: MIT licence, Copyright (C) 2012-2024 Wladimir J. van der
+   Laan, Christian Gmeiner, Lucas Stach, Russell King and others (each
+   file carries the notice). core/linux/common.xml.h, state.xml.h,
+   state_hi.xml.h, state_blt.xml.h and cmdstream.xml.h are Linux's
+   copies, unchanged; core/linux/state_3d.xml.h is Linux's, unchanged
+   (GPL-2.0 there).
+   kit/src/mesa/rs_states.h is the resolve engine's part of Mesa
+   26.1.6's src/etnaviv/hw/state_3d.xml.h (MIT, the same authors, to
+   2026), with its notice.
+
+3. Linux's etnaviv request interface (include/uapi/drm/etnaviv_drm.h):
+   GPL-2.0 WITH Linux-syscall-note, Copyright (C) 2015 Etnaviv Project.
+   include/drm/etnaviv_drm.h is that file, unchanged (and identical to
+   the copy in Mesa 26.1.6's include/drm-uapi).
+
+4. Linux's i.MX6 support, for the facts in riscos/plat_imx6.c (register
+   addresses, bits and the order of the power-up; no text is taken):
+   drivers/pmdomain/imx/gpc.c (GPL-2.0+, Copyright 2015-2017
+   Pengutronix, Lucas Stach; 2011-2013 Freescale Semiconductor),
+   drivers/regulator/anatop-regulator.c, drivers/clk/imx/clk-imx6q.c
+   and arch/arm/boot/dts/nxp/imx/imx6qdl.dtsi.
+
+5. Mesa 26.1.6's etnaviv driver (MIT), for what the kit's clear sends:
+   src/gallium/drivers/etnaviv/etnaviv_rs.c (etna_rs_gen_clear_cmd,
+   etna_compile_rs_state, etna_submit_rs_state). No text is taken.
+
+6. The module framework in common/ and test/riscos/emu.py: MIT licence,
+   Copyright (c) 2026 Andrew Youll (from the RISC OS on Linux test bed
+   and riscos-mesa-v3d, by way of V3DRender). tools/mkkit.py and
+   riscos/stdint.h are V3DRender's (GPL-2.0-or-later, Copyright (c) 2026
+   Andrew Youll), used here under version 2.

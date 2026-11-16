@@ -1,0 +1,66 @@
+# What only an i.MX6 can settle
+
+EtnaRender 0.01 was written without the hardware. The GPU core's own
+behaviour is taken from Linux's driver, which runs on these machines
+every day; what follows is everything that rests on something else.
+Test kit 1 is ordered so that each test settles some of these.
+
+## About RISC OS on the i.MX6
+
+1. **The machine's name.** The module starts only if OS_ReadSysInfo 9,7
+   gives a name with "mx6", "i.mx" or "wandboard" in it (any case). What
+   the i.MX6 ROM really answers isn't known. If it is something else,
+   the module refuses (safely); `Force` skips the test. The kit's Check
+   writes the name to Results before anything else. *Settled by: Check's
+   first line.*
+2. **The interrupt's device number.** The 3D core's interrupt is the
+   GIC's number 41 (SPI 9). The module takes RISC OS's device number on
+   this HAL to be the same. If the HAL numbers them otherwise, the
+   first job never reports back. `IRQ <n>` and `EtnaRender$IRQ` set it.
+   *Settled by: test 4.*
+3. **HAL_IRQClear** is called from the handler, as on the Pi's GIC.
+   Assumed right for the i.MX6's HAL too. *Test 4, and no "interrupts
+   with nothing to do" piling up.*
+4. **What the HAL has done to the GPU's power and clock.** Unknown.
+   The module does what Linux does at every start (supply on if off,
+   power-up request, clock on), which is safe after U-Boot whatever
+   state that left; whether RISC OS's HAL leaves anything that makes it
+   unsafe isn't known. `*EtnaPower` shows the registers before and
+   after. *Settled by: tests 1 and 2 (the core answers with its
+   identity).*
+5. **The supply's voltage.** If the PU supply is off, it is set to the
+   SoC supply's target (Linux's device trees keep the two equal). A
+   board whose PU rail is fed otherwise (the LDO bypassed, an external
+   regulator) will have a non-zero target already and is left alone.
+6. **Mapping the registers**: OS_Memory 13 on &00130000, &020C4000,
+   &020C8000, &020DC000. Assumed to work as on other machines.
+7. **The delay loop** (`plat_udelay`): 500 turns a microsecond, meant
+   to be longer than asked on any Cortex-A9. Only "at least" matters.
+8. **Wait-for-interrupt** in waits. `NoWFI` avoids it.
+9. **Memory**: physical memory pools, contiguous memory from OS_Memory
+   12, pages not cached but bufferable: the same RISC OS calls as
+   V3DRender uses on the Pi 4, not yet used on an i.MX6.
+
+## About the GPU
+
+10. **The simulated core's identity values** (features &E0296CAD and so
+    on) are the etnaviv project's records for a GC2000 revision 5108,
+    from memory, not read from a chip. The driver doesn't depend on
+    them: it reads the real ones. Check prints them. *Test 2.*
+11. **A bare clear.** Test 6 sends exactly the states Mesa sends for a
+    clear by the resolve engine, but on a GPU nothing else has set up,
+    where Mesa would have loaded its whole starting state first.
+    Whether the engine needs any of that isn't known. If test 4 passes
+    and test 6 hangs or draws wrongly, that is the first suspect, not
+    the driver's MMU. *Test 6; Results shows which rows changed.*
+12. **A stall that hangs.** HangTest's stream is a STALL with no
+    semaphore sent. On the simulated GPU that stops the front end for
+    ever. If the real one carries on, HangTest reports "no timeout",
+    and another way to hang it is needed.
+13. **The i.MX6 QuadPlus** (GC3000 by another name). The model is
+    recognised as Linux does; if its MMU is version 2 the module says
+    so and refuses. Not known which it is.
+14. **Every buffer is uncached for the CPU.** Right, but slow to read
+    back (V3DRender began the same way). Cached buffers need the
+    Cortex-A9's outer cache (the i.MX6's L2) handled, which wants
+    hardware to test on.
