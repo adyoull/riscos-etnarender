@@ -1,0 +1,335 @@
+/* etna.h: the Vivante GC driver's core, shared by the RISC OS module and
+   the host test.
+
+   The core follows Linux's etnaviv driver (drivers/gpu/drm/etnaviv): the
+   same hardware sequences (identify, reset, clock gating, MMU version 1,
+   the front end's wait/link ring, events, hang recovery), the same
+   request interface (etnaviv_drm.h, unchanged) and the same checks on
+   what programs send (the command stream validator, relocations). What
+   Linux gets from its kernel (the GPU scheduler, fences, GEM, shmem
+   pages, the DMA allocator) is written here in a small fixed-size form,
+   for a machine with one CPU core in use and no threads:
+
+   - The GPU's front end (FE) reads one endless command stream: the
+     driver's ring buffer, which links out to each submitted stream and
+     back, and ends in a WAIT/LINK pair that the FE loops on until the
+     driver replaces the WAIT with a LINK to more work (etna_buffer.c is
+     Linux's etnaviv_buffer.c). So there is one queue, and jobs finish in
+     the order they were submitted.
+   - A fence is the job's number (from 1). It is done when the count of
+     completed jobs has reached it.
+   - Each job ends with an "event" load state; the GPU raises that
+     event's bit in its interrupt register, and the handler marks the job
+     done.
+   - Buffers (BOs) are pages in one memory area that the CPU and the GPU
+     see at the same offset: a BO's GPU address is &80000000 plus its
+     offset in the area (MMU version 1 maps 2 GB from &80000000 with one
+     flat page table). Freeing waits for the GPU (a BO is held by the
+     jobs that use it).
+   - Command streams are copied into the driver's own command memory,
+     which the GPU reaches through its "linear window" (physical address
+     minus the memory base), as Linux does on MMU version 1.
+   - Work that can't be done with interrupts off (freeing memory,
+     resetting a hung GPU) is done at the next call into the driver
+     ("etna_service").
+
+   Hardware access goes through the platform's etna_rd/etna_wr
+   (etna_plat.h).
+
+   SPDX-License-Identifier: GPL-2.0-only
+   Copyright (C) 2014-2018 Etnaviv Project (the Linux driver this follows)
+   Copyright (c) 2026 Andrew Youll */
+#ifndef ETNA_H
+#define ETNA_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "drm/drm.h"
+#include "drm/etnaviv_drm.h"
+
+void *memset (void *d, int c, size_t n);
+void *memcpy (void *d, const void *s, size_t n);
+
+/* Linux's types and helpers, for the code and headers taken from it */
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define BIT(n) (1u << (n))
+#define ALIGN(x, a) (((x) + ((a) - 1)) & ~((u32) (a) - 1))
+#define ALIGN_DOWN(x, a) ((x) & ~((u32) (a) - 1))
+#define SZ_4K 0x1000u
+#define SZ_128K 0x20000u
+#define SZ_256K 0x40000u
+#define SZ_2M 0x200000u
+#define SZ_128M 0x08000000u
+#define SZ_2G 0x80000000u
+
+#include "linux/common.xml.h"
+#include "linux/state.xml.h"
+#include "linux/state_hi.xml.h"
+#include "linux/state_3d.xml.h"
+#include "linux/state_blt.xml.h"
+#include "linux/cmdstream.xml.h"
+
+#define ETNA_PAGE 4096u
+
+/* MMU version 1 (Linux's etnaviv_iommu.c) */
+#define PT_SIZE SZ_2M
+#define PT_ENTRIES (PT_SIZE / sizeof (u32))
+#define GPU_MEM_START 0x80000000u
+
+/* the command memory (Linux's etnaviv_cmdbuf.c) */
+#define SUBALLOC_SIZE SZ_256K
+#define SUBALLOC_GRANULE SZ_4K
+#define SUBALLOC_GRANULES (SUBALLOC_SIZE / SUBALLOC_GRANULE)
+
+/* Sizes (fixed tables: nothing is allocated with interrupts off) */
+#define ETNA_MAX_FILES 32
+#define ETNA_MAX_HANDLES 4096		/* per file */
+#define ETNA_MAX_BOS 4096
+#define ETNA_MAX_JOBS 64
+#define ETNA_NR_EVENTS 30		/* as Linux: the interrupt's low 30 bits */
+#define ETNA_MAX_STREAM SZ_128K		/* as Linux's limits on a submit */
+#define ETNA_TIMEOUT_CS 50		/* as Linux's 500 ms */
+/* Linux lets a job whose front end keeps moving run for ever. As
+   V3DRender does, a job on the GPU this long is reset whatever it is
+   doing. */
+#define ETNA_HARD_TIMEOUT_CS 500
+#define ETNA_SPACE_TIMEOUT_CS 1000	/* as Linux's 10 s wait for command memory */
+
+/* Linux's struct etnaviv_chip_identity */
+struct etnaviv_chip_identity
+{
+  u32 model, revision, product_id, customer_id, eco_id;
+  u32 features;
+  u32 minor_features0, minor_features1, minor_features2, minor_features3;
+  u32 minor_features4, minor_features5, minor_features6, minor_features7;
+  u32 minor_features8, minor_features9, minor_features10, minor_features11;
+  u32 stream_count, register_max, thread_count, shader_core_count;
+  u32 nn_core_count, vertex_cache_size, vertex_output_buffer_size;
+  u32 pixel_pipes, instruction_count, num_constants, buffer_size;
+  u8 varyings_count;
+};
+
+enum etnaviv_gpu_state
+{
+  ETNA_GPU_STATE_UNKNOWN = 0,
+  ETNA_GPU_STATE_IDENTIFIED,
+  ETNA_GPU_STATE_RESET,
+  ETNA_GPU_STATE_INITIALIZED,
+  ETNA_GPU_STATE_RUNNING,
+  ETNA_GPU_STATE_FAULT,
+};
+
+/* Linux's struct etnaviv_cmdbuf: a piece of the command memory */
+struct etnaviv_cmdbuf
+{
+  u32 *vaddr;				/* the CPU's address */
+  u32 suballoc_offset;			/* offset in the command memory */
+  u32 size;				/* bytes */
+  u32 user_size;			/* bytes written */
+  u8 allocated;
+};
+
+struct etna_job
+{
+  struct etna_job *next;
+  uint32_t seq;				/* its fence */
+  int8_t event;				/* -1: none (not on the GPU) */
+  volatile uint8_t done;		/* set by the interrupt handler */
+  uint8_t failed, guilty;
+  uint8_t exec_state;
+  int16_t file;
+  uint32_t first_cs;			/* when it became the oldest job */
+  struct etnaviv_cmdbuf cmdbuf;
+  uint16_t *bos;			/* BOs held (references), nbos of them */
+  uint32_t nbos;
+};
+
+struct etna_bo
+{
+  uint32_t first, npages;		/* pages in the area */
+  uint32_t refs;			/* handles + jobs */
+  uint32_t last_seq;			/* the last job to use it */
+  uint32_t last_write_seq;		/* the last job to write it */
+  uint32_t flags;			/* ETNA_BO_x, as asked */
+  uint8_t used;
+  int16_t file;
+};
+
+struct etna_file
+{
+  int used;
+  uint32_t owner;			/* the platform's: a Wimp task, say */
+  uint16_t *handles;			/* handle (from 1) -> BO */
+  uint32_t jobs, resets;		/* jobs finished; resets its jobs caused */
+};
+
+/* What the GPU was doing when a job was found hung, read just before
+   the reset (Linux's etnaviv_core_dump keeps much more). */
+struct etna_hang
+{
+  uint32_t seq;				/* the job (0: none yet) */
+  uint32_t dma_address, dma_low, dma_high, dma_state, dma_status;
+  uint32_t idle, axi, clock_control;
+  uint32_t stream_va, stream_bytes;	/* the job's stream, where the GPU sees it */
+  uint32_t words_at;			/* GPU address of words[0] (0: not ours) */
+  uint32_t words[8];			/* the command words around dma_address */
+};
+
+/* EtnaRender_Info r8 points here: add to the end only */
+struct etna_stats
+{
+  uint32_t jobs, irqs, irqs_empty, events;
+  uint32_t timeouts, resets, requeued, reset_failures;
+  uint32_t mmu_faults, bus_errors;
+  uint32_t stream_refused;		/* streams the validator turned away */
+  uint32_t space_waits;			/* submits that waited for room */
+  uint32_t mmu_flushes, pipe_switches;
+  uint32_t ring_wraps;
+  uint32_t pad;
+  struct etna_hang first_hang, last_hang;
+};
+
+struct etna_dev
+{
+  /* set by the platform before etna_init */
+  uint32_t *pt;				/* MMU v1's 2 MB page table, CPU address */
+  uint32_t pt_pa;
+  uint32_t *bad_page;			/* a page for unmapped addresses */
+  uint32_t bad_page_pa;
+  uint8_t *area;			/* the BO area: CPU address of page 0 */
+  uint32_t area_pages;
+  uint32_t *cmd;			/* the command memory (SUBALLOC_SIZE) */
+  uint32_t cmd_pa;
+  uint32_t base_rate_core;		/* the core clock, Hz (0: unknown) */
+
+  /* Linux's struct etnaviv_gpu */
+  struct etnaviv_chip_identity identity;
+  enum etnaviv_gpu_state state;
+  struct etnaviv_cmdbuf buffer;		/* the ring */
+  int exec_state;
+  uint32_t idle_mask;
+  uint32_t next_fence;
+  volatile uint32_t completed_fence;
+  uint32_t hangcheck_dma_addr, hangcheck_primid, hangcheck_fence;
+  unsigned freq_scale, fe_waitcycles;
+  unsigned flush_seq;			/* the MMU flush the GPU has done */
+  /* Linux's etnaviv_iommu_global and the one shared v1 context */
+  uint32_t memory_base;
+  unsigned mmu_flush_seq;		/* bumped when the page table changes */
+  int mmu_restored;			/* the GPU has this context loaded */
+  uint32_t cmdbuf_iova;			/* the command memory in the linear window */
+
+  /* events */
+  volatile uint32_t event_bitmap;
+  struct etna_job *event[ETNA_NR_EVENTS];
+
+  /* jobs, oldest first, on the GPU or done and not yet reaped */
+  struct etna_job *head, *tail;
+  struct etna_job jobs[ETNA_MAX_JOBS];
+  struct etna_job *free_jobs;
+  volatile int fault;			/* the handler saw an MMU exception */
+  uint32_t watch_seq, watch_cs, watch_first_cs;	/* the hang watch */
+  int reset_asked;
+
+  /* command memory */
+  uint32_t granule_map[SUBALLOC_GRANULES / 32];
+  uint32_t *scratch;			/* a submit's stream while it is checked */
+
+  /* buffers */
+  struct etna_bo bos[ETNA_MAX_BOS];	/* [0] unused */
+  uint32_t *page_map;			/* a bit per page: in use */
+  uint32_t pages_used;
+  struct etna_file files[ETNA_MAX_FILES];
+  struct etna_stats stats;
+};
+
+/* Errors are Linux's errno values, negated. */
+#define ETNA_ENOENT 2
+#define ETNA_EIO 5
+#define ETNA_ENXIO 6
+#define ETNA_ENOMEM 12
+#define ETNA_EFAULT 14
+#define ETNA_EBUSY 16
+#define ETNA_EINVAL 22
+#define ETNA_ENOTTY 25
+#define ETNA_ENOSPC 28
+#define ETNA_EOPNOTSUPP 95
+#define ETNA_ETIMEDOUT 110
+
+/* registers: Linux's gpu_read/gpu_write and the power variants */
+u32 gpu_read (struct etna_dev *gpu, u32 reg);
+void gpu_write (struct etna_dev *gpu, u32 reg, u32 data);
+u32 gpu_read_power (struct etna_dev *gpu, u32 reg);
+void gpu_write_power (struct etna_dev *gpu, u32 reg, u32 data);
+void gpu_write_power_sync (struct etna_dev *gpu, u32 reg, u32 data);
+
+/* etna_hw.c (Linux's etnaviv_gpu.c and etnaviv_sched.c's timeout) */
+int etnaviv_gpu_init (struct etna_dev *gpu);	/* identify, reset, set up */
+int etnaviv_gpu_get_param (struct etna_dev *gpu, u32 param, u64 *value);
+int etnaviv_hw_reset (struct etna_dev *gpu);
+void etnaviv_gpu_hw_init (struct etna_dev *gpu);
+void etnaviv_gpu_start_fe (struct etna_dev *gpu, u32 address, u16 prefetch);
+void etnaviv_gpu_start_fe_idleloop (struct etna_dev *gpu);
+int etna_irq (struct etna_dev *gpu);		/* the interrupt: 1 if it was ours */
+int etna_job_progressing (struct etna_dev *gpu, struct etna_job *job);
+void etna_record_hang (struct etna_dev *gpu, struct etna_job *job);
+void etnaviv_gpu_recover_hang (struct etna_dev *gpu);	/* interrupts off */
+void etna_hw_stop (struct etna_dev *gpu);	/* the FE ended, interrupts masked */
+
+/* etna_mmu.c (Linux's etnaviv_iommu.c and etnaviv_mmu.c, version 1) */
+int etnaviv_iommu_global_init (struct etna_dev *gpu);
+void etnaviv_iommuv1_restore (struct etna_dev *gpu);
+void etnaviv_iommuv1_map (struct etna_dev *gpu, u32 iova, u32 paddr);
+void etnaviv_iommuv1_unmap (struct etna_dev *gpu, u32 iova);
+u32 etnaviv_cmdbuf_get_va (struct etna_dev *gpu, struct etnaviv_cmdbuf *buf);
+u32 etnaviv_cmdbuf_get_pa (struct etna_dev *gpu, struct etnaviv_cmdbuf *buf);
+int etnaviv_cmdbuf_init (struct etna_dev *gpu, struct etnaviv_cmdbuf *cmdbuf, u32 size);
+void etnaviv_cmdbuf_free (struct etna_dev *gpu, struct etnaviv_cmdbuf *cmdbuf);
+
+/* etna_buffer.c (Linux's etnaviv_buffer.c) */
+u16 etnaviv_buffer_init (struct etna_dev *gpu);
+void etnaviv_buffer_end (struct etna_dev *gpu);
+void etnaviv_buffer_queue (struct etna_dev *gpu, u32 exec_state,
+			   unsigned int event, struct etnaviv_cmdbuf *cmdbuf);
+
+/* etna_cmd.c (Linux's etnaviv_cmd_parser.c) */
+void etnaviv_validate_init (void);
+int etnaviv_cmd_validate_one (struct etna_dev *gpu, u32 *stream, unsigned int size,
+			      struct drm_etnaviv_gem_submit_reloc *relocs,
+			      unsigned int reloc_size);
+
+/* etna_gem.c: buffers and files */
+int etna_bo_init (struct etna_dev *gpu);
+void etna_bo_fini (struct etna_dev *gpu);
+int etna_bo_create (struct etna_dev *gpu, uint32_t bytes, uint32_t flags, int *bo_out);
+void etna_bo_get (struct etna_dev *gpu, int bo);
+void etna_bo_put (struct etna_dev *gpu, int bo);	/* not with interrupts off */
+uint32_t etna_bo_iova (struct etna_dev *gpu, int bo);
+void *etna_bo_cpu (struct etna_dev *gpu, int bo);
+int etna_open (struct etna_dev *gpu, uint32_t owner);	/* file (from 0) or -errno */
+void etna_close (struct etna_dev *gpu, int file);
+int etna_file_valid (struct etna_dev *gpu, int file);
+int etna_lookup_bo (struct etna_dev *gpu, int file, uint32_t handle);
+
+/* etna_submit.c: jobs, fences, the service routine */
+int etna_fence_done (struct etna_dev *gpu, uint32_t seq);
+int etna_submit (struct etna_dev *gpu, int file, struct drm_etnaviv_gem_submit *args);
+void etna_service (struct etna_dev *gpu);	/* interrupts on, not in an interrupt */
+/* timeout: absolute (see drm.h), or 0 for "don't wait" (-EBUSY) */
+int etna_wait_fence (struct etna_dev *gpu, uint32_t seq,
+		     const struct drm_etnaviv_timespec *timeout);
+int etna_idle (struct etna_dev *gpu);		/* no job on the GPU */
+void etna_pump (struct etna_dev *gpu);		/* interrupts off */
+void etna_cancel_all (struct etna_dev *gpu);	/* every job ended, the GPU reset */
+
+/* etna_ioctl.c */
+int etna_ioctl (struct etna_dev *gpu, int file, uint32_t request, void *arg);
+int etna_init (struct etna_dev *gpu);
+void etna_fini (struct etna_dev *gpu);
+
+#include "etna_plat.h"
+
+#endif

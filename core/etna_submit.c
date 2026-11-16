@@ -1,0 +1,480 @@
+/* etna_submit.c: submitted command streams as jobs, their fences, and
+   the service routine.
+
+   After Linux's etnaviv_gem_submit.c (etnaviv_ioctl_gem_submit and
+   submit_reloc), etnaviv_gpu.c (etnaviv_gpu_submit, the fence waits) and
+   etnaviv_sched.c. Linux hands each submit to the DRM scheduler, which
+   keeps at most etnaviv_hw_jobs_limit (4) of them on the GPU; that
+   limit is also what keeps the 4 KB ring from being rewritten under the
+   front end. Here the jobs are one list, oldest first; the first four
+   not yet finished are on the GPU, and the next is put there by the
+   interrupt handler as one finishes.
+
+   Since everything runs through the one front end in the order it was
+   submitted, Linux's "implicit" waits between jobs that share a buffer
+   need nothing here: a job always runs after every job submitted before
+   it.
+
+   SPDX-License-Identifier: GPL-2.0-only
+   Copyright (C) 2015-2018 Etnaviv Project (the Linux driver this follows)
+   Copyright (c) 2026 Andrew Youll */
+#include "etna.h"
+
+#define ETNA_HW_JOBS_LIMIT 4		/* Linux's etnaviv_hw_jobs_limit */
+#define ETNA_EALREADY 114
+
+static void *
+uptr (uint64_t p)
+{
+  return (void *) (uintptr_t) p;
+}
+
+static int
+fence_after (u32 a, u32 b)
+{
+  return (int32_t) (a - b) > 0;
+}
+
+int
+etna_fence_done (struct etna_dev *gpu, uint32_t seq)
+{
+  return !fence_after (seq, gpu->completed_fence);
+}
+
+static int
+event_alloc (struct etna_dev *gpu)
+{
+  for (int i = 0; i < ETNA_NR_EVENTS; i++)
+    if (!(gpu->event_bitmap & (1u << i)))
+      {
+	gpu->event_bitmap |= 1u << i;
+	return i;
+      }
+  return -1;
+}
+
+/* Linux's etnaviv_gpu_submit: the job's stream linked into the ring,
+   with the event that will say it has finished. Interrupts are off. */
+static void
+job_run (struct etna_dev *gpu, struct etna_job *job)
+{
+  int event = event_alloc (gpu);
+  if (event < 0)
+    return;				/* (can't be: four jobs, thirty events) */
+
+  if (gpu->state == ETNA_GPU_STATE_INITIALIZED)
+    etnaviv_gpu_start_fe_idleloop (gpu);
+
+  gpu->event[event] = job;
+  job->event = (int8_t) event;
+  job->cmdbuf.user_size = job->cmdbuf.size - 8;
+  etnaviv_buffer_queue (gpu, job->exec_state, (unsigned) event, &job->cmdbuf);
+}
+
+/* Jobs not yet on the GPU are put there, oldest first, while fewer than
+   the limit are. Interrupts are off (the interrupt handler calls this
+   too). Nothing is started on a GPU that has faulted: the service
+   routine resets it first. */
+void
+etna_pump (struct etna_dev *gpu)
+{
+  int on_gpu = 0;
+  if (gpu->state != ETNA_GPU_STATE_INITIALIZED && gpu->state != ETNA_GPU_STATE_RUNNING)
+    return;
+  for (struct etna_job *job = gpu->head; job; job = job->next)
+    {
+      if (job->done)
+	continue;
+      if (job->event < 0)
+	{
+	  if (on_gpu >= ETNA_HW_JOBS_LIMIT)
+	    break;
+	  job_run (gpu, job);
+	  if (job->event < 0)
+	    break;
+	}
+      on_gpu++;
+    }
+}
+
+static struct etna_job *
+job_alloc (struct etna_dev *gpu)
+{
+  struct etna_job *job = gpu->free_jobs;
+  if (job)
+    {
+      gpu->free_jobs = job->next;
+      memset (job, 0, sizeof *job);
+      job->event = -1;
+      job->file = -1;
+    }
+  return job;
+}
+
+static void
+job_free (struct etna_dev *gpu, struct etna_job *job)
+{
+  etnaviv_cmdbuf_free (gpu, &job->cmdbuf);
+  for (uint32_t i = 0; i < job->nbos; i++)
+    etna_bo_put (gpu, job->bos[i]);
+  plat_free (job->bos);
+  job->bos = 0;
+  job->next = gpu->free_jobs;
+  gpu->free_jobs = job;
+}
+
+int
+etna_idle (struct etna_dev *gpu)
+{
+  for (struct etna_job *job = gpu->head; job; job = job->next)
+    if (!job->done)
+      return 0;
+  return 1;
+}
+
+/* The oldest job still on the GPU, or 0 */
+static struct etna_job *
+oldest_running (struct etna_dev *gpu)
+{
+  for (struct etna_job *job = gpu->head; job; job = job->next)
+    if (!job->done)
+      return job->event >= 0 ? job : 0;
+  return 0;
+}
+
+/* A hung (or faulted) GPU: Linux's etnaviv_sched_timedout_job from
+   "block scheduler" on. The GPU is reset; the oldest job, taken to be
+   the cause, ends as failed; the others that were on the GPU run again
+   (Linux's drm_sched_resubmit_jobs), unless the reset was asked for. */
+static void
+recover (struct etna_dev *gpu, struct etna_job *guilty, int all)
+{
+  unsigned s = plat_irq_off ();
+  if (guilty)
+    etna_record_hang (gpu, guilty);
+  etnaviv_gpu_recover_hang (gpu);
+  for (struct etna_job *job = gpu->head; job; job = job->next)
+    {
+      if (job->done)
+	continue;
+      if (job == guilty || all)
+	{
+	  job->guilty = job == guilty;
+	  job->failed = 1;
+	  job->event = -1;
+	  if (fence_after (job->seq, gpu->completed_fence))
+	    gpu->completed_fence = job->seq;
+	  job->done = 1;
+	  if (job->guilty && job->file >= 0 && gpu->files[job->file].used)
+	    gpu->files[job->file].resets++;
+	}
+      else if (job->event >= 0)
+	{
+	  job->event = -1;		/* to run again */
+	  gpu->stats.requeued++;
+	}
+    }
+  etna_pump (gpu);
+  plat_irq_restore (s);
+}
+
+/* What can't be done with interrupts off: finished jobs' memory let go,
+   and the watch for a hung GPU (Linux's 500 ms job timeout). Called at
+   the start of every request and while waiting. */
+void
+etna_service (struct etna_dev *gpu)
+{
+  /* reap, oldest first */
+  for (;;)
+    {
+      unsigned s = plat_irq_off ();
+      struct etna_job *job = gpu->head;
+      if (job && job->done)
+	{
+	  gpu->head = job->next;
+	  if (!gpu->head)
+	    gpu->tail = 0;
+	}
+      else
+	job = 0;
+      plat_irq_restore (s);
+      if (!job)
+	break;
+      gpu->stats.jobs++;
+      if (job->file >= 0 && gpu->files[job->file].used)
+	gpu->files[job->file].jobs++;
+      job_free (gpu, job);
+    }
+
+  /* the watch */
+  unsigned s = plat_irq_off ();
+  struct etna_job *job = oldest_running (gpu);
+  int fault = gpu->fault;
+  plat_irq_restore (s);
+  if (!job)
+    {
+      gpu->watch_seq = 0;
+      if (fault)
+	recover (gpu, 0, 0);		/* a fault with nothing running: reset */
+      return;
+    }
+  uint32_t now = plat_time_cs ();
+  if (job->seq != gpu->watch_seq)
+    {
+      gpu->watch_seq = job->seq;
+      gpu->watch_cs = gpu->watch_first_cs = now;
+      if (!fault)
+	return;
+    }
+  if (!fault)
+    {
+      if (now - gpu->watch_cs < ETNA_TIMEOUT_CS)
+	return;
+      /* If the GPU managed to complete this job's fence, the timeout is
+	 spurious (Linux) */
+      if (job->done)
+	return;
+      if (now - gpu->watch_first_cs < ETNA_HARD_TIMEOUT_CS && etna_job_progressing (gpu, job))
+	{
+	  gpu->watch_cs = now;
+	  return;
+	}
+      gpu->stats.timeouts++;
+    }
+  gpu->watch_seq = 0;
+  recover (gpu, job, 0);
+}
+
+/* Every job ended as failed and the GPU reset: for a GPU or a program
+   that has gone wrong (the module's *command). */
+void
+etna_cancel_all (struct etna_dev *gpu)
+{
+  gpu->reset_asked = 1;
+  recover (gpu, 0, 1);
+  gpu->reset_asked = 0;
+  etna_service (gpu);
+}
+
+/* the clock of absolute timeouts: see drm.h */
+static int
+expired (const struct drm_etnaviv_timespec *t)
+{
+  if (t->tv_sec < 0)
+    return 1;
+  if (t->tv_sec > 40000000)
+    return 0;				/* beyond the clock: for ever */
+  uint64_t cs = (uint64_t) t->tv_sec * 100
+    + (t->tv_nsec > 0 ? (uint32_t) t->tv_nsec / 10000000u : 0);
+  return cs <= plat_time_cs ();
+}
+
+/* Linux's etnaviv_gpu_wait_fence_interruptible. timeout 0: only test. */
+int
+etna_wait_fence (struct etna_dev *gpu, uint32_t seq, const struct drm_etnaviv_timespec *timeout)
+{
+  /* (Linux: a fence it has no record of is one that finished) */
+  if (fence_after (seq, gpu->next_fence))
+    return 0;
+  for (;;)
+    {
+      etna_service (gpu);
+      if (etna_fence_done (gpu, seq))
+	return 0;
+      if (!timeout)
+	return -ETNA_EBUSY;
+      if (expired (timeout))
+	return -ETNA_ETIMEDOUT;
+      plat_wait ();
+    }
+}
+
+/* Linux's submit_reloc: process the reloc's and patch up the cmdstream
+   as needed. size is in words. */
+static int
+submit_reloc (struct etna_dev *gpu, struct etna_job *job, u32 *ptr, u32 size,
+	      const struct drm_etnaviv_gem_submit_reloc *relocs, u32 nr_relocs)
+{
+  u32 i, last_offset = 0;
+
+  for (i = 0; i < nr_relocs; i++)
+    {
+      const struct drm_etnaviv_gem_submit_reloc *r = relocs + i;
+      u32 off;
+
+      if (r->flags)
+	return -ETNA_EINVAL;		/* invalid reloc flags */
+      if (r->submit_offset % 4)
+	return -ETNA_EINVAL;		/* non-aligned reloc offset */
+
+      /* offset in dwords: */
+      off = r->submit_offset / 4;
+      if (off >= size || off < last_offset)
+	return -ETNA_EINVAL;		/* invalid offset */
+
+      if (r->reloc_idx >= job->nbos)
+	return -ETNA_EINVAL;		/* invalid buffer index */
+      struct etna_bo *bo = &gpu->bos[job->bos[r->reloc_idx]];
+
+      if (r->reloc_offset > (u64) bo->npages * ETNA_PAGE - sizeof (*ptr))
+	return -ETNA_EINVAL;		/* relocation outside object */
+
+      ptr[off] = etna_bo_iova (gpu, job->bos[r->reloc_idx]) + (u32) r->reloc_offset;
+
+      last_offset = off;
+    }
+  return 0;
+}
+
+/* Linux's etnaviv_ioctl_gem_submit */
+int
+etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
+{
+  int ret;
+
+  if (args->pipe >= ETNA_MAX_PIPES)
+    return -ETNA_EINVAL;
+  if (args->pipe != 0)
+    return -ETNA_ENXIO;			/* the one core is pipe 0 */
+  if (args->stream_size % 4)
+    return -ETNA_EINVAL;
+  if (args->exec_state != ETNA_PIPE_3D && args->exec_state != ETNA_PIPE_2D
+      && args->exec_state != ETNA_PIPE_VG)
+    return -ETNA_EINVAL;
+  if (args->flags & ~ETNA_SUBMIT_FLAGS)
+    return -ETNA_EINVAL;
+  if (args->flags & ETNA_SUBMIT_SOFTPIN)
+    return -ETNA_EINVAL;		/* softpin requested on incompatible MMU */
+  /* not Linux: no sync files here (see docs/INTERFACE.md) */
+  if (args->flags & (ETNA_SUBMIT_FENCE_FD_IN | ETNA_SUBMIT_FENCE_FD_OUT))
+    return -ETNA_EINVAL;
+  if (args->stream_size > SZ_128K || args->nr_relocs > SZ_128K
+      || args->nr_bos > SZ_128K || args->nr_pmrs > 128)
+    return -ETNA_EINVAL;
+  /* not Linux: no performance monitor here, so no request for one is valid */
+  if (args->nr_pmrs)
+    return -ETNA_EINVAL;
+  if (args->nr_bos > ETNA_MAX_HANDLES)
+    return -ETNA_EINVAL;
+  if ((args->nr_bos && !args->bos) || (args->nr_relocs && !args->relocs)
+      || (args->stream_size && !args->stream))
+    return -ETNA_EFAULT;
+
+  const struct drm_etnaviv_gem_submit_bo *bos = uptr (args->bos);
+  struct drm_etnaviv_gem_submit_reloc *relocs = uptr (args->relocs);
+
+  /* a job and room for its stream in the command memory, waiting for
+     the GPU to finish others if there is none (Linux waits 10 s for
+     command memory) */
+  struct etna_job *job = 0;
+  uint32_t t0 = plat_time_cs ();
+  int waited = 0;
+  for (;;)
+    {
+      etna_service (gpu);
+      if (!job)
+	job = job_alloc (gpu);
+      if (job)
+	{
+	  ret = etnaviv_cmdbuf_init (gpu, &job->cmdbuf, ALIGN (args->stream_size, 8) + 8);
+	  if (ret != -ETNA_ENOSPC)
+	    break;
+	}
+      if (!waited++)
+	gpu->stats.space_waits++;
+      if (plat_time_cs () - t0 >= ETNA_SPACE_TIMEOUT_CS)
+	{
+	  ret = -ETNA_ETIMEDOUT;
+	  break;
+	}
+      plat_wait ();
+    }
+  if (ret)
+    {
+      if (job)
+	job_free (gpu, job);
+      return ret;
+    }
+  job->file = (int16_t) f;
+  job->exec_state = (uint8_t) args->exec_state;
+
+  /* Linux's submit_lookup_objects (and the lock that refuses a buffer
+     listed twice) */
+  if (args->nr_bos)
+    {
+      job->bos = plat_alloc (args->nr_bos * sizeof (uint16_t));
+      if (!job->bos)
+	{
+	  ret = -ETNA_ENOMEM;
+	  goto fail;
+	}
+    }
+  for (u32 i = 0; i < args->nr_bos; i++)
+    {
+      if (bos[i].flags & ~(u32) (ETNA_SUBMIT_BO_READ | ETNA_SUBMIT_BO_WRITE))
+	{
+	  ret = -ETNA_EINVAL;
+	  goto fail;
+	}
+      int bo = etna_lookup_bo (gpu, f, bos[i].handle);
+      if (!bo)
+	{
+	  ret = -ETNA_EINVAL;
+	  goto fail;
+	}
+      for (u32 j = 0; j < i; j++)
+	if (job->bos[j] == bo)
+	  {
+	    ret = -ETNA_EALREADY;
+	    goto fail;
+	  }
+      etna_bo_get (gpu, bo);
+      job->bos[job->nbos++] = (uint16_t) bo;
+    }
+
+  /* the stream: copied, checked, its addresses filled in, and only then
+     put where the GPU will read it */
+  u32 *stream = gpu->scratch;
+  memcpy (stream, uptr (args->stream), args->stream_size);
+  if (!etnaviv_cmd_validate_one (gpu, stream, args->stream_size / 4, relocs, args->nr_relocs))
+    {
+      gpu->stats.stream_refused++;
+      ret = -ETNA_EINVAL;
+      goto fail;
+    }
+  ret = submit_reloc (gpu, job, stream, args->stream_size / 4, relocs, args->nr_relocs);
+  if (ret)
+    goto fail;
+  memcpy (job->cmdbuf.vaddr, stream, args->stream_size);
+  /* (the word of padding before the link back, if the stream is an odd
+     number of words: Linux leaves what was there) */
+  for (u32 w = args->stream_size / 4; w < (job->cmdbuf.size - 8) / 4; w++)
+    job->cmdbuf.vaddr[w] = 0;
+
+  /* Linux's etnaviv_sched_push_job and submit_attach_object_fences */
+  unsigned s = plat_irq_off ();
+  job->seq = ++gpu->next_fence;
+  for (u32 i = 0; i < job->nbos; i++)
+    {
+      struct etna_bo *b = &gpu->bos[job->bos[i]];
+      b->last_seq = job->seq;
+      if (bos[i].flags & ETNA_SUBMIT_BO_WRITE)
+	b->last_write_seq = job->seq;
+    }
+  job->next = 0;
+  if (gpu->tail)
+    gpu->tail->next = job;
+  else
+    gpu->head = job;
+  gpu->tail = job;
+  etna_pump (gpu);
+  plat_irq_restore (s);
+
+  args->fence_fd = -1;
+  args->fence = job->seq;
+  return 0;
+
+fail:
+  job_free (gpu, job);
+  return ret;
+}

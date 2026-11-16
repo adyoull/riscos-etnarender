@@ -1,0 +1,35 @@
+/* etna_plat.h: what the core needs from the machine it runs on. The
+   RISC OS module (riscos/plat_imx6.c) and the host test (test/host)
+   provide these.
+
+   SPDX-License-Identifier: GPL-2.0-only
+   Copyright (c) 2026 Andrew Youll */
+#ifndef ETNA_PLAT_H
+#define ETNA_PLAT_H
+
+struct etna_dev;
+
+/* the GPU core's registers (Linux's readl/writel on gpu->mmio) */
+uint32_t etna_rd (struct etna_dev *gpu, uint32_t reg);
+void etna_wr (struct etna_dev *gpu, uint32_t reg, uint32_t val);
+
+/* BO pages: claim and map (writable by programs, not cached, bufferable)
+   pages first .. first+n-1 of the area, or unmap and release them.
+   0, or -1 if the memory can't be had. */
+int plat_pages_claim (struct etna_dev *gpu, uint32_t first, uint32_t n);
+void plat_pages_release (struct etna_dev *gpu, uint32_t first, uint32_t n);
+/* after claim: the page's physical address (MMU version 1's entries are
+   32 bits: 0 if it is beyond 4 GB or not there) */
+uint32_t plat_page_pa (struct etna_dev *gpu, uint32_t page);
+
+void plat_udelay (uint32_t us);		/* at least this long; interrupts off too */
+uint32_t plat_time_cs (void);		/* a monotonic centisecond clock */
+void plat_barrier (void);		/* the CPU's writes are in memory (Linux's mb) */
+unsigned plat_irq_off (void);
+void plat_irq_restore (unsigned state);
+void plat_wait (void);			/* until an interrupt, or a moment */
+void *plat_alloc (size_t bytes);	/* zeroed; not with interrupts off */
+void plat_free (void *p);
+void plat_log (struct etna_dev *gpu, const char *msg, uint32_t value);
+
+#endif

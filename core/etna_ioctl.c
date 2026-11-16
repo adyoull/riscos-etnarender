@@ -1,0 +1,269 @@
+/* etna_ioctl.c: the requests, as Linux's etnaviv driver takes them
+   (etnaviv_drv.c's ioctls and etnaviv_gem.c), and the core's start and
+   stop.
+
+   SPDX-License-Identifier: GPL-2.0-only
+   Copyright (C) 2015-2018 Etnaviv Project (the Linux driver this follows)
+   Copyright (c) 2026 Andrew Youll */
+#include "etna.h"
+
+/* what Linux's driver says it is (etnaviv_drm_driver): Mesa looks the
+   GPU up in its own table when the version is 1.4 or later */
+#define DRIVER_NAME "etnaviv"
+#define DRIVER_DESC "etnaviv DRM"
+#define DRIVER_DATE "0"
+#define DRIVER_MAJOR 1
+#define DRIVER_MINOR 4
+
+static int
+get_param (struct etna_dev *gpu, struct drm_etnaviv_param *args)
+{
+  if (args->pipe >= ETNA_MAX_PIPES)
+    return -ETNA_EINVAL;
+  if (args->pipe != 0)
+    return -ETNA_ENXIO;
+  return etnaviv_gpu_get_param (gpu, args->param, &args->value);
+}
+
+static int
+gem_new (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_new *args)
+{
+  if (args->flags & ~(u32) (ETNA_BO_CACHED | ETNA_BO_WC | ETNA_BO_UNCACHED | ETNA_BO_FORCE_MMU))
+    return -ETNA_EINVAL;
+  if (args->size > 0x7FFFFFFFu)
+    return -ETNA_ENOMEM;
+  struct etna_file *file = &gpu->files[f];
+  int h;
+  for (h = 0; h < ETNA_MAX_HANDLES; h++)
+    if (!file->handles[h])
+      break;
+  if (h == ETNA_MAX_HANDLES)
+    return -ETNA_ENOMEM;
+  int bo, ret = etna_bo_create (gpu, (uint32_t) args->size, args->flags, &bo);
+  if (ret)
+    return ret;
+  gpu->bos[bo].file = (int16_t) f;
+  file->handles[h] = (uint16_t) bo;
+  args->handle = (uint32_t) h + 1;
+  return 0;
+}
+
+/* Linux gives the offset to mmap the device at. Here it is the BO's
+   address: libdrm's layer returns it from mmap. */
+static int
+gem_info (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_info *args)
+{
+  if (args->pad)
+    return -ETNA_EINVAL;
+  int bo = etna_lookup_bo (gpu, f, args->handle);
+  if (!bo)
+    return -ETNA_ENOENT;
+  args->offset = (uintptr_t) etna_bo_cpu (gpu, bo);
+  return 0;
+}
+
+/* Linux's etnaviv_gem_cpu_prep: before the CPU writes a buffer, every
+   job using it must be done; before it reads, every job that writes
+   it. */
+static int
+gem_cpu_prep (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_cpu_prep *args)
+{
+  if (args->op & ~(u32) (ETNA_PREP_READ | ETNA_PREP_WRITE | ETNA_PREP_NOSYNC))
+    return -ETNA_EINVAL;
+  int bo = etna_lookup_bo (gpu, f, args->handle);
+  if (!bo)
+    return -ETNA_ENOENT;
+  struct etna_bo *b = &gpu->bos[bo];
+  uint32_t seq = (args->op & ETNA_PREP_WRITE) ? b->last_seq : b->last_write_seq;
+  if (!seq)
+    return 0;
+  /* (no cache work for ETNA_BO_CACHED, as Linux does here: no BO is
+     cached for the CPU) */
+  return etna_wait_fence (gpu, seq, (args->op & ETNA_PREP_NOSYNC) ? 0 : &args->timeout);
+}
+
+static int
+gem_cpu_fini (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_cpu_fini *args)
+{
+  if (args->flags)
+    return -ETNA_EINVAL;
+  return etna_lookup_bo (gpu, f, args->handle) ? 0 : -ETNA_ENOENT;
+}
+
+static int
+wait_fence (struct etna_dev *gpu, struct drm_etnaviv_wait_fence *args)
+{
+  if (args->flags & ~(u32) ETNA_WAIT_NONBLOCK)
+    return -ETNA_EINVAL;
+  if (args->pipe >= ETNA_MAX_PIPES)
+    return -ETNA_EINVAL;
+  if (args->pipe != 0)
+    return -ETNA_ENXIO;
+  return etna_wait_fence (gpu, args->fence,
+			  (args->flags & ETNA_WAIT_NONBLOCK) ? 0 : &args->timeout);
+}
+
+/* Linux's etnaviv_gem_wait_bo: until no job on the GPU uses the buffer */
+static int
+gem_wait (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_wait *args)
+{
+  if (args->flags & ~(u32) ETNA_WAIT_NONBLOCK)
+    return -ETNA_EINVAL;
+  if (args->pipe >= ETNA_MAX_PIPES)
+    return -ETNA_EINVAL;
+  if (args->pipe != 0)
+    return -ETNA_ENXIO;
+  int bo = etna_lookup_bo (gpu, f, args->handle);
+  if (!bo)
+    return -ETNA_ENOENT;
+  uint32_t seq = gpu->bos[bo].last_seq;
+  if (!seq)
+    return 0;
+  return etna_wait_fence (gpu, seq, (args->flags & ETNA_WAIT_NONBLOCK) ? 0 : &args->timeout);
+}
+
+static int
+gem_close (struct etna_dev *gpu, int f, struct drm_gem_close *args)
+{
+  int bo = etna_lookup_bo (gpu, f, args->handle);
+  if (!bo)
+    return -ETNA_EINVAL;
+  gpu->files[f].handles[args->handle - 1] = 0;
+  etna_bo_put (gpu, bo);
+  return 0;
+}
+
+static void
+put_string (char *to, uint32_t *len, const char *s)
+{
+  uint32_t n = 0, room = *len;
+  while (s[n])
+    n++;
+  for (uint32_t i = 0; to && i < room && i < n; i++)
+    to[i] = s[i];
+  *len = n;
+}
+
+static int
+version (struct drm_version *v)
+{
+  v->version_major = DRIVER_MAJOR;
+  v->version_minor = DRIVER_MINOR;
+  v->version_patchlevel = 0;
+  put_string (v->name, &v->name_len, DRIVER_NAME);
+  put_string (v->date, &v->date_len, DRIVER_DATE);
+  put_string (v->desc, &v->desc_len, DRIVER_DESC);
+  return 0;
+}
+
+union etna_args
+{
+  struct drm_etnaviv_param param;
+  struct drm_etnaviv_gem_new gem_new;
+  struct drm_etnaviv_gem_info gem_info;
+  struct drm_etnaviv_gem_cpu_prep cpu_prep;
+  struct drm_etnaviv_gem_cpu_fini cpu_fini;
+  struct drm_etnaviv_gem_submit submit;
+  struct drm_etnaviv_wait_fence wait_fence;
+  struct drm_etnaviv_gem_userptr userptr;
+  struct drm_etnaviv_gem_wait gem_wait;
+  struct drm_etnaviv_pm_domain pm_domain;
+  struct drm_etnaviv_pm_signal pm_signal;
+  struct drm_version version;
+  struct drm_gem_close gem_close;
+  struct drm_get_cap get_cap;
+};
+
+/* A request, as Linux's drm_ioctl takes it: the number carries the
+   structure's size and direction. A shorter (older) structure is taken
+   with the rest as zero; the extra of a longer one is ignored. Returns
+   0 or a negated Linux errno. */
+int
+etna_ioctl (struct etna_dev *gpu, int f, uint32_t request, void *arg)
+{
+  uint32_t nr = _IOC_NR (request), type = _IOC_TYPE (request);
+  uint32_t usize = _IOC_SIZE (request), dir = _IOC_DIR (request);
+
+  if (!etna_file_valid (gpu, f))
+    return -ETNA_EINVAL;
+  if (usize && !arg)
+    return -ETNA_EFAULT;
+  etna_service (gpu);
+
+  union etna_args a;
+  if (usize > sizeof a)
+    usize = sizeof a;
+  memset (&a, 0, sizeof a);
+  if ((dir & _IOC_WRITE) && usize)
+    memcpy (&a, arg, usize);
+
+  int ret = -ETNA_ENOTTY;
+  if (type == DRM_IOCTL_BASE && nr >= DRM_COMMAND_BASE && nr < DRM_COMMAND_END)
+    switch (nr - DRM_COMMAND_BASE)
+      {
+      case DRM_ETNAVIV_GET_PARAM: ret = get_param (gpu, &a.param); break;
+      case DRM_ETNAVIV_GEM_NEW: ret = gem_new (gpu, f, &a.gem_new); break;
+      case DRM_ETNAVIV_GEM_INFO: ret = gem_info (gpu, f, &a.gem_info); break;
+      case DRM_ETNAVIV_GEM_CPU_PREP: ret = gem_cpu_prep (gpu, f, &a.cpu_prep); break;
+      case DRM_ETNAVIV_GEM_CPU_FINI: ret = gem_cpu_fini (gpu, f, &a.cpu_fini); break;
+      case DRM_ETNAVIV_GEM_SUBMIT: ret = etna_submit (gpu, f, &a.submit); break;
+      case DRM_ETNAVIV_WAIT_FENCE: ret = wait_fence (gpu, &a.wait_fence); break;
+      case DRM_ETNAVIV_GEM_WAIT: ret = gem_wait (gpu, f, &a.gem_wait); break;
+      /* not yet: memory the program already has as a BO */
+      case DRM_ETNAVIV_GEM_USERPTR: ret = -ETNA_EOPNOTSUPP; break;
+      /* the performance monitor: no domains (Linux answers EINVAL past
+	 the last one, which ends Mesa's listing) */
+      case DRM_ETNAVIV_PM_QUERY_DOM:
+      case DRM_ETNAVIV_PM_QUERY_SIG: ret = -ETNA_EINVAL; break;
+      default: ret = -ETNA_EINVAL; break;
+      }
+  else if (type == DRM_IOCTL_BASE)
+    switch (nr)
+      {
+      case 0x00: ret = version (&a.version); break;
+      case 0x09: ret = gem_close (gpu, f, &a.gem_close); break;
+      case 0x0c: a.get_cap.value = 0; ret = 0; break;	/* no PRIME, no sync objects */
+      }
+
+  if (ret == 0 && (dir & _IOC_READ) && usize)
+    memcpy (arg, &a, usize);
+  return ret;
+}
+
+/* ---- start and stop ---- */
+
+int
+etna_init (struct etna_dev *gpu)
+{
+  for (int i = ETNA_MAX_JOBS - 1; i >= 0; i--)
+    {
+      gpu->jobs[i].next = gpu->free_jobs;
+      gpu->free_jobs = &gpu->jobs[i];
+    }
+  etnaviv_validate_init ();
+  int ret = etna_bo_init (gpu);
+  if (ret)
+    return ret;
+  return etnaviv_gpu_init (gpu);
+}
+
+/* Waits (up to a second) for the GPU to finish, then lets everything go. */
+void
+etna_fini (struct etna_dev *gpu)
+{
+  uint32_t t0 = plat_time_cs ();
+  while (!etna_idle (gpu) && plat_time_cs () - t0 < 100)
+    {
+      etna_service (gpu);
+      plat_wait ();
+    }
+  if (!etna_idle (gpu))
+    etna_cancel_all (gpu);
+  etna_service (gpu);
+  unsigned s = plat_irq_off ();
+  etna_hw_stop (gpu);
+  plat_irq_restore (s);
+  for (int f = 0; f < ETNA_MAX_FILES; f++)
+    etna_close (gpu, f);
+  etna_bo_fini (gpu);
+}
