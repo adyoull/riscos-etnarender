@@ -1,0 +1,68 @@
+EtnaRender test kit 1 (EtnaRender 0.01, 16 November 2026)
+=========================================================
+
+EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
+(ARMX6, Wandboard): a Vivante GC2000 on the Quad and Dual, a GC880 on
+the DualLite and Solo. It is for RISC OS 5, and works with RISC3D.
+
+THIS VERSION HAS NEVER RUN ON A REAL i.MX6. It was written from Linux's
+driver for the same chip and tested against a simulation of the chip.
+This kit is the first run on hardware. It may hang the computer: save
+your work first, and don't run it with anything open that matters.
+
+What to do
+----------
+1. Copy this folder to the computer's disc.
+2. Double-click Check. It takes a few seconds and writes a file called
+   Results into this folder.
+3. Send Results back, whatever it says.
+
+If Check stops with an error box, note the error's words, and send
+Results too (it will have at least the machine's name in it).
+
+- "EtnaRender needs an i.MX6 computer": the driver goes by the name
+  RISC OS gives the machine, and didn't know this one. Double-click
+  CheckForce instead, and send Results: the name will go into the next
+  version.
+- Anything else: please send the words.
+
+If the computer hangs, restart it, and say how far the screen got (the
+last line you saw). Results may have the lines up to then.
+
+If Check says every test passed, double-click HangTest too. It makes
+the graphics processor stop on purpose and checks that the driver gets
+it going again. Send Results again afterwards.
+
+What Check tests
+----------------
+1 The driver has loaded and found the graphics processor
+2 The processor's description
+3 Memory for it: made, written, read, freed
+4 The first job sent to it. This is the big step: it proves the
+  processor reads commands from where the driver puts them, and that
+  its interrupt reaches the driver
+5 200 jobs
+6 A 128 x 128 picture filled by the processor, checked pixel by pixel
+7 Twenty 1920 x 1088 pictures, timed
+8 A command the driver must refuse
+9 That nothing went wrong on the way
+
+If test 4 fails with "No interrupt arrived"
+-------------------------------------------
+The driver guesses the processor's interrupt number on RISC OS as 41.
+If that is wrong, the first job never reports back. The number can be
+given when the driver is loaded, which needs a restart first:
+
+  *RMLoad <this folder>.EtnaRender IRQ 41
+
+with the number to try in place of 41. Please send Results before
+trying numbers: it shows whether the job itself ran.
+
+Commands
+--------
+*EtnaRender   what the driver knows and has done
+*EtnaPower    the computer's power and clock settings for the processor
+*EtnaReset    gets the processor going again after a program failed
+
+Licence: GNU General Public License version 2 (EtnaRender follows
+Linux's etnaviv driver). Source: with the kit's sender.

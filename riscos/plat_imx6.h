@@ -1,0 +1,39 @@
+/* plat_imx6.h: the i.MX6 platform's own calls, for module.c.
+   SPDX-License-Identifier: GPL-2.0-only
+   Copyright (c) 2026 Andrew Youll */
+#ifndef PLAT_IMX6_H
+#define PLAT_IMX6_H
+#include <stdint.h>
+
+/* what the i.MX6's registers for the GPU's power and clocks held */
+struct imx6_power
+{
+  uint32_t digprog;		/* USB_ANALOG_DIGPROG: which i.MX6 */
+  uint32_t reg_core;		/* PMU_REG_CORE: the LDOs' targets */
+  uint32_t gpc_cntr, pgc_gpu_ctrl, pgc_gpu_sr;
+  uint32_t ccgr1, ccgr3, ccgr6, cbcmr;
+};
+
+int imx6_cpu_is_a9 (void);		/* no hardware touched */
+const char *imx6_platform_name (void);	/* OS_ReadSysInfo 9,7; 0 if none */
+int imx6_name_matches (const char *name);
+oserror *imx6_map (void);		/* the SoC's control registers */
+uint32_t imx6_digprog (void);
+int imx6_is_imx6 (uint32_t digprog);	/* 6Q/6D/6QP (&63) or 6DL/6S (&61) */
+void imx6_read_power (struct imx6_power *p);
+oserror *imx6_power_on (int *was_off);	/* Linux's PU domain power-on */
+oserror *imx6_map_gpu (void);
+uint32_t imx6_core_rate (void);		/* the GPU core clock, Hz, from the CCM */
+oserror *imx6_memory (struct etna_dev *gpu);
+void imx6_memory_free (void);
+void pmp_handler (void);		/* the veneer (header.s) */
+extern int imx6_no_wfi;
+extern uint32_t imx6_area_mb;
+extern struct imx6_power imx6_power_at_load;
+
+#define IMX6_LOG 8
+struct imx6_log { const char *msg; uint32_t value; };
+extern struct imx6_log imx6_log[IMX6_LOG];
+extern unsigned imx6_log_next;
+
+#endif

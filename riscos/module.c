@@ -1,0 +1,609 @@
+/* module.c: EtnaRender, the RISC OS module.
+
+   SWIs (chunk &C3D80, PROVISIONAL):
+     EtnaRender_Info  -> r0 = version * 100, r1 = the core's model (&2000
+			 for a GC2000), r2 = its revision, r3 = its clock
+			 (Hz, as the i.MX6's clock registers give it),
+			 r4 = buffer memory (bytes), r5 = of which in use,
+			 r6 = files open, r7 -> the DRM driver's name
+			 ("etnaviv"), r8 -> the statistics (struct
+			 etna_stats in core/etna.h: words, read only)
+     EtnaRender_Open  r0 = flags (0) -> r0 = file (from 1)
+     EtnaRender_Close r0 = file
+     EtnaRender_Ioctl r0 = file, r1 = request, r2 -> its structure
+			 -> r0 = 0, or a Linux errno negated (no error is
+			 raised for those: libdrm gives them to Mesa)
+     EtnaRender_Reset every job ended and the GPU reset; r0 bit 0:
+			 every file closed too
+     EtnaRender_Debug r0 = 0: r1 = a GPU address -> r0 = its page table
+			 entry (the bad page's address if unmapped);
+			 r0 = 1: -> r0 = the linear window's base, r1 =
+			 the command memory's GPU address, r2 = the page
+			 table's physical address, r3 = the bad page's
+
+   A file is what Linux calls an open DRM file: its own BO handles.
+   Files are closed when the Wimp task that opened them ends, and
+   RISC3D's contexts on this driver are files too.
+
+   RISC3D: the module registers as a driver of the "DRM device" kind
+   (RISC3D_Register r4 bit 0): a context is a file here, and the
+   program's Mesa (its etnaviv driver, through libdrm) sends the work
+   straight to EtnaRender_Ioctl, without RISC3D's command stream.
+   Programs reach this module only through RISC3D.
+
+   The module refuses to start anywhere but on an i.MX6, without
+   touching hardware that might not be there: RISC3D's one package
+   carries every GPU driver, and loads the first that starts.
+
+   Load options (words in any order, case ignored):
+     Size <MB>   the buffer area (else EtnaRender$Size, else 256)
+     IRQ <n>     the GPU's interrupt device number (else EtnaRender$IRQ,
+		 else 41)
+     NoWFI       wait for the GPU without the CPU's wait-for-interrupt
+     Force       start even if the machine's name isn't one known for an
+		 i.MX6 (the processor and the i.MX6's own identity
+		 register are still checked)
+
+   SPDX-License-Identifier: GPL-2.0-only
+   Copyright (c) 2026 Andrew Youll */
+#include "cmodule.h"
+#include "etna.h"
+#include "plat_imx6.h"
+
+#define VERSION 1		/* 0.01 */
+#define SWI_BASE 0xC3D80
+#define OS_ClaimDeviceVector	0x4B
+#define OS_ReleaseDeviceVector	0x4C
+#define Wimp_ReadSysInfo	0x400F2
+#define RISC3D_Register		0xC3D01		/* provisional */
+/* The 3D core's interrupt is SPI 9 (Linux's imx6qdl.dtsi), which is GIC
+   interrupt 41. RISC OS's device number for it on the i.MX6 HAL is
+   taken to be the GIC's number: NOT CONFIRMED on hardware, so it can be
+   set (the IRQ option, EtnaRender$IRQ). */
+#define IRQ_DEVICE_DEFAULT 41
+#define HAL_IRQEnable 1
+#define HAL_IRQDisable 2
+#define HAL_IRQClear 3
+
+void irq_entry (void);
+void driver_entry (void);
+void call_hal (unsigned arg, void *routine, unsigned sb);
+
+static struct etna_dev *dev;
+static void *private_word;
+static void *hal_irqclear;
+static unsigned hal_sb;
+static unsigned irq_device = IRQ_DEVICE_DEFAULT;
+static int vector_claimed, registered, was_off, forced;
+
+ERROR_BLOCK (err_swi, 0x1E6, "SWI value out of range for module EtnaRender");
+ERROR_BLOCK (err_file, 0x81D380, "Not an EtnaRender file");
+ERROR_BLOCK (err_notimx6, 0x81D381, "EtnaRender needs an i.MX6 computer (ARMX6, Wandboard)");
+ERROR_BLOCK (err_nogpu, 0x81D382, "The GPU didn't answer as a Vivante GC core, or wouldn't reset");
+ERROR_BLOCK (err_mmu2, 0x81D383, "This GPU core has the newer MMU (version 2), which EtnaRender doesn't support yet");
+ERROR_BLOCK (err_files, 0x81D384, "Too many EtnaRender files are open");
+ERROR_BLOCK (err_mem, 0x81D385, "Not enough memory for EtnaRender");
+ERROR_BLOCK (err_sync, 0x81D386, "EtnaRender takes its work through EtnaRender_Ioctl, not RISC3D_Sync");
+
+static unsigned
+this_task (void)
+{
+  regs r = {{ 5 }};
+  return swix_regs (Wimp_ReadSysInfo, &r) ? 0 : r.r[0];
+}
+
+static oserror *
+hal (unsigned entry)
+{
+  regs r = {{ irq_device, 0, 0, 0, 0, 0, 0, 0, 0, entry }};
+  return swix_regs (OS_Hardware, &r);
+}
+
+/* the interrupt (from irq_entry) */
+void
+irq_c (void)
+{
+  if (dev)
+    etna_irq (dev);
+  call_hal (irq_device, hal_irqclear, hal_sb);
+}
+
+/* ---- RISC3D ---- */
+
+static void
+register_risc3d (void)
+{
+  if (registered)
+    return;
+  regs r = {{ 0, (unsigned) driver_entry, 0, (unsigned) "EtnaRender (the i.MX6's GPU)",
+	      1, SWI_BASE + 3, (unsigned) "etnaviv" }};
+  registered = !swix_regs (RISC3D_Register, &r);
+}
+
+static void
+deregister_risc3d (void)
+{
+  if (!registered)
+    return;
+  regs r = {{ 1, (unsigned) driver_entry, 0 }};
+  swix_regs (RISC3D_Register, &r);
+  registered = 0;
+}
+
+static int
+files_open (void)
+{
+  int n = 0;
+  for (int i = 0; i < ETNA_MAX_FILES; i++)
+    n += dev->files[i].used;
+  return n;
+}
+
+static oserror *
+file_open (unsigned *handle)
+{
+  etna_service (dev);
+  int f = etna_open (dev, this_task ());
+  if (f < 0)
+    return f == -ETNA_ENOMEM ? ERR (err_mem) : ERR (err_files);
+  *handle = (unsigned) f + 1;
+  return 0;
+}
+
+/* Recovery after a program failed: the GPU reset, every job ended
+   (their fences let go, as failed), and with all, every file closed
+   with its buffers. */
+static oserror *
+recover (int all, int report)
+{
+  etna_cancel_all (dev);
+  int closed = 0;
+  if (all)
+    for (int f = 0; f < ETNA_MAX_FILES; f++)
+      if (dev->files[f].used)
+	{
+	  etna_close (dev, f);
+	  closed++;
+	}
+  if (report)
+    {
+      write0 ("The GPU was reset and its work ended.");
+      if (all)
+	{
+	  write0 (" Files closed: ");
+	  write_dec ((unsigned) closed);
+	}
+      newline ();
+    }
+  return 0;
+}
+
+/* RISC3D's calls: r0 = 0 open -> r0 = our file; 1 close r1 = file;
+   2 sync: not for this kind of driver; 3 describe: r0 = 0, on a GPU */
+oserror *
+driver_call (regs *r)
+{
+  switch (r->r[0])
+    {
+    case 0:
+      {
+	unsigned h;
+	oserror *e = file_open (&h);
+	if (e)
+	  return e;
+	r->r[0] = h;
+	r->r[1] = 0;
+	r->r[2] = 0;
+	return 0;
+      }
+    case 1:
+      etna_close (dev, (int) r->r[1] - 1);
+      return 0;
+    case 3:
+      r->r[0] = 0;
+      return 0;
+    }
+  return ERR (err_sync);
+}
+
+/* ---- the module ---- */
+
+oserror *
+mod_swi (unsigned number, regs *r)
+{
+  int f = (int) r->r[0] - 1;
+  if (!dev)
+    return ERR (err_swi);
+  switch (number)
+    {
+    case 0:
+      r->r[0] = VERSION;
+      r->r[1] = dev->identity.model;
+      r->r[2] = dev->identity.revision;
+      r->r[3] = dev->base_rate_core;
+      r->r[4] = dev->area_pages * ETNA_PAGE;
+      r->r[5] = dev->pages_used * ETNA_PAGE;
+      r->r[6] = (unsigned) files_open ();
+      r->r[7] = (unsigned) "etnaviv";
+      r->r[8] = (unsigned) &dev->stats;		/* read only: struct etna_stats */
+      return 0;
+    case 1:
+      return file_open (&r->r[0]);
+    case 2:
+      if (!etna_file_valid (dev, f))
+	return ERR (err_file);
+      etna_close (dev, f);
+      return 0;
+    case 3:
+      if (!etna_file_valid (dev, f))
+	return ERR (err_file);
+      r->r[0] = (unsigned) etna_ioctl (dev, f, r->r[1], (void *) r->r[2]);
+      return 0;
+    case 4:
+      return recover ((r->r[0] & 1) != 0, 0);
+    case 5:
+      if (r->r[0] == 0)
+	{
+	  uint32_t page = (r->r[1] - GPU_MEM_START) / ETNA_PAGE;
+	  r->r[0] = r->r[1] >= GPU_MEM_START && page < PT_ENTRIES ? dev->pt[page] : 0;
+	  return 0;
+	}
+      if (r->r[0] == 1)
+	{
+	  r->r[0] = dev->memory_base;
+	  r->r[1] = dev->cmdbuf_iova;
+	  r->r[2] = dev->pt_pa;
+	  r->r[3] = dev->bad_page_pa;
+	  return 0;
+	}
+      return ERR (err_swi);
+    }
+  return ERR (err_swi);
+}
+
+void
+mod_service (regs *r)
+{
+  if (!dev)
+    return;
+  switch (r->r[1])
+    {
+    case 0x53:				/* Service_WimpCloseDown: r2 = task */
+      for (int f = 0; f < ETNA_MAX_FILES; f++)
+	if (dev->files[f].used && dev->files[f].owner && dev->files[f].owner == r->r[2])
+	  etna_close (dev, f);
+      break;
+    case 0x45:				/* Service_PreReset: no more interrupts */
+      gpu_write (dev, VIVS_HI_INTR_ENBL, 0);
+      break;
+    case 0xDA:				/* Service_ModulePostInit: r2 -> title */
+      {
+	const char *t = (const char *) r->r[2], *want = "RISC3D";
+	int i = 0;
+	while (t && want[i] && t[i] == want[i])
+	  i++;
+	if (t && !want[i] && t[i] < ' ')
+	  {
+	    registered = 0;			/* a new RISC3D knows nothing of us */
+	    register_risc3d ();
+	  }
+	break;
+      }
+    }
+}
+
+oserror *
+mod_final (int fatal)
+{
+  (void) fatal;
+  deregister_risc3d ();
+  if (dev && dev->scratch)
+    etna_fini (dev);
+  if (vector_claimed)
+    {
+      hal (HAL_IRQDisable);
+      regs r = {{ irq_device, (unsigned) irq_entry, (unsigned) private_word }};
+      swix_regs (OS_ReleaseDeviceVector, &r);
+      vector_claimed = 0;
+    }
+  /* (the GPU is left powered and clocked: turning the PU domain off
+     would also turn the video codec off, which isn't ours) */
+  imx6_memory_free ();
+  plat_free (dev);
+  dev = 0;
+  return 0;
+}
+
+static uint32_t
+parse_dec (const char *s)
+{
+  uint32_t v = 0;
+  while (*s == ' ' || *s == '=')
+    s++;
+  while (*s >= '0' && *s <= '9')
+    v = v * 10 + (uint32_t) (*s++ - '0');
+  return v;
+}
+
+static int
+word_is (const char *t, const char *word)
+{
+  int i = 0;
+  while (word[i] && (t[i] | 32) == word[i])
+    i++;
+  return !word[i] && (t[i] <= ' ' || t[i] == '=');
+}
+
+static uint32_t
+variable (const char *name)
+{
+  char buf[16];
+  regs r = {{ (unsigned) name, (unsigned) buf, sizeof buf - 1, 0, 0 }};
+  if (swix_regs (OS_ReadVarVal, &r))
+    return 0;
+  buf[r.r[2] < sizeof buf ? r.r[2] : sizeof buf - 1] = 0;
+  return parse_dec (buf);
+}
+
+oserror *
+mod_init (const char *tail, int instance, void *pw)
+{
+  (void) instance;
+  private_word = pw;
+  imx6_no_wfi = 0;
+  imx6_area_mb = 0;
+  irq_device = 0;
+  forced = 0;
+  for (const char *t = tail; t && *t >= ' ';)
+    {
+      while (*t == ' ')
+	t++;
+      if (*t == '-')
+	t++;
+      if (word_is (t, "nowfi"))
+	imx6_no_wfi = 1;
+      else if (word_is (t, "force"))
+	forced = 1;
+      else if (word_is (t, "size") || word_is (t, "irq"))
+	{
+	  int size = (t[0] | 32) == 's';
+	  t += size ? 4 : 3;
+	  while (*t == ' ' || *t == '=')
+	    t++;
+	  if (size)
+	    imx6_area_mb = parse_dec (t);
+	  else
+	    irq_device = parse_dec (t);
+	}
+      while (*t > ' ')
+	t++;
+    }
+  if (!imx6_area_mb)
+    imx6_area_mb = variable ("EtnaRender$Size");
+  if (!imx6_area_mb)
+    imx6_area_mb = 256;
+  if (imx6_area_mb < 16)
+    imx6_area_mb = 16;
+  if (imx6_area_mb > 1024)
+    imx6_area_mb = 1024;
+  if (!irq_device)
+    irq_device = variable ("EtnaRender$IRQ");
+  if (!irq_device)
+    irq_device = IRQ_DEVICE_DEFAULT;
+
+  /* Is this an i.MX6? First what can be asked without touching any
+     hardware: the processor (every i.MX6 is a Cortex-A9) and the
+     machine's name. Only then the i.MX6's own identity register. */
+  if (!imx6_cpu_is_a9 ())
+    return ERR (err_notimx6);
+  if (!forced && !imx6_name_matches (imx6_platform_name ()))
+    return ERR (err_notimx6);
+  oserror *e = imx6_map ();
+  if (e)
+    return e;
+  if (!imx6_is_imx6 (imx6_digprog ()))
+    return ERR (err_notimx6);
+
+  e = imx6_power_on (&was_off);
+  if (!e)
+    e = imx6_map_gpu ();
+  if (e)
+    return e;
+
+  dev = plat_alloc (sizeof *dev);
+  if (!dev)
+    return ERR (err_mem);
+  e = imx6_memory (dev);
+  if (e)
+    goto fail;
+  dev->base_rate_core = imx6_core_rate ();
+  int ret = etna_init (dev);
+  if (ret)
+    {
+      e = ret == -ETNA_ENOMEM ? ERR (err_mem)
+	: ret == -ETNA_EOPNOTSUPP ? ERR (err_mmu2) : ERR (err_nogpu);
+      goto fail;
+    }
+
+  regs h = {{ 0, 0, 0, 0, 0, 0, 0, 0, 1, HAL_IRQClear }};	/* OS_Hardware 1 */
+  e = swix_regs (OS_Hardware, &h);
+  if (e)
+    goto fail;
+  hal_irqclear = (void *) h.r[0];
+  hal_sb = h.r[1];
+  regs c = {{ irq_device, (unsigned) irq_entry, (unsigned) pw }};
+  e = swix_regs (OS_ClaimDeviceVector, &c);
+  if (e)
+    goto fail;
+  vector_claimed = 1;
+  e = hal (HAL_IRQEnable);
+  if (e)
+    goto fail;
+
+  register_risc3d ();
+  return 0;
+
+fail:
+  mod_final (1);
+  return e;
+}
+
+/* ---- *commands ---- */
+
+static void
+line (const char *label, uint32_t v)
+{
+  write0 (label);
+  write_dec (v);
+  newline ();
+}
+
+static void
+hex (const char *label, uint32_t v)
+{
+  write0 (label);
+  write0 ("&");
+  write_hex8 (v);
+}
+
+static void
+show_power (const char *when, const struct imx6_power *p)
+{
+  write0 (when);
+  newline ();
+  hex ("  DIGPROG ", p->digprog);
+  hex ("  PMU_REG_CORE ", p->reg_core);
+  write0 (" (PU target ");
+  write_dec ((p->reg_core >> 9) & 0x1F);
+  write0 (", SoC target ");
+  write_dec ((p->reg_core >> 18) & 0x1F);
+  write0 (")");
+  newline ();
+  hex ("  GPC_CNTR ", p->gpc_cntr);
+  hex ("  PGC_GPU_CTRL ", p->pgc_gpu_ctrl);
+  hex ("  PGC_GPU_SR ", p->pgc_gpu_sr);
+  newline ();
+  hex ("  CCGR1 ", p->ccgr1);
+  hex ("  CCGR3 ", p->ccgr3);
+  hex ("  CCGR6 ", p->ccgr6);
+  hex ("  CBCMR ", p->cbcmr);
+  newline ();
+}
+
+static void
+show_hang (const char *what, const struct etna_hang *h)
+{
+  if (!h->seq)
+    return;
+  write0 (what);
+  write0 (": job ");
+  write_dec (h->seq);
+  hex (", its stream at ", h->stream_va);
+  write0 (" (");
+  write_dec (h->stream_bytes);
+  write0 (" bytes)");
+  newline ();
+  hex ("  FE address ", h->dma_address);
+  hex (" low ", h->dma_low);
+  hex (" high ", h->dma_high);
+  hex (" state ", h->dma_state);
+  hex (" status ", h->dma_status);
+  newline ();
+  hex ("  idle ", h->idle);
+  hex (" AXI ", h->axi);
+  hex (" clock control ", h->clock_control);
+  newline ();
+  if (h->words_at)
+    {
+      hex ("  at ", h->words_at);
+      write0 (":");
+      for (int i = 0; i < 8; i++)
+	hex (" ", h->words[i]);
+      newline ();
+    }
+}
+
+oserror *
+mod_command (int index, const char *tail, int argc)
+{
+  if (!dev)
+    return 0;
+  if (index == 2)
+    return recover (argc > 0 && (tail[0] | 32) == 'a', 1);
+  if (index == 1)
+    {
+      struct imx6_power now;
+      imx6_read_power (&now);
+      show_power ("When EtnaRender started:", &imx6_power_at_load);
+      show_power ("Now:", &now);
+      write0 (was_off ? "The PU supply was off: EtnaRender turned it on."
+		      : "The PU supply was on already.");
+      newline ();
+      return 0;
+    }
+
+  etna_service (dev);
+  struct etna_stats *s = &dev->stats;
+  struct etnaviv_chip_identity *id = &dev->identity;
+  write0 ("Vivante GC");
+  write_hex8 (id->model);
+  write0 (" revision ");
+  write_hex8 (id->revision);
+  newline ();
+  hex ("Features ", id->features);
+  hex (" minor ", id->minor_features0);
+  hex (" ", id->minor_features1);
+  hex (" ", id->minor_features2);
+  hex (" ", id->minor_features3);
+  newline ();
+  write0 ("Pixel pipes ");
+  write_dec (id->pixel_pipes);
+  write0 (", shader cores ");
+  write_dec (id->shader_core_count);
+  write0 (", streams ");
+  write_dec (id->stream_count);
+  write0 (", instructions ");
+  write_dec (id->instruction_count);
+  write0 (", varyings ");
+  write_dec (id->varyings_count);
+  newline ();
+  line ("Core clock (MHz):      ", dev->base_rate_core / 1000000);
+  line ("Interrupt device:      ", irq_device);
+  line ("Buffer memory (KB):    ", dev->area_pages * 4);
+  line ("  in use (KB):         ", dev->pages_used * 4);
+  hex ("Linear window base:    ", dev->memory_base);
+  newline ();
+  hex ("Command memory at:     ", dev->cmd_pa);
+  hex (" (GPU address ", dev->cmdbuf_iova);
+  write0 (")");
+  newline ();
+  hex ("Page table at:         ", dev->pt_pa);
+  newline ();
+  line ("Files open:            ", (unsigned) files_open ());
+  line ("Jobs:                  ", s->jobs);
+  line ("Interrupts:            ", s->irqs);
+  line ("  with nothing to do:  ", s->irqs_empty);
+  line ("Events:                ", s->events);
+  line ("Timeouts:              ", s->timeouts);
+  line ("Resets:                ", s->resets);
+  line ("  that failed:         ", s->reset_failures);
+  line ("  jobs run again after:", s->requeued);
+  line ("MMU faults:            ", s->mmu_faults);
+  line ("Bus errors:            ", s->bus_errors);
+  line ("Streams refused:       ", s->stream_refused);
+  line ("Waits for room:        ", s->space_waits);
+  line ("MMU flushes:           ", s->mmu_flushes);
+  line ("Pipe switches:         ", s->pipe_switches);
+  show_hang ("First hang", &s->first_hang);
+  if (s->timeouts > 1)
+    show_hang ("Last hang", &s->last_hang);
+  for (unsigned i = imx6_log_next > IMX6_LOG ? imx6_log_next - IMX6_LOG : 0; i < imx6_log_next; i++)
+    {
+      write0 ("Log: ");
+      write0 (imx6_log[i % IMX6_LOG].msg);
+      write0 (" &");
+      write_hex8 (imx6_log[i % IMX6_LOG].value);
+      newline ();
+    }
+  return 0;
+}

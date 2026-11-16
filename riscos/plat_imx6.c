@@ -1,0 +1,579 @@
+/* plat_imx6.c: the i.MX6 under RISC OS: registers, power, clocks,
+   memory and waits for the core (etna_plat.h).
+
+   NOTHING IN THIS FILE HAS RUN ON AN i.MX6 YET. The addresses, the bits
+   and the sequences are Linux's (given below); what RISC OS's i.MX6 HAL
+   has done to the same registers before this module loads isn't known,
+   so the module records what it found (*EtnaPower) and changes as
+   little as it can.
+
+   The GPU (Linux's arch/arm/boot/dts/nxp/imx/imx6qdl.dtsi, gpu_3d): the
+   3D core's registers at &00130000 (16 KB), interrupt SPI 9, clocks
+   gpu3d_axi/gpu3d_core/gpu3d_shader, power domain PU.
+
+   Power (Linux's drivers/pmdomain/imx/gpc.c, imx6_pm_domain_power_on,
+   and drivers/regulator/anatop-regulator.c): the PU domain (GPU and
+   VPU) has its own supply, the LDO "vddpu" in the anatop block
+   (PMU_REG_CORE at &020C8140, target in bits 9-13: 0 is off, 1-30 are
+   0.725 V upwards in 25 mV steps, 31 is the pass transistor fully on),
+   and a power gate in the GPC (&020DC000). Linux, each time it starts:
+   turns the supply on, turns on the clocks of everything in the domain
+   (so that their resets take), sets PGC_GPU_CTRL's bit 0, asks GPC_CNTR
+   for a power-up (bit 1) and waits for the bit to clear, waits 5 us,
+   and turns the clocks off again. This does the same, except that the
+   3D core's clock stays on and the others go back to how they were.
+   The supply's target, if it was off, is the SoC supply's (bits 18-22):
+   the two must be within a few tens of mV of each other, and Linux's
+   device trees for the i.MX6 keep them equal.
+
+   Clocks (Linux's drivers/clk/imx/clk-imx6q.c): the gates are in the
+   CCM (&020C4000): gpu3d_core CCGR1 bits 26-27, gpu2d_core CCGR1 bits
+   24-25, openvg_axi CCGR3 bits 30-31, vpu_axi CCGR6 bits 14-15. The 3D
+   core's clock is one of four sources (CBCMR bits 4-5) divided by CBCMR
+   bits 26-28 plus one; the sources are left as they are.
+
+   Memory:
+   - The BOs: a physical memory pool (PMP) "EtnaRender buffers". A BO's
+     pages are claimed from RISC OS one by one, locked so that the OS
+     never moves them, and mapped where the BO sits in the area, not
+     cached but bufferable (Linux maps etnaviv's write-combined),
+     readable and writable by programs.
+   - The GPU's page table: 2 MB, physically contiguous, in its own PMP,
+     plus the "bad page" that unmapped addresses lead to.
+   - The command memory: 256 KB, physically contiguous, its own PMP.
+   The last two aren't accessible to programs.
+
+   SPDX-License-Identifier: GPL-2.0-only
+   Copyright (c) 2026 Andrew Youll */
+#include "cmodule.h"
+#include "etna.h"
+#include "plat_imx6.h"
+
+#define OS_ReadMonotonicTime	0x42
+#define OS_ReadSysInfo		0x58
+#define OS_Memory		0x68
+
+#define GPU3D_BASE	0x00130000u
+#define CCM_BASE	0x020C4000u
+#define CCM_CBCMR	0x18u
+#define CCM_CCGR1	0x6Cu
+#define CCM_CCGR3	0x74u
+#define CCM_CCGR6	0x80u
+#define ANATOP_BASE	0x020C8000u
+#define PMU_REG_CORE	0x140u
+#define PMU_MISC2	0x170u
+#define USB_ANALOG_DIGPROG 0x260u
+#define GPC_BASE	0x020DC000u
+#define GPC_CNTR	0x000u
+#define GPC_PGC_GPU_CTRL 0x260u
+#define GPC_PGC_GPU_SR	0x26Cu
+#define GPU_VPU_PUP_REQ	(1u << 1)
+
+/* OS_DynamicArea */
+#define DA_FLAG_NOT_DRAGGABLE	(1u << 7)
+#define DA_FLAG_REQUIRES_PAGES	(1u << 8)
+#define DA_FLAG_IS_PMP		(1u << 20)
+#define PAGE_AP_USER_RW		0u
+#define PAGE_AP_PRIVILEGED	2u
+#define PAGE_NOT_CACHEABLE	(1u << 5)	/* bufferable: Normal, non-cacheable */
+#define PAGE_LOCK		(1u << 15)
+#define DA_CLAIM_ANY		0xFFFFFFFEu	/* -2: the kernel picks */
+#define DA_RELEASE		0xFFFFFFFFu	/* -1 */
+
+struct pmp { unsigned area; uint8_t *base; uint32_t pages; };
+
+struct imx6
+{
+  volatile uint32_t *gpu, *ccm, *anatop, *gpc;	/* permanent mappings */
+  struct pmp bo, pt, cmd;
+};
+static struct imx6 imx6;
+struct imx6_power imx6_power_at_load;
+
+ERROR_BLOCK (err_powerup, 0x81D387, "The i.MX6's power controller didn't finish powering the GPU up");
+ERROR_BLOCK (err_contig, 0x81D388, "There isn't enough contiguous memory for the GPU's page table and command memory");
+ERROR_BLOCK (err_reach, 0x81D389, "EtnaRender's memory is above 4 GB, out of the GPU's reach");
+
+/* ---- registers ---- */
+
+uint32_t
+etna_rd (struct etna_dev *gpu, uint32_t reg)
+{
+  (void) gpu;
+  return imx6.gpu[reg / 4];
+}
+
+void
+etna_wr (struct etna_dev *gpu, uint32_t reg, uint32_t val)
+{
+  (void) gpu;
+  imx6.gpu[reg / 4] = val;
+}
+
+/* ---- which machine ---- */
+
+/* the CPU's main ID register: a Cortex-A9 is implementer &41 (ARM),
+   part &C09 */
+int
+imx6_cpu_is_a9 (void)
+{
+  uint32_t midr;
+  __asm__ volatile ("mrc p15, 0, %0, c0, c0, 0" : "=r" (midr));
+  return (midr >> 24) == 0x41 && ((midr >> 4) & 0xFFF) == 0xC09;
+}
+
+const char *
+imx6_platform_name (void)
+{
+  regs r = {{ 9, 7 }};
+  if (swix_regs (OS_ReadSysInfo, &r))
+    return 0;
+  return (const char *) r.r[0];
+}
+
+static int
+has (const char *s, const char *word)
+{
+  for (; *s; s++)
+    {
+      int i = 0;
+      while (word[i] && (s[i] | 32) == word[i])
+	i++;
+      if (!word[i])
+	return 1;
+    }
+  return 0;
+}
+
+/* The HAL's name for the machine, where the name is one an i.MX6 HAL
+   would give. Which name RISC OS's i.MX6 ROM gives isn't known for
+   certain, so anything with "mx6" (iMx6, i.MX6, ARMX6), "i.mx" or
+   "wandboard" in it is taken; the module's Force option skips this
+   test. */
+int
+imx6_name_matches (const char *name)
+{
+  return name && (has (name, "mx6") || has (name, "i.mx") || has (name, "wandboard"));
+}
+
+static oserror *
+map (uint32_t pa, uint32_t bytes, volatile uint32_t **where)
+{
+  regs r = {{ 13, pa, bytes }};
+  oserror *e = swix_regs (OS_Memory, &r);
+  if (!e)
+    *where = (volatile uint32_t *) r.r[3];
+  return e;
+}
+
+oserror *
+imx6_map (void)
+{
+  oserror *e = map (ANATOP_BASE, 0x1000, &imx6.anatop);
+  if (!e)
+    e = map (CCM_BASE, 0x1000, &imx6.ccm);
+  if (!e)
+    e = map (GPC_BASE, 0x1000, &imx6.gpc);
+  return e;
+}
+
+oserror *
+imx6_map_gpu (void)
+{
+  return map (GPU3D_BASE, 0x4000, &imx6.gpu);
+}
+
+uint32_t
+imx6_digprog (void)
+{
+  return imx6.anatop[USB_ANALOG_DIGPROG / 4];
+}
+
+/* USB_ANALOG_DIGPROG's bits 16-23: &63 is the i.MX6 Quad and Dual (and
+   QuadPlus), &61 the DualLite and Solo (Linux's arch/arm/mach-imx/
+   mxc.h, MXC_CPU_IMX6Q and MXC_CPU_IMX6DL) */
+int
+imx6_is_imx6 (uint32_t digprog)
+{
+  uint32_t major = (digprog >> 16) & 0xFF;
+  return major == 0x63 || major == 0x61;
+}
+
+void
+imx6_read_power (struct imx6_power *p)
+{
+  p->digprog = imx6.anatop[USB_ANALOG_DIGPROG / 4];
+  p->reg_core = imx6.anatop[PMU_REG_CORE / 4];
+  p->gpc_cntr = imx6.gpc[GPC_CNTR / 4];
+  p->pgc_gpu_ctrl = imx6.gpc[GPC_PGC_GPU_CTRL / 4];
+  p->pgc_gpu_sr = imx6.gpc[GPC_PGC_GPU_SR / 4];
+  p->ccgr1 = imx6.ccm[CCM_CCGR1 / 4];
+  p->ccgr3 = imx6.ccm[CCM_CCGR3 / 4];
+  p->ccgr6 = imx6.ccm[CCM_CCGR6 / 4];
+  p->cbcmr = imx6.ccm[CCM_CBCMR / 4];
+}
+
+/* ---- waits ---- */
+
+/* A loop, not a timer: RISC OS's clock stands still with interrupts
+   off, and the Cortex-A9 has no generic timer. 500 turns a microsecond
+   is at least a microsecond on anything up to several GHz (each turn
+   loads and stores the counter). */
+void
+plat_udelay (uint32_t us)
+{
+  for (volatile uint32_t i = 0; i < us * 500u; i++)
+    ;
+}
+
+/* ---- power and clocks (Linux's imx6_pm_domain_power_on) ---- */
+
+oserror *
+imx6_power_on (int *was_off)
+{
+  imx6_read_power (&imx6_power_at_load);
+
+  /* the supply (Linux: regulator_enable on "vddpu") */
+  uint32_t reg = imx6.anatop[PMU_REG_CORE / 4];
+  uint32_t pu = (reg >> 9) & 0x1F, soc = (reg >> 18) & 0x1F;
+  *was_off = pu == 0;
+  if (pu == 0)
+    {
+      uint32_t sel = soc ? soc : 0x10;		/* (0x10: 1.1 V) */
+      imx6.anatop[PMU_REG_CORE / 4] = (reg & ~(0x1Fu << 9)) | (sel << 9);
+      /* Linux's anatop_regmap_set_voltage_time_sel: steps * (64 <<
+	 REG1_STEP_TIME) cycles of 24 MHz, + 1 us; the device tree adds
+	 380 us (regulator-enable-ramp-delay) */
+      uint32_t step = (imx6.anatop[PMU_MISC2 / 4] >> 26) & 3;
+      uint32_t steps = sel == 0x1F ? 30 : sel;
+      plat_udelay (steps * (64u << step) / 24 + 1 + 380);
+    }
+
+  /* the clocks of everything in the domain, while it comes out of
+     reset (Linux: "Enable reset clocks for all devices in the domain") */
+  uint32_t ccgr1 = imx6.ccm[CCM_CCGR1 / 4], ccgr3 = imx6.ccm[CCM_CCGR3 / 4];
+  uint32_t ccgr6 = imx6.ccm[CCM_CCGR6 / 4];
+  imx6.ccm[CCM_CCGR1 / 4] = ccgr1 | (3u << 26) | (3u << 24);
+  imx6.ccm[CCM_CCGR3 / 4] = ccgr3 | (3u << 30);
+  imx6.ccm[CCM_CCGR6 / 4] = ccgr6 | (3u << 14);
+
+  /* Gate off domain when powered down */
+  imx6.gpc[GPC_PGC_GPU_CTRL / 4] |= 1;
+
+  /* Request GPC to power up domain */
+  imx6.gpc[GPC_CNTR / 4] |= GPU_VPU_PUP_REQ;
+
+  /* Wait for the PGC to handle the request (Linux gives it 50 us and
+     carries on; this gives it 10 ms and gives up) */
+  oserror *e = 0;
+  uint32_t n;
+  for (n = 0; imx6.gpc[GPC_CNTR / 4] & GPU_VPU_PUP_REQ; n++)
+    {
+      if (n >= 10000)
+	{
+	  e = ERR (err_powerup);
+	  break;
+	}
+      plat_udelay (1);
+    }
+
+  /* Wait for reset to propagate through peripherals */
+  plat_udelay (10);
+
+  /* the other devices' clocks as they were; the 3D core's stays on */
+  imx6.ccm[CCM_CCGR1 / 4] = (ccgr1 & ~(3u << 26)) | (3u << 26);
+  imx6.ccm[CCM_CCGR3 / 4] = ccgr3;
+  imx6.ccm[CCM_CCGR6 / 4] = ccgr6;
+  /* (Linux's etnaviv_gpu_reset_deassert: 128 core clock cycles before
+     any activity on the bus; 1 us covers it) */
+  plat_udelay (2);
+  return e;
+}
+
+/* The 3D core's clock from the CCM, taking the sources at the rates
+   Linux names them by (clk-imx6q.c's gpu3d_core_sels): mmdc_ch0_axi
+   (528 MHz), pll3_usb_otg (480), pll2_pfd1_594m, pll2_pfd2_396m. Only
+   used to choose how long the idle front end waits between looks. */
+uint32_t
+imx6_core_rate (void)
+{
+  static const uint32_t khz[4] = { 528000, 480000, 594000, 396000 };
+  uint32_t cbcmr = imx6.ccm[CCM_CBCMR / 4];
+  uint32_t div = ((cbcmr >> 26) & 7) + 1;
+  uint32_t n = khz[(cbcmr >> 4) & 3], q = 0;
+  /* (a division written out: the module has no C library to divide
+     by a variable with) */
+  for (int b = 19; b >= 0; b--)
+    if ((n >> b) >= div)
+      {
+	n -= div << b;
+	q |= 1u << b;
+      }
+  return q * 1000u;
+}
+
+/* ---- memory ---- */
+
+static oserror *
+pmp_create (struct pmp *a, const char *name, uint32_t pages)
+{
+  regs r = {{ 0, (unsigned) -1, 0, (unsigned) -1,
+	      DA_FLAG_NOT_DRAGGABLE | DA_FLAG_REQUIRES_PAGES | DA_FLAG_IS_PMP,
+	      pages * 4096, (unsigned) pmp_handler, (unsigned) -1,
+	      (unsigned) name, pages }};
+  oserror *e = swix_regs (OS_DynamicArea, &r);
+  if (e)
+    return e;
+  a->area = r.r[1];
+  a->base = (uint8_t *) r.r[3];
+  a->pages = pages;
+  return 0;
+}
+
+static void
+pmp_remove (struct pmp *a)
+{
+  if (!a->area)
+    return;
+  regs r = {{ 1, a->area }};
+  swix_regs (OS_DynamicArea, &r);
+  a->area = 0;
+}
+
+/* entries of 3 words, in batches */
+#define BATCH 64
+
+static oserror *
+pmp_op (struct pmp *a, int reason, uint32_t *list, uint32_t n)
+{
+  regs r = {{ (unsigned) reason, a->area, (unsigned) list, n }};
+  return swix_regs (OS_DynamicArea, &r);
+}
+
+static void
+pmp_unmap_release (struct pmp *a, uint32_t first, uint32_t n)
+{
+  uint32_t list[BATCH * 3];
+  for (uint32_t done = 0; done < n;)
+    {
+      uint32_t k = n - done > BATCH ? BATCH : n - done;
+      for (uint32_t i = 0; i < k; i++)
+	{
+	  list[i * 3] = first + done + i;
+	  list[i * 3 + 1] = DA_RELEASE;
+	  list[i * 3 + 2] = 0;
+	}
+      pmp_op (a, 22, list, k);		/* unmap */
+      pmp_op (a, 21, list, k);		/* release */
+      done += k;
+    }
+}
+
+/* Claim pages first..first+n-1 (any physical pages, or from phys_page
+   on if it isn't -1) and map them at the same place, not cached. */
+static oserror *
+pmp_claim_map (struct pmp *a, uint32_t first, uint32_t n, uint32_t phys_page, uint32_t ap)
+{
+  uint32_t list[BATCH * 3];
+  for (uint32_t done = 0; done < n;)
+    {
+      uint32_t k = n - done > BATCH ? BATCH : n - done;
+      for (uint32_t i = 0; i < k; i++)
+	{
+	  list[i * 3] = first + done + i;
+	  list[i * 3 + 1] = phys_page == DA_RELEASE ? DA_CLAIM_ANY : phys_page + done + i;
+	  list[i * 3 + 2] = PAGE_LOCK;
+	}
+      oserror *e = pmp_op (a, 21, list, k);
+      if (!e)
+	{
+	  for (uint32_t i = 0; i < k; i++)
+	    list[i * 3 + 1] = list[i * 3],
+	      list[i * 3 + 2] = ap | PAGE_NOT_CACHEABLE | PAGE_LOCK;
+	  e = pmp_op (a, 22, list, k);
+	}
+      if (e)
+	{
+	  pmp_unmap_release (a, first, done + k);
+	  return e;
+	}
+      done += k;
+    }
+  return 0;
+}
+
+/* OS_Memory 65: a logical address's physical address (64-bit). 0 if
+   there is none or it is beyond 4 GB (MMU version 1's entries and the
+   GPU's registers hold 32 bits). */
+static uint32_t
+pa_of (const void *va)
+{
+  regs r = {{ 65, (unsigned) va }};
+  if (swix_regs (OS_Memory, &r) || r.r[1])
+    return 0;
+  return r.r[0];
+}
+
+int
+plat_pages_claim (struct etna_dev *gpu, uint32_t first, uint32_t n)
+{
+  (void) gpu;
+  return pmp_claim_map (&imx6.bo, first, n, DA_RELEASE, PAGE_AP_USER_RW) ? -1 : 0;
+}
+
+void
+plat_pages_release (struct etna_dev *gpu, uint32_t first, uint32_t n)
+{
+  (void) gpu;
+  pmp_unmap_release (&imx6.bo, first, n);
+}
+
+uint32_t
+plat_page_pa (struct etna_dev *gpu, uint32_t page)
+{
+  (void) gpu;
+  return pa_of (imx6.bo.base + page * 4096);
+}
+
+/* a PMP of pages + extra pages, the first "pages" of them physically
+   contiguous (OS_Memory 12's recommendation, then checked) */
+static oserror *
+contiguous (struct pmp *a, const char *name, uint32_t pages, uint32_t extra)
+{
+  oserror *e = pmp_create (a, name, pages + extra);
+  if (e)
+    return e;
+  regs r = {{ 12, pages << 12, 12 }};
+  if (swix_regs (OS_Memory, &r))
+    return ERR (err_contig);
+  e = pmp_claim_map (a, 0, pages, r.r[3], PAGE_AP_PRIVILEGED);
+  if (!e && extra)
+    e = pmp_claim_map (a, pages, extra, DA_RELEASE, PAGE_AP_PRIVILEGED);
+  if (e)
+    return e;
+  uint32_t pa = pa_of (a->base);
+  if (!pa || (extra && !pa_of (a->base + pages * 4096)))
+    return ERR (err_reach);
+  for (uint32_t i = 1; i < pages; i++)
+    if (pa_of (a->base + i * 4096) != pa + i * 4096)
+      return ERR (err_contig);
+  return 0;
+}
+
+/* The BO area: imx6_area_mb (the Size load option or EtnaRender$Size,
+   256 MB if neither), halved down to 16 MB while the address space
+   can't take it. Only address space: pages are claimed for BOs as they
+   are made. Then the page table with the bad page, and the command
+   memory. */
+oserror *
+imx6_memory (struct etna_dev *gpu)
+{
+  oserror *e = 0;
+  for (uint32_t mb = imx6_area_mb; mb >= 16; mb /= 2)
+    if (!(e = pmp_create (&imx6.bo, "EtnaRender buffers", mb * 256)))
+      break;
+  if (e)
+    return e;
+  e = contiguous (&imx6.pt, "EtnaRender page table", PT_SIZE / 4096, 1);
+  if (!e)
+    e = contiguous (&imx6.cmd, "EtnaRender commands", SUBALLOC_SIZE / 4096, 0);
+  if (e)
+    return e;
+  memset (imx6.cmd.base, 0, SUBALLOC_SIZE);
+  gpu->pt = (uint32_t *) imx6.pt.base;
+  gpu->pt_pa = pa_of (imx6.pt.base);
+  gpu->bad_page = (uint32_t *) (imx6.pt.base + PT_SIZE);
+  gpu->bad_page_pa = pa_of (imx6.pt.base + PT_SIZE);
+  gpu->cmd = (uint32_t *) imx6.cmd.base;
+  gpu->cmd_pa = pa_of (imx6.cmd.base);
+  gpu->area = imx6.bo.base;
+  gpu->area_pages = imx6.bo.pages;
+  return 0;
+}
+
+void
+imx6_memory_free (void)
+{
+  if (imx6.pt.area)
+    pmp_unmap_release (&imx6.pt, 0, imx6.pt.pages);
+  if (imx6.cmd.area)
+    pmp_unmap_release (&imx6.cmd, 0, imx6.cmd.pages);
+  pmp_remove (&imx6.pt);
+  pmp_remove (&imx6.cmd);
+  pmp_remove (&imx6.bo);
+}
+
+/* ---- the rest of etna_plat.h ---- */
+
+uint32_t
+plat_time_cs (void)
+{
+  regs r = {{ 0 }};
+  swix_regs (OS_ReadMonotonicTime, &r);
+  return r.r[0];
+}
+
+void
+plat_barrier (void)
+{
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
+
+unsigned
+plat_irq_off (void)
+{
+  unsigned cpsr;
+  __asm__ volatile ("mrs %0, cpsr\n\tcpsid i" : "=r" (cpsr) :: "memory");
+  return cpsr;
+}
+
+void
+plat_irq_restore (unsigned cpsr)
+{
+  if (!(cpsr & 0x80))
+    __asm__ volatile ("cpsie i" ::: "memory");
+}
+
+/* Waits for an interrupt (the GPU's, or the 100 Hz timer's) with
+   interrupts on. */
+int imx6_no_wfi;
+uint32_t imx6_area_mb = 256;
+
+void
+plat_wait (void)
+{
+  unsigned s = plat_irq_off ();
+  __asm__ volatile ("cpsie i" ::: "memory");
+  if (!imx6_no_wfi)
+    __asm__ volatile ("dsb sy\n\twfi" ::: "memory");
+  if (s & 0x80)
+    __asm__ volatile ("cpsid i" ::: "memory");
+}
+
+void *
+plat_alloc (size_t bytes)
+{
+  void *p = rma_claim (bytes);
+  if (p)
+    memset (p, 0, bytes);
+  return p;
+}
+
+void
+plat_free (void *p)
+{
+  rma_free (p);
+}
+
+/* the last few messages, for *EtnaRender (safe with interrupts off) */
+struct imx6_log imx6_log[IMX6_LOG];
+unsigned imx6_log_next;
+
+void
+plat_log (struct etna_dev *gpu, const char *msg, uint32_t value)
+{
+  (void) gpu;
+  struct imx6_log *l = &imx6_log[imx6_log_next++ % IMX6_LOG];
+  l->msg = msg;
+  l->value = value;
+}

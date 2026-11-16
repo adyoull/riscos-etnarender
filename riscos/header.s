@@ -1,0 +1,132 @@
+@ EtnaRender: the i.MX6's GPU (a Vivante GC core: GC2000 on the Quad and
+@ Dual, GC880 on the DualLite and Solo) for RISC OS, as Linux's etnaviv
+@ driver drives it. Mesa's etnaviv driver, in the program, sends it work
+@ through EtnaRender_Ioctl; RISC3D lists it as a 3D driver.
+@
+@ PROVISIONAL: the SWI chunk (&C3D80) and the error block (&81D380) are
+@ not allocated yet.
+@
+@ SPDX-License-Identifier: GPL-2.0-only
+@ Copyright (c) 2026 Andrew Youll
+
+	.syntax	unified
+	.arm
+	.section .text.header, "ax"
+	.global	module_start
+module_start:
+	.word	0				@ start
+	.word	cm_init - module_start
+	.word	cm_final - module_start
+	.word	service - module_start
+	.word	title - module_start
+	.word	help - module_start
+	.word	commands - module_start
+	.word	0xC3D80				@ SWI chunk (provisional)
+	.word	cm_swi - module_start
+	.word	swi_names - module_start
+	.word	0				@ SWI decoding code
+	.word	0				@ messages file
+	.word	flags - module_start
+
+title:	.asciz	"EtnaRender"
+help:	.asciz	"EtnaRender\t0.01 (16 Nov 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
+swi_names:
+	.asciz	"EtnaRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
+	.align	2
+commands:
+	.asciz	"EtnaRender"
+	.align	2
+	.word	cm_command_0 - module_start
+	.word	0x00000000			@ no parameters
+	.word	0
+	.word	cmd_help - module_start
+	.asciz	"EtnaPower"
+	.align	2
+	.word	cm_command_1 - module_start
+	.word	0x00000000
+	.word	0
+	.word	power_help - module_start
+	.asciz	"EtnaReset"
+	.align	2
+	.word	cm_command_2 - module_start
+	.word	0x00010000			@ 0-1 parameters
+	.word	0
+	.word	reset_help - module_start
+	.word	0
+cmd_help:
+	.asciz	"*EtnaRender shows the GPU, its memory and what it has done.\rSyntax: *EtnaRender"
+power_help:
+	.asciz	"*EtnaPower shows the i.MX6's power and clock registers for the GPU, as they are now and as they were when EtnaRender started.\rSyntax: *EtnaPower"
+reset_help:
+	.asciz	"*EtnaReset recovers the GPU after a program failed: every job running or waiting is ended (as failed) and the GPU is reset. *EtnaReset all also closes every EtnaRender file, with its buffers, for programs that stopped without closing theirs (any program still using the GPU must start again).\rSyntax: *EtnaReset [all]"
+	.align	2
+flags:	.word	1				@ 32-bit compatible
+
+	.word	0				@ (no fast table)
+@ Service_PreReset (&45), Service_WimpCloseDown (&53),
+@ Service_ModulePostInit (&DA: RISC3D has arrived)
+service:
+	teq	r1, #0x53
+	teqne	r1, #0x45
+	teqne	r1, #0xDA
+	movne	pc, lr
+	b	cm_service
+
+@ The interrupt: IRQ mode, interrupts off, r12 = our private word. The
+@ vector is claimed unshared and the interrupt always taken, so the
+@ return is through lr (PRM: OS_ClaimDeviceVector).
+	.global	irq_entry
+irq_entry:
+	stmfd	sp!, {r0-r5, r12, lr}
+	mov	r4, sp
+	bic	sp, sp, #7			@ C wants an 8-byte aligned stack
+	bl	irq_c
+	mov	sp, r4
+	ldmfd	sp!, {r0-r5, r12, pc}
+
+@ void call_hal (unsigned arg, void *routine, unsigned sb): a HAL routine
+@ found with OS_Hardware 1, called directly (no SWI from the interrupt)
+	.global	call_hal
+call_hal:
+	stmfd	sp!, {r4, r9, r12, lr}
+	mov	r9, r2
+	blx	r1
+	ldmfd	sp!, {r4, r9, r12, pc}
+
+@ The memory areas' handler: a PMP is never grown or shrunk by
+@ OS_ChangeDynamicArea (r0 = 0 PreGrow, 2 PreShrink are refused)
+	.global	pmp_handler
+pmp_handler:
+	cmp	r0, #0
+	cmpne	r0, #2
+	beq	1f
+	msr	APSR_nzcvq, #0
+	mov	pc, lr
+1:	adr	r0, pmp_error
+	msr	APSR_nzcvq, #0x10000000
+	mov	pc, lr
+pmp_error:
+	.word	0x81D38A
+	.asciz	"EtnaRender's memory can't be resized"
+	.align	2
+
+@ RISC3D's call to a driver: r0 = 0 open, 1 close, 2 sync, 3 describe
+	.global	driver_entry
+driver_entry:
+	stmfd	sp!, {r0-r9, lr}
+	mov	r0, sp
+	bl	driver_call
+	cmp	r0, #0
+	bne	1f
+	ldmfd	sp!, {r0-r9, lr}
+	msr	APSR_nzcvq, #0
+	mov	pc, lr
+1:	add	sp, sp, #4			@ r0 = the error
+	ldmfd	sp!, {r1-r9, lr}
+	msr	APSR_nzcvq, #0x10000000
+	mov	pc, lr
+
+	.include "cmodule.inc"
+	CM_COMMAND 0
+	CM_COMMAND 1
+	CM_COMMAND 2
