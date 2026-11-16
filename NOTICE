@@ -21,7 +21,7 @@ Material from other projects
 ============================
 
 1. The Linux kernel's etnaviv driver (drivers/gpu/drm/etnaviv; the tree
-   at commit 141b164bbe18, 16 November 2026, 7.4-rc4): GPL-2.0,
+   mainline at commit 141b164bbe18, 16 November 2026): GPL-2.0,
    Copyright (C) 2014-2018 Etnaviv Project.
    - core/etna_hw.c: its first part is etnaviv_gpu.c's
      etnaviv_gpu_get_param, etnaviv_is_model_rev, etnaviv_hw_specs,
