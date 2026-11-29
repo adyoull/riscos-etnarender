@@ -1,4 +1,4 @@
-EtnaRender test kit 1 (EtnaRender 0.01, 16 November 2026)
+EtnaRender test kit 2 (EtnaRender 0.02, 29 November 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -7,7 +7,8 @@ the DualLite and Solo. It is for RISC OS 5, and works with RISC3D.
 
 THIS VERSION HAS NEVER RUN ON A REAL i.MX6. It was written from Linux's
 driver for the same chip and tested against a simulation of the chip.
-This kit is the first run on hardware. It may hang the computer: save
+This kit is the first run on hardware (kit 1 was never run; use this
+one). It may hang the computer: save
 your work first, and don't run it with anything open that matters.
 
 What to do
@@ -47,16 +48,26 @@ What Check tests
 8 A command the driver must refuse
 9 That nothing went wrong on the way
 
-If test 4 fails with "No interrupt arrived"
--------------------------------------------
+If test 4 says "FAILED: its interrupt arrived"
+---------------------------------------------
 The driver guesses the processor's interrupt number on RISC OS as 41.
-If that is wrong, the first job never reports back. The number can be
-given when the driver is loaded, which needs a restart first:
+If that is wrong, the driver still works (it looks at the processor
+itself to see what has finished) and the other tests carry on, but it
+is slower than it should be. Please send Results as it is. The number
+can be given when the driver is loaded, which needs a restart first:
 
   *RMLoad <this folder>.EtnaRender IRQ 41
 
-with the number to try in place of 41. Please send Results before
-trying numbers: it shows whether the job itself ran.
+with the number to try in place of 41.
+
+Other ways to load it, if asked to try them
+-------------------------------------------
+  NoIRQ        don't use the interrupt at all
+  KeepClocks   leave the processor's clock settings as RISC OS had them
+               (the driver otherwise sets them as Linux does)
+  NoWFI        don't put the ARM to sleep while waiting
+  Force        don't go by the machine's name (CheckForce does this)
+For example: *RMLoad <this folder>.EtnaRender NoIRQ KeepClocks
 
 Commands
 --------

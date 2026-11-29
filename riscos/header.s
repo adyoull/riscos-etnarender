@@ -29,7 +29,7 @@ module_start:
 	.word	flags - module_start
 
 title:	.asciz	"EtnaRender"
-help:	.asciz	"EtnaRender\t0.01 (16 Nov 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
+help:	.asciz	"EtnaRender\t0.02 (29 Nov 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
 swi_names:
 	.asciz	"EtnaRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
 	.align	2
@@ -110,7 +110,8 @@ pmp_error:
 	.asciz	"EtnaRender's memory can't be resized"
 	.align	2
 
-@ RISC3D's call to a driver: r0 = 0 open, 1 close, 2 sync, 3 describe
+@ RISC3D's call to a driver: r0 = 0 open, 1 close, 2 sync, 3 describe,
+@ 4 hardware, 6 statistics
 	.global	driver_entry
 driver_entry:
 	stmfd	sp!, {r0-r9, lr}

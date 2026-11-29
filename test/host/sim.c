@@ -767,6 +767,94 @@ test_clear (void)
   etna_fini (gpu);
 }
 
+/* ---- without the interrupt: the service routine's look ---- */
+
+static void
+test_poll (void)
+{
+  start ();
+  sim.irq_dead = 1;
+  CHECK (etna_init (gpu) == 0);
+  int f0 = etna_open (gpu, 0x100);		/* (a file that does nothing) */
+  int f = etna_open (gpu, 0x111), f2 = etna_open (gpu, 0x222);
+  /* nothing started: a look finds nothing and touches nothing */
+  CHECK (etna_poll (gpu) == 0 && gpu->stats.polled == 0 && gpu->stats.irqs_empty == 0);
+  sim.regs[VIVS_HI_INTR_ACKNOWLEDGE / 4] = 1u << 29;
+  CHECK (etna_poll (gpu) == 0 && gpu->stats.polled == 0);
+  CHECK (sim.regs[VIVS_HI_INTR_ACKNOWLEDGE / 4] == 1u << 29);
+  sim.regs[VIVS_HI_INTR_ACKNOWLEDGE / 4] = 0;
+  /* jobs finish, and the queue beyond the GPU's four is fed, by looking */
+  for (int i = 1; i <= 9; i++)
+    CHECK (nop_job (f) == i);
+  CHECK (wait_fence (f, 9, 50) == 0);
+  CHECK (gpu->stats.jobs == 9 && gpu->stats.irqs == 0 && gpu->stats.irqs_empty == 0);
+  CHECK (gpu->stats.polled >= 3 && gpu->stats.polled_events == 9 && gpu->stats.events == 9);
+  CHECK (gpu->files[f].jobs == 9 && gpu->files[f2].jobs == 0);
+  /* large streams, back to back */
+  uint32_t *big = calloc (1, 100 * 1024);
+  for (uint32_t i = 0; i < 25600; i += 2)
+    big[i] = NOP;
+  for (int i = 10; i <= 12; i++)
+    CHECK (submit (f, big, 25600, 0, 0, 0, 0, ETNA_PIPE_3D) == i);
+  free (big);
+  CHECK (wait_fence (f, 12, 50) == 0 && gpu->stats.irqs == 0);
+  /* a hang is seen, the GPU reset, and the job behind it runs */
+  sim.freeze_at_stall = 1;
+  uint32_t stall[2] = { FE_OPCODE_STALL << 27, 0x701 };
+  CHECK (submit (f, stall, 2, 0, 0, 0, 0, ETNA_PIPE_3D) == 13);
+  CHECK (nop_job (f2) == 14);
+  uint32_t resets = gpu->stats.resets;
+  CHECK (wait_fence (f2, 14, 400) == 0);
+  CHECK (gpu->stats.resets == resets + 1 && gpu->stats.timeouts == 1 && gpu->stats.irqs == 0);
+  CHECK (gpu->files[f].resets == 1 && gpu->files[f2].resets == 0);
+  /* the hung job's second or so on the GPU is its file's time, to the
+     centisecond; the other file's job took next to none */
+  CHECK (gpu->files[f].busy_cs >= 90 && gpu->files[f].busy_cs <= 130);
+  CHECK (gpu->files[f2].busy_cs <= 3);
+  CHECK (gpu->stats.busy_cs == gpu->files[f].busy_cs + gpu->files[f2].busy_cs);
+  CHECK (gpu->files[f0].busy_cs == 0 && gpu->files[f0].jobs == 0);
+  /* no job on the GPU: no time counted, however long */
+  uint32_t busy = gpu->stats.busy_cs;
+  sim.now_cs += 500;
+  etna_service (gpu);
+  sim.now_cs += 500;
+  CHECK (test_fence (f, 14) == 0 && gpu->stats.busy_cs == busy);
+  /* a file's pages */
+  uint32_t h1 = new_bo (f, 5 * 4096, 0), h2 = new_bo (f2, 4096, 0), h3 = new_bo (f, 100, 0);
+  CHECK (gpu->files[f].pages == 6 && gpu->files[f2].pages == 1 && gpu->pages_used == 7);
+  CHECK (close_bo (f, h1) == 0 && gpu->files[f].pages == 1);
+  CHECK (close_bo (f, h3) == 0 && gpu->files[f].pages == 0 && close_bo (f2, h2) == 0);
+  CHECK (gpu->files[f2].pages == 0 && gpu->pages_used == 0);
+  /* a closed file's time isn't given to whoever opens next */
+  etna_close (gpu, f);
+  int f3 = etna_open (gpu, 0x333);
+  CHECK (f3 == f && gpu->files[f3].busy_cs == 0 && gpu->files[f3].jobs == 0 && gpu->files[f3].pages == 0);
+  /* no_poll: the look is off, and without the interrupt nothing finishes */
+  gpu->no_poll = 1;
+  uint32_t polled = gpu->stats.polled;
+  CHECK (nop_job (f2) == 15 && wait_fence (f2, 15, 20) == -ETNA_ETIMEDOUT && gpu->stats.polled == polled);
+  gpu->no_poll = 0;
+  CHECK (wait_fence (f2, 15, 20) == 0 && gpu->stats.polled == polled + 1);
+  CHECK (sim.errors == 0);
+  etna_fini (gpu);
+
+  /* with the interrupt working, the look finds nothing and counts nothing */
+  start ();
+  CHECK (etna_init (gpu) == 0);
+  f = etna_open (gpu, 0);
+  for (int i = 1; i <= 9; i++)
+    CHECK (nop_job (f) == i);
+  CHECK (wait_fence (f, 9, 50) == 0);
+  CHECK (gpu->stats.polled == 0 && gpu->stats.irqs >= 3 && gpu->stats.irqs_empty == 0 && gpu->stats.events == 9);
+  /* the look first, the interrupt after: it is empty, and nothing is done twice */
+  sim.irq_dead = 1;
+  CHECK (nop_job (f) == 10 && wait_fence (f, 10, 20) == 0 && gpu->stats.polled == 1);
+  sim.irq_dead = 0;
+  CHECK (etna_irq (gpu) == 0 && gpu->stats.irqs_empty == 1 && gpu->stats.jobs == 10 && gpu->stats.events == 10);
+  CHECK (sim.errors == 0);
+  etna_fini (gpu);
+}
+
 int
 main (void)
 {
@@ -776,6 +864,7 @@ main (void)
   test_queue ();
   test_hang ();
   test_clear ();
+  test_poll ();
   printf ("sim: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

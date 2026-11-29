@@ -24,10 +24,15 @@ void imx6_read_power (struct imx6_power *p);
 oserror *imx6_power_on (int *was_off);	/* Linux's PU domain power-on */
 oserror *imx6_map_gpu (void);
 uint32_t imx6_core_rate (void);		/* the GPU core clock, Hz, from the CCM */
+uint32_t imx6_shader_rate (void);	/* its shader clock */
+const char *imx6_source_name (uint32_t cbcmr, int shader);
+int imx6_has_shader_clock (uint32_t digprog);
 oserror *imx6_memory (struct etna_dev *gpu);
 void imx6_memory_free (void);
 void pmp_handler (void);		/* the veneer (header.s) */
 extern int imx6_no_wfi;
+extern int imx6_keep_clocks;		/* the KeepClocks option */
+extern int imx6_clocks_changed;		/* the sources were changed at start */
 extern uint32_t imx6_area_mb;
 extern struct imx6_power imx6_power_at_load;
 

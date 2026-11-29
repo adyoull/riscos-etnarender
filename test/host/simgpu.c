@@ -290,7 +290,7 @@ void
 sim_poll (struct etna_dev *gpu)
 {
   sim_step (gpu, 4096);
-  if (sim.irqs_on
+  if (sim.irqs_on && !sim.irq_dead
       && (sim.regs[VIVS_HI_INTR_ACKNOWLEDGE / 4] & sim.regs[VIVS_HI_INTR_ENBL / 4]))
     {
       sim.irqs_on = 0;

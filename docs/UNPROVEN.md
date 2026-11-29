@@ -1,9 +1,9 @@
 # What only an i.MX6 can settle
 
-EtnaRender 0.01 was written without the hardware. The GPU core's own
+EtnaRender (0.02 now) was written without the hardware. The GPU core's own
 behaviour is taken from Linux's driver, which runs on these machines
 every day; what follows is everything that rests on something else.
-Test kit 1 is ordered so that each test settles some of these.
+Test kit 2 is ordered so that each test settles some of these.
 
 ## About RISC OS on the i.MX6
 
@@ -15,9 +15,12 @@ Test kit 1 is ordered so that each test settles some of these.
    first line.*
 2. **The interrupt's device number.** The 3D core's interrupt is the
    GIC's number 41 (SPI 9). The module takes RISC OS's device number on
-   this HAL to be the same. If the HAL numbers them otherwise, the
-   first job never reports back. `IRQ <n>` and `EtnaRender$IRQ` set it.
-   *Settled by: test 4.*
+   this HAL to be the same. `IRQ <n>` and `EtnaRender$IRQ` set it.
+   From 0.02 a wrong number no longer stops anything: the driver finds
+   finished work by looking, says the interrupt isn't arriving, and
+   test 4 fails on "its interrupt arrived" alone. (Still a risk: the
+   vector for device 41 is claimed and enabled whatever it really is.
+   `NoIRQ` claims nothing.) *Settled by: test 4.*
 3. **HAL_IRQClear** is called from the handler, as on the Pi's GIC.
    Assumed right for the i.MX6's HAL too. *Test 4, and no "interrupts
    with nothing to do" piling up.*
@@ -41,6 +44,18 @@ Test kit 1 is ordered so that each test settles some of these.
    12, pages not cached but bufferable: the same RISC OS calls as
    V3DRender uses on the Pi 4, not yet used on an i.MX6.
 
+15. **The clock sources** (0.02). Set as Linux sets them, by CBCMR's
+    bits as Linux's clock driver has them. Not known: what the HAL
+    leaves in CBCMR; whether the HAL has the 3D clock on and minds it
+    being gated off for some 20 us; and the rates shown (528, 594 MHz)
+    are the sources' names in Linux, true only if the HAL leaves PLL2
+    and its PFDs at their usual settings. `*EtnaPower` shows before
+    and after; `KeepClocks` changes nothing. *Settled by: Results'
+    *EtnaPower lines, and tests 5 to 7 running clean.*
+16. **GPU time in the statistics** is counted by the service routine
+    (each request, each turn of a wait), so it is right to about a
+    centisecond a job when the interrupt works and coarser without it.
+
 ## About the GPU
 
 10. **The simulated core's identity values** (features &E0296CAD and so
@@ -63,4 +78,7 @@ Test kit 1 is ordered so that each test settles some of these.
 14. **Every buffer is uncached for the CPU.** Right, but slow to read
     back (V3DRender began the same way). Cached buffers need the
     Cortex-A9's outer cache (the i.MX6's L2) handled, which wants
-    hardware to test on.
+    hardware to test on. (Mesa 26.3 itself uses cached read-back
+    buffers on arm64 only: on 32-bit ARM it finds the cache work
+    costs more than reading uncached memory. So this may never be
+    worth doing here.)

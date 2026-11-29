@@ -1,5 +1,46 @@
 # Changes
 
+## 0.02 (29 November 2026) - not yet run on hardware
+
+Checked against Linux (mainline at a30be8b2de97: the etnaviv driver is
+unchanged since 0.01's tree), Mesa 26.3.1's etnaviv driver and what the
+lists and the web have on the i.MX6's GPU: `docs/REVIEW-2026-11-29.md`.
+
+- **The GPU's clock sources are set as Linux sets them** (its
+  `clk-imx6q.c`: "so that the maximum specified clock rates ... are
+  not exceeded"). 0.01 left them as found, which on a Quad at the
+  chip's defaults is the core at 594 MHz and the shaders at 720 MHz,
+  the over-clocking Linux fixed as "a severe GPU stability issue". Now:
+  Quad and Dual, core 528 MHz and shaders 594 MHz; DualLite and Solo,
+  core 594 MHz. `KeepClocks` leaves them. `*EtnaPower` shows the
+  sources before and after; `*EtnaRender` the shader clock too.
+- **The driver no longer depends on its interrupt.** The service
+  routine reads the GPU's interrupt register itself, so a wrong device
+  number (it is still a guess) costs a little time, not every job. A
+  missing interrupt is noticed after four finds, reported, and waits
+  stop sleeping for it. `NoIRQ` runs without claiming it at all.
+- **RISC3D's allocated numbers:** registers with RISC3D_Register at
+  &5AF81, found by name (0.01 called the provisional &C3D01, which no
+  RISC3D answers any more, so 0.01 loads but is never listed).
+- **Describes itself to RISC3D:** hardware text (reason 4: core, clocks,
+  memory, interrupt) for Configure's window, and statistics (reason 6,
+  `struct r3d_stats`) for !RISC3DStats: one engine, jobs, GPU time
+  (the service routine's estimate, to the centisecond), memory, resets,
+  and each program's jobs, time and memory.
+- Statistics added to the end of `struct etna_stats`: `polled`,
+  `polled_events`, `busy_cs`.
+- **Build:** the position-independence check checked nothing (both
+  links came out at the same base with this toolchain); it now does,
+  and refuses identical images. 0.01's module passes the real check.
+- Kit 2: EtnaCheck tells "the GPU never ran the job" from "it ran, the
+  interrupt didn't arrive", and carries on in the second case.
+- Tests: the core 664 checks, the module in the emulator about 54,000,
+  the kit on the simulator with and without the interrupt; 24 mutations
+  of the new code, each caught.
+
+Still provisional: the SWI chunk &C3D80 and the error block &81D380
+(asked for from RISC OS Allocations; not allocated yet).
+
 ## 0.01 (16 November 2026) - not yet run on hardware
 
 The first version: the i.MX6's 3D core (Vivante GC2000 or GC880, MMU

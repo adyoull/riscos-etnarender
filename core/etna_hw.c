@@ -887,18 +887,34 @@ fence_after (u32 a, u32 b)
 }
 
 /* Linux's irq_handler. Interrupts are off. Reading the acknowledge
-   register clears it. */
-int
-etna_irq (struct etna_dev *gpu)
+   register clears it.
+
+   polled: called from the service routine, not by the interrupt
+   (etna_poll). Since reading the register is all it takes to find the
+   GPU's finished work, the driver gets along without its interrupt, a
+   centisecond late at worst: so a wrong interrupt number (which only a
+   real machine can tell us) costs speed, not function. When the
+   interrupt does work, it nearly always gets there first and the poll
+   reads 0; when the poll wins, the interrupt that follows reads 0 and
+   is counted as empty. */
+static int
+irq_work (struct etna_dev *gpu, int polled)
 {
   u32 intr = gpu_read (gpu, VIVS_HI_INTR_ACKNOWLEDGE);
 
   if (intr == 0)
     {
-      gpu->stats.irqs_empty++;
+      if (!polled)
+	gpu->stats.irqs_empty++;
       return 0;
     }
-  gpu->stats.irqs++;
+  if (polled)
+    {
+      gpu->stats.polled++;
+      gpu->stats.polled_events += (u32) __builtin_popcount (intr & 0x3fffffff);
+    }
+  else
+    gpu->stats.irqs++;
 
   if (intr & VIVS_HI_INTR_ACKNOWLEDGE_AXI_BUS_ERROR)
     {
@@ -941,6 +957,20 @@ etna_irq (struct etna_dev *gpu)
   /* the next job waiting goes on the GPU (Linux: the scheduler's work) */
   etna_pump (gpu);
   return 1;
+}
+
+int
+etna_irq (struct etna_dev *gpu)
+{
+  return irq_work (gpu, 0);
+}
+
+int
+etna_poll (struct etna_dev *gpu)
+{
+  if (gpu->state != ETNA_GPU_STATE_RUNNING && gpu->state != ETNA_GPU_STATE_FAULT)
+    return 0;				/* nothing started: nothing to find */
+  return irq_work (gpu, 1);
 }
 
 /* Linux's etnaviv_sched_timedout_job, its test of whether the job is

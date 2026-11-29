@@ -25,11 +25,12 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
       sim.specs[0] |= 1u << 25;
     }
   sim.freeze_at_stall = 1;
+  sim.irq_dead = getenv ("SIM_NOIRQ") != 0;
   gpu = calloc (1, sizeof *gpu);
   sim_dev (gpu);
   if (etna_init (gpu))
     return "the core didn't start";
-  *version = 1;
+  *version = 2;
   *model = gpu->identity.model;
   *revision = gpu->identity.revision;
   *hz = gpu->base_rate_core;

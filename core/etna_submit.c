@@ -184,6 +184,28 @@ recover (struct etna_dev *gpu, struct etna_job *guilty, int all)
 void
 etna_service (struct etna_dev *gpu)
 {
+  uint32_t now = plat_time_cs ();
+
+  /* the GPU's finished work, should its interrupt not have told us */
+  if (!gpu->no_poll)
+    {
+      unsigned s = plat_irq_off ();
+      etna_poll (gpu);
+      plat_irq_restore (s);
+    }
+
+  /* GPU time, for the statistics: the time since the last look counts
+     as busy, to the file whose job was on the GPU then, if one was. An
+     estimate to the centisecond: looks come with every request and
+     every turn of a wait. */
+  if (gpu->busy_file >= 0)
+    {
+      uint32_t d = now - gpu->busy_last_cs;
+      gpu->stats.busy_cs += d;
+      if (gpu->files[gpu->busy_file].used)
+	gpu->files[gpu->busy_file].busy_cs += d;
+    }
+
   /* reap, oldest first */
   for (;;)
     {
@@ -210,6 +232,8 @@ etna_service (struct etna_dev *gpu)
   unsigned s = plat_irq_off ();
   struct etna_job *job = oldest_running (gpu);
   int fault = gpu->fault;
+  gpu->busy_last_cs = now;
+  gpu->busy_file = job ? job->file : -1;
   plat_irq_restore (s);
   if (!job)
     {
@@ -218,7 +242,6 @@ etna_service (struct etna_dev *gpu)
 	recover (gpu, 0, 0);		/* a fault with nothing running: reset */
       return;
     }
-  uint32_t now = plat_time_cs ();
   if (job->seq != gpu->watch_seq)
     {
       gpu->watch_seq = job->seq;

@@ -1,9 +1,9 @@
-| Check: notes what RISC OS calls this machine, loads EtnaRender 0.01
+| Check: notes what RISC OS calls this machine, loads EtnaRender 0.02
 | from this folder, and runs EtnaCheck (the GPU's first tests).
 | Everything is written to Results here: please send that file.
 Run <Obey$Dir>.EtnaCheck platform -o <Obey$Dir>.Results
-RMEnsure EtnaRender 0.01 RMLoad <Obey$Dir>.EtnaRender
-RMEnsure EtnaRender 0.01 Error EtnaRender didn't load
+RMEnsure EtnaRender 0.02 RMLoad <Obey$Dir>.EtnaRender
+RMEnsure EtnaRender 0.02 Error EtnaRender didn't load
 WimpSlot -min 4096K -max 4096K
 Run <Obey$Dir>.EtnaCheck -o <Obey$Dir>.Results
 EtnaRender { >> <Obey$Dir>.Results }

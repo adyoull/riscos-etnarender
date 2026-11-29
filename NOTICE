@@ -21,7 +21,8 @@ Material from other projects
 ============================
 
 1. The Linux kernel's etnaviv driver (drivers/gpu/drm/etnaviv; the tree
-   mainline at commit 141b164bbe18, 16 November 2026): GPL-2.0,
+   mainline at commit 141b164bbe18, 16 November 2026; compared again
+   at a30be8b2de97, 29 November 2026, where it is unchanged): GPL-2.0,
    Copyright (C) 2014-2018 Etnaviv Project.
    - core/etna_hw.c: its first part is etnaviv_gpu.c's
      etnaviv_gpu_get_param, etnaviv_is_model_rev, etnaviv_hw_specs,
@@ -67,13 +68,22 @@ Material from other projects
    drivers/pmdomain/imx/gpc.c (GPL-2.0+, Copyright 2015-2017
    Pengutronix, Lucas Stach; 2011-2013 Freescale Semiconductor),
    drivers/regulator/anatop-regulator.c, drivers/clk/imx/clk-imx6q.c
-   and arch/arm/boot/dts/nxp/imx/imx6qdl.dtsi.
+   (also the GPU's clock sources, and the words quoted from its comment
+   and from commit d8846023aed1) and
+   arch/arm/boot/dts/nxp/imx/imx6qdl.dtsi.
 
 5. Mesa 26.1.6's etnaviv driver (MIT), for what the kit's clear sends:
    src/gallium/drivers/etnaviv/etnaviv_rs.c (etna_rs_gen_clear_cmd,
    etna_compile_rs_state, etna_submit_rs_state). No text is taken.
 
-6. The module framework in common/ and test/riscos/emu.py: MIT licence,
+   Mesa 26.3.1's etnaviv driver was read for docs/REVIEW-2026-11-29.md.
+   No text is taken.
+
+6. RISC3D's statistics layout, include/risc3d/r3d_stats.h: MIT licence,
+   Copyright (c) 2026 Andrew Youll (riscos-risc3d's lib/r3d_stats.h,
+   unchanged).
+
+7. The module framework in common/ and test/riscos/emu.py: MIT licence,
    Copyright (c) 2026 Andrew Youll (from the RISC OS on Linux test bed
    and riscos-mesa-v3d, by way of V3DRender). tools/mkkit.py and
    riscos/stdint.h are V3DRender's (GPL-2.0-or-later, Copyright (c) 2026

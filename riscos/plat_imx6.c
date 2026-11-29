@@ -30,7 +30,23 @@
    CCM (&020C4000): gpu3d_core CCGR1 bits 26-27, gpu2d_core CCGR1 bits
    24-25, openvg_axi CCGR3 bits 30-31, vpu_axi CCGR6 bits 14-15. The 3D
    core's clock is one of four sources (CBCMR bits 4-5) divided by CBCMR
-   bits 26-28 plus one; the sources are left as they are.
+   bits 26-28 plus one. On the Quad and Dual the shaders have a clock of
+   their own: four sources (CBCMR bits 8-9), divided by bits 29-31 plus
+   one. (On the DualLite and Solo those bits are the 2D core's, and the
+   3D core has the one clock.)
+
+   The sources (0.02 on) are set as Linux sets them, "so that the
+   maximum specified clock rates for the respective SoC are not
+   exceeded" (clk-imx6q.c; Linux's commit d8846023aed1, "clk: imx6:
+   initialize GPU clocks", which says that as the chip leaves reset the
+   shader clock is fed up to 200 MHz above what the core may have, and
+   that setting them right "fixes a severe GPU stability issue"):
+     Quad, Dual:      core from mmdc_ch0_axi (528 MHz), shaders from
+		      pll2_pfd1 (594 MHz)
+     DualLite, Solo:  core from pll2_pfd1 (594 MHz)
+   The dividers are left as found, as Linux leaves them. The 2D core's
+   clock isn't touched: it isn't this driver's. The KeepClocks option
+   leaves the sources as found too.
 
    Memory:
    - The BOs: a physical memory pool (PMP) "EtnaRender buffers". A BO's
@@ -89,6 +105,7 @@ struct imx6
 };
 static struct imx6 imx6;
 struct imx6_power imx6_power_at_load;
+int imx6_keep_clocks, imx6_clocks_changed;
 
 ERROR_BLOCK (err_powerup, 0x81D387, "The i.MX6's power controller didn't finish powering the GPU up");
 ERROR_BLOCK (err_contig, 0x81D388, "There isn't enough contiguous memory for the GPU's page table and command memory");
@@ -228,10 +245,42 @@ plat_udelay (uint32_t us)
 
 /* ---- power and clocks (Linux's imx6_pm_domain_power_on) ---- */
 
+/* The Quad, Dual and QuadPlus (DIGPROG &63) have the shader clock */
+int
+imx6_has_shader_clock (uint32_t digprog)
+{
+  return ((digprog >> 16) & 0xFF) == 0x63;
+}
+
+/* Linux's GPU clock sources (above). These selectors aren't the kind
+   that switch cleanly under a running clock, so the 3D core's clock is
+   gated off for the change; nothing is using the GPU yet. */
+static void
+imx6_set_clocks (void)
+{
+  uint32_t cbcmr = imx6.ccm[CCM_CBCMR / 4], want;
+  if (imx6_has_shader_clock (imx6.anatop[USB_ANALOG_DIGPROG / 4]))
+    want = (cbcmr & ~((3u << 4) | (3u << 8))) | (0u << 4) | (2u << 8);
+  else
+    want = (cbcmr & ~(3u << 4)) | (2u << 4);
+  if (want == cbcmr)
+    return;
+  uint32_t ccgr1 = imx6.ccm[CCM_CCGR1 / 4];
+  imx6.ccm[CCM_CCGR1 / 4] = ccgr1 & ~(3u << 26);
+  plat_udelay (10);
+  imx6.ccm[CCM_CBCMR / 4] = want;
+  plat_udelay (10);
+  imx6.ccm[CCM_CCGR1 / 4] = ccgr1;
+  imx6_clocks_changed = 1;
+}
+
 oserror *
 imx6_power_on (int *was_off)
 {
   imx6_read_power (&imx6_power_at_load);
+  imx6_clocks_changed = 0;
+  if (!imx6_keep_clocks)
+    imx6_set_clocks ();
 
   /* the supply (Linux: regulator_enable on "vddpu") */
   uint32_t reg = imx6.anatop[PMU_REG_CORE / 4];
@@ -290,17 +339,34 @@ imx6_power_on (int *was_off)
   return e;
 }
 
-/* The 3D core's clock from the CCM, taking the sources at the rates
-   Linux names them by (clk-imx6q.c's gpu3d_core_sels): mmdc_ch0_axi
-   (528 MHz), pll3_usb_otg (480), pll2_pfd1_594m, pll2_pfd2_396m. Only
-   used to choose how long the idle front end waits between looks. */
-uint32_t
-imx6_core_rate (void)
+/* The 3D core's and the shaders' clocks from the CCM, taking the
+   sources at the rates Linux names them by (clk-imx6q.c's
+   gpu3d_core_sels and gpu3d_shader_sels): mmdc_ch0_axi (528 MHz),
+   pll3_usb_otg (480), pll2_pfd1_594m, then pll2_pfd2_396m for the core
+   and pll3_pfd0_720m for the shaders. For show, and to choose how long
+   the idle front end waits between looks. */
+static const uint16_t source_mhz[2][4] = { { 528, 480, 594, 396 }, { 528, 480, 594, 720 } };
+
+const char *
+imx6_source_name (uint32_t cbcmr, int shader)
 {
-  static const uint32_t khz[4] = { 528000, 480000, 594000, 396000 };
+  /* (a switch, not a table of pointers: the module is position
+     independent and nothing relocates its data) */
+  switch ((cbcmr >> (shader ? 8 : 4)) & 3)
+    {
+    case 0: return "mmdc_ch0_axi";
+    case 1: return "pll3_usb_otg";
+    case 2: return "pll2_pfd1_594m";
+    }
+  return shader ? "pll3_pfd0_720m" : "pll2_pfd2_396m";
+}
+
+static uint32_t
+rate (int shader)
+{
   uint32_t cbcmr = imx6.ccm[CCM_CBCMR / 4];
-  uint32_t div = ((cbcmr >> 26) & 7) + 1;
-  uint32_t n = khz[(cbcmr >> 4) & 3], q = 0;
+  uint32_t div = ((cbcmr >> (shader ? 29 : 26)) & 7) + 1;
+  uint32_t n = source_mhz[shader][(cbcmr >> (shader ? 8 : 4)) & 3] * 1000u, q = 0;
   /* (a division written out: the module has no C library to divide
      by a variable with) */
   for (int b = 19; b >= 0; b--)
@@ -310,6 +376,18 @@ imx6_core_rate (void)
 	q |= 1u << b;
       }
   return q * 1000u;
+}
+
+uint32_t
+imx6_core_rate (void)
+{
+  return rate (0);
+}
+
+uint32_t
+imx6_shader_rate (void)
+{
+  return rate (imx6_has_shader_clock (imx6.anatop[USB_ANALOG_DIGPROG / 4]));
 }
 
 /* ---- memory ---- */

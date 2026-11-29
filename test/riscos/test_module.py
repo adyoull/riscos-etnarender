@@ -112,6 +112,8 @@ class IMX6(Machine):
         self.risc3d = None
         self.vars = {}
         self.task = 0
+        self.swi_names = []
+        self.task_names = {}
 
     # -- the i.MX6's blocks
     def _blk_read(self, uc, off, size, regs):
@@ -152,6 +154,8 @@ class IMX6(Machine):
             self.gpu[off] = 0
             return v
         if off == HI_IDLE_STATE:
+            if getattr(self, "fe_auto", False) and self.fe_running:
+                self.run_fe()                   # (a real front end doesn't wait to be run)
             return 0x7FFFFFFE if self.fe_running else 0x7FFFFFFF
         if off == HI_CLOCK_CONTROL:
             return self.gpu.get(off, 0) | 0x30000
@@ -377,9 +381,26 @@ class IMX6(Machine):
             check(self.vector == (r[0], r[1], r[2]), "the same vector is released")
             self.vector = None
             return
-        if base == 0xC3D01:                       # RISC3D_Register (a stand-in RISC3D)
+        if base == 0x39:                          # OS_SWINumberFromString
+            name = self.cstr(r[1])
+            self.swi_names.append(name)
+            if getattr(self, "no_risc3d", False) or getattr(self, "no_swi_names", False) \
+               or name != "RISC3D_Register":
+                return self._fail(number, 0x1E6, "SWI name not known")
+            out(0, 0x5AF81)
+            return
+        if base == 0x42680:                       # TaskManager_TaskNameFromHandle
+            if r[0] not in self.task_names:
+                return self._fail(number, 0x1E6, "Bad task handle")
+            uc.mem_write(NAME_AT + 0x100, self.task_names[r[0]].encode() + b"\r")
+            out(0, NAME_AT + 0x100)
+            return
+        if base == 0xC3D01:                       # RISC3D's old, provisional number
+            check(False, "the provisional RISC3D_Register (&C3D01) isn't called any more")
+            return self._fail(number, 0x1E6, "SWI &C3D01 not known")
+        if base == 0x5AF81:                       # RISC3D_Register (a stand-in RISC3D)
             if getattr(self, "no_risc3d", False):
-                return self._fail(number, 0x1E6, "SWI &C3D01 not known")
+                return self._fail(number, 0x1E6, "SWI &5AF81 not known")
             if r[0] == 0:
                 self.risc3d = dict(entry=r[1], r12=r[2], name=self.cstr(r[3]),
                                    flags=r[4], ioctl=r[5], drm=self.cstr(r[6]))
@@ -518,6 +539,8 @@ def wait_fence(mod, f, fence, cs=None):
 
 
 NOP = 3 << 27
+HANG_WORDS = 20              # struct etna_hang, in words
+STAT_POLLED = 56             # struct etna_stats: polled, polled_events, busy_cs
 
 
 def load_state(reg, *values):
@@ -606,7 +629,16 @@ def main():
           "power-up requested and seen to finish")
     check(m.ccm[0x6C] == 0x0CF00000, "CCGR1: gpu3d on, gpu2d as it was (&%08X)" % m.ccm[0x6C])
     check(m.ccm[0x74] == 0x0F000300 and m.ccm[0x80] == 3, "CCGR3 and CCGR6 as they were")
-    during = [v for o, v in m.ccm_writes if o == 0x6C][0]
+    # the clock sources as Linux sets them on a Quad: the core's as it was
+    # here (mmdc_ch0_axi), the shaders' from pll3_pfd0 (720 MHz, the
+    # chip's default) to pll2_pfd1 (594 MHz); dividers and the rest kept
+    check(m.ccm[0x18] == 0x0C020204, "CBCMR: shaders from pll2_pfd1 (&%08X)" % m.ccm[0x18])
+    w = m.ccm_writes
+    i = w.index((0x18, 0x0C020204))
+    check([o for o, v in w].count(0x18) == 1, "CBCMR written once")
+    check(i > 0 and w[i - 1][0] == 0x6C and not w[i - 1][1] & 0x0C000000,
+          "the 3D clock was gated off for the change")
+    during = [v for o, v in m.ccm_writes if o == 0x6C and v & 0x0C000000][0]
     check(during & 0x0F000000 == 0x0F000000, "both GPU clocks on while the domain came up")
     check(m.mem13 == [0x020C8000, 0x020C4000, 0x020DC000, 0x00130000], "the four blocks mapped")
     check(not m.gpu_errors, "the GPU wasn't touched without power: %s" % m.gpu_errors[:2])
@@ -632,11 +664,12 @@ def main():
     # the vector and RISC3D
     check(m.vector and m.vector[0] == 41 and (1, 41) in m.hal_calls, "device 41 claimed and enabled")
     d = m.risc3d
-    check(d is not None and d["flags"] == 1 and d["ioctl"] == 0xC3D83 and d["drm"] == "etnaviv",
-          "registered with RISC3D as a DRM device (%s)" % d)
+    check(d is not None and d["flags"] == 0x29 and d["ioctl"] == 0xC3D83 and d["drm"] == "etnaviv",
+          "registered with RISC3D (&5AF81) as a DRM device with hardware text and statistics (%s)" % d)
+    check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 1 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 2 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -650,6 +683,22 @@ def main():
     check(not v and o[0] == 0, "RISC3D describe -> 0, on a GPU")
     o, v, _ = m.call(d["entry"], {0: 2, 1: f, 12: d["r12"]})
     check(v, "RISC3D sync refused (no command stream)")
+    o, v, _ = m.call(d["entry"], {0: 5, 1: 0xFFFFFFFF, 12: d["r12"]})
+    check(v, "RISC3D desktop 2D refused (not offered)")
+    # hardware (reason 4): label, tab, value lines; the size in r2
+    hw = SCRATCH + 0x6000
+    m.uc.mem_write(hw, b"\xEE" * 512)
+    o, v, _ = m.call(d["entry"], {0: 4, 1: hw, 2: 256, 12: d["r12"]})
+    text = m.cstr(hw)
+    check(not v and o[2] == len(text) + 1, "RISC3D hardware: %d bytes" % o[2])
+    check(text == "GPU\tVivante GC2000, revision 5108\nClock\t132 MHz core, 594 MHz shaders\n"
+          "GPU memory\t0 KB in use of 262144 KB\nInterrupt\tdevice 41\n", "... says %r" % text)
+    m.uc.mem_write(hw, b"\xEE" * 512)
+    o2, v, _ = m.call(d["entry"], {0: 4, 1: hw, 2: 10, 12: d["r12"]})
+    check(not v and o2[2] == o[2] and bytes(m.uc.mem_read(hw, 12)) == b"GPU\tVivan\0\xEE\xEE",
+          "... cut to a small buffer, ended, nothing beyond it")
+    o2, v, _ = m.call(d["entry"], {0: 4, 1: hw, 2: 0, 12: d["r12"]})
+    check(not v and o2[2] == o[2] and m.uc.mem_read(hw, 1) == b"G", "... and nothing written to none")
 
     # requests
     check(get_param(mod, f, 1) == (0, 0x2000) and get_param(mod, f, 2) == (0, 0x5108), "GET_PARAM model, revision")
@@ -694,6 +743,8 @@ def main():
           "pipe selected, MMU flushed (a buffer was mapped), event raised")
     check(wait_fence(mod, f, 1) == 0, "finished")
     check(stat(0) == 1 and stat(1) == 1 and stat(3) == 1, "statistics: 1 job, 1 interrupt, 1 event")
+    POLLED = STAT_POLLED
+    check(stat(POLLED) == 0 and stat(2) == 0, "nothing found by looking, no empty interrupts")
     check(not m.gpu_errors, "the GPU saw nothing wrong: %s" % m.gpu_errors[:3])
 
     # a clear by the resolve engine into the buffer, through the page table
@@ -731,6 +782,7 @@ def main():
     check(mod.command("EtnaRender") is None, "*EtnaRender")
     text = m.output
     for want in ("Vivante GC00002000 revision 00005108", "Core clock (MHz):      132",
+                 "Shader clock (MHz):    594", "  found by looking:    0", "GPU time (cs):         ",
                  "Interrupt device:      41", "Buffer memory (KB):    262144", "  in use (KB):         12",
                  "Files open:            1", "Jobs:                  8", "Interrupts:            ",
                  "Timeouts:              0", "Streams refused:       1",
@@ -743,6 +795,52 @@ def main():
           and "PMU_REG_CORE &00402010 (PU target 16, SoC target 16)" in m.output
           and "CCGR1 &00F00000" in m.output and "CCGR1 &0CF00000" in m.output
           and "EtnaRender turned it on" in m.output, "*EtnaPower: before and after\n" + m.output)
+    check("CBCMR &0C020304" in m.output and "CBCMR &0C020204" in m.output
+          and "Clock sources then: core mmdc_ch0_axi, shaders pll3_pfd0_720m" in m.output
+          and "Clock sources now:  core mmdc_ch0_axi, shaders pll2_pfd1_594m" in m.output
+          and "EtnaRender set them as Linux does." in m.output, "*EtnaPower: the clock sources")
+    check("NOT ARRIVING" not in text, "the interrupt isn't called missing")
+
+    # statistics (RISC3D's reason 6): struct r3d_stats, 288 bytes + 56 a client
+    st = SCRATCH + 0x7000
+    m.task_names = {0: "?", 0x4321: "Demo"}
+    m.task = 0x4321
+    out, e = mod.swi(1, {0: 0})
+    fd = out[0]
+    new_bo(mod, fd, 5 * 4096)
+    m.uc.mem_write(st, bytes(1024))
+    t_before = m.time
+    o, v, _ = m.call(d["entry"], {0: 6, 1: st, 2: 1024, 12: d["r12"]})
+    blk = bytes(m.uc.mem_read(st, 1024))
+    ver, size, flags, neng, now, used, limit, mhz, maxmhz, temp, arm, resets, timeouts = \
+        struct.unpack_from("<IIIIQQQIIiIII", blk)
+    check(not v and o[2] == 288 + 2 * 56 and (ver, size) == (1, 400), "statistics: version 1, 400 bytes for two programs")
+    check(flags == 0x4B, "... memory, clock, clients, resets (&%X)" % flags)
+    check(now == (t_before + 1) * 10_000_000, "... its clock in ns")
+    check((used, limit, mhz, maxmhz) == (8 * 4096, 256 << 20, 132, 132), "... memory and clock")
+    name, jobs, busy = struct.unpack_from("<12sIQ", blk, 88)
+    check(neng == 1 and name.rstrip(b"\0") == b"3D" and jobs == 8, "... one engine, 8 jobs")
+    check(busy == stat(POLLED + 2) * 10_000_000, "... its busy time, the driver's estimate (%d cs)" % stat(POLLED + 2))
+    check(struct.unpack_from("<I", blk, 280)[0] == 2, "... two clients")
+    c0 = struct.unpack_from("<I28sI4xQQ", blk, 288)
+    c1 = struct.unpack_from("<I28sI4xQQ", blk, 344)
+    check(c0[0] == 0 and c0[1].rstrip(b"\0") == b"" and c0[2] == 8 and c0[4] == 3 * 4096,
+          "... the first: no task, 8 jobs, 12 KB (%s)" % (c0,))
+    check(c1[0] == 0x4321 and c1[1].rstrip(b"\0") == b"Demo" and c1[2] == 0 and c1[4] == 5 * 4096,
+          "... the second: task Demo, 20 KB (%s)" % (c1,))
+    check(c0[3] == busy and c1[3] == 0, "... the GPU time is the first's")
+    # a buffer with room for one client; one too small for the header
+    m.uc.mem_write(st, bytes(1024))
+    o, v, _ = m.call(d["entry"], {0: 6, 1: st, 2: 288 + 56 + 55, 12: d["r12"]})
+    blk = bytes(m.uc.mem_read(st, 1024))
+    check(o[2] == 400 and struct.unpack_from("<II", blk) == (1, 344) and struct.unpack_from("<I", blk, 280)[0] == 1
+          and blk[344:] == bytes(1024 - 344), "... one client fits: size 344, nothing after")
+    m.uc.mem_write(st, b"\xEE" * 1024)
+    o, v, _ = m.call(d["entry"], {0: 6, 1: st, 2: 287, 12: d["r12"]})
+    check(o[2] == 400 and bytes(m.uc.mem_read(st, 1024)) == b"\xEE" * 1024, "... too small: only the size, nothing written")
+    out, e = mod.swi(2, {0: fd})
+    m.task = 0
+    check(e is None and mod.swi(0)[0][5] == 3 * 4096, "that program's file closed, its 20 KB back")
 
     # a hang: the front end stops at a STALL nothing answers; a wait
     # sees it, the GPU is reset, the job behind it runs
@@ -856,7 +954,173 @@ def main():
     m.no_risc3d = True
     check(initialise(mod4, "NoWFI") is None and m.risc3d is None, "loads without RISC3D")
     mod4.finalise()
+    # a RISC3D whose SWI name can't be looked up: its allocated number
+    m.no_risc3d = False
+    m.no_swi_names = True
+    check(initialise(mod4, "NoWFI") is None and m.risc3d is not None, "registers by number if the name isn't found")
+    mod4.finalise()
     check(not m.gpu_errors, "the GPU saw nothing wrong: %s" % m.gpu_errors[:3])
+    clocks()
+    polling()
+
+
+def clocks():
+    """the GPU's clock sources, as Linux's clk-imx6q.c sets them"""
+    # a Quad as the chip leaves reset (CBCMR &00022324): core 594 MHz,
+    # shaders 720 MHz -> core mmdc_ch0_axi (528), shaders pll2_pfd1 (594)
+    # (and with the 3D clock found on: it is gated off for the change)
+    m = IMX6()
+    m.ccm[0x18] = 0x00022324
+    m.ccm[0x6C] = 0x0CF00000
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI") is None, "a Quad with the reset clock sources starts")
+    check(m.ccm[0x18] == 0x00022204, "CBCMR &00022324 -> &%08X (core 528, shaders 594)" % m.ccm[0x18])
+    w = m.ccm_writes
+    i = w.index((0x18, 0x00022204))
+    check(w[i - 1] == (0x6C, 0x00F00000) and w[i + 1] == (0x6C, 0x0CF00000),
+          "the 3D clock, found on, was off for the change and put back after")
+    out, e = mod.swi(0)
+    check(out[3] == 528000000, "the core clock is 528 MHz")
+    m.output = ""
+    mod.command("EtnaRender")
+    check("Core clock (MHz):      528" in m.output and "Shader clock (MHz):    594" in m.output, "*EtnaRender: 528 and 594")
+    m.output = ""
+    mod.command("EtnaPower")
+    check("Clock sources then: core pll2_pfd1_594m, shaders pll3_pfd0_720m" in m.output
+          and "Clock sources now:  core mmdc_ch0_axi, shaders pll2_pfd1_594m" in m.output, "*EtnaPower: then and now")
+    check(not m.gpu_errors, "the GPU saw nothing wrong: %s" % m.gpu_errors[:3])
+    mod.finalise()
+    # loaded again: nothing to change, nothing written
+    n = [o for o, v in m.ccm_writes].count(0x18)
+    check(initialise(mod, "NoWFI") is None and [o for o, v in m.ccm_writes].count(0x18) == n,
+          "loaded again: CBCMR is right already and isn't written")
+    m.output = ""
+    mod.command("EtnaPower")
+    check("They were as Linux sets them already." in m.output, "*EtnaPower says so")
+    mod.finalise()
+    # KeepClocks: as found
+    m = IMX6()
+    m.ccm[0x18] = 0x00022324
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI KeepClocks") is None and m.ccm[0x18] == 0x00022324
+          and 0x18 not in [o for o, v in m.ccm_writes], "KeepClocks: CBCMR not written")
+    out, e = mod.swi(0)
+    check(out[3] == 594000000, "... the core clock is 594 MHz")
+    m.output = ""
+    mod.command("EtnaPower")
+    check("They were left as found (KeepClocks)." in m.output, "*EtnaPower says so")
+    mod.finalise()
+    # a DualLite as the chip leaves reset: the core is from pll2_pfd1
+    # already, and bits 8-9 are its 2D core's, which isn't ours
+    m = IMX6(digprog=0x00610003)
+    m.ccm[0x18] = 0x00022324
+    m.model, m.revision = 0x880, 0x5106
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI") is None and 0x18 not in [o for o, v in m.ccm_writes],
+          "a DualLite at reset: CBCMR is right and isn't written")
+    m.output = ""
+    mod.command("EtnaRender")
+    check("Core clock (MHz):      594" in m.output and "Shader clock" not in m.output, "... one clock, 594 MHz")
+    hw = SCRATCH + 0x6000
+    o, v, _ = m.call(m.risc3d["entry"], {0: 4, 1: hw, 2: 256, 12: m.risc3d["r12"]})
+    check("Clock\t594 MHz\n" in m.cstr(hw), "... and in the hardware text: %r" % m.cstr(hw))
+    mod.finalise()
+    # a DualLite whose core was put on another source: only bits 4-5 change
+    m = IMX6(digprog=0x00610003)
+    m.ccm[0x18] = 0x00022314
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI") is None and m.ccm[0x18] == 0x00022324,
+          "a DualLite with the core on pll3: -> pll2_pfd1, the 2D core's source untouched (&%08X)" % m.ccm[0x18])
+    mod.finalise()
+
+
+def polling():
+    """the GPU's finished work found without its interrupt"""
+    # NoIRQ: no vector, no HAL calls; jobs finish all the same
+    m, mod, err = load("NoIRQ")
+    check(err is None and m.vector is None and not m.hal_calls, "NoIRQ: starts, no vector claimed, the HAL not asked")
+    out, e = mod.swi(0)
+    stats = out[8]
+    stat = lambda i: m.word(stats + 4 * i)
+    POLLED = STAT_POLLED
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    for i in range(6):
+        r, fence = submit(mod, f, [NOP, 0])
+        check(r == 0 and fence == i + 1, "NoIRQ: job %d" % (i + 1))
+    n = 0
+    while wait_fence(mod, f, 6) != 0 and n < 20:
+        m.run_fe()                              # the GPU works; nobody is told
+        n += 1
+    check(wait_fence(mod, f, 6) == 0 and m.events == 6, "NoIRQ: all six finish (%d turns)" % n)
+    check(stat(0) == 6 and stat(1) == 0 and stat(2) == 0 and stat(POLLED) >= 2 and stat(POLLED + 1) == 6,
+          "... 6 jobs, no interrupts, 6 events found by looking in %d looks" % stat(POLLED))
+    m.output = ""
+    mod.command("EtnaRender")
+    check("Interrupt:             not used (NoIRQ)" in m.output and "NOT ARRIVING" not in m.output, "*EtnaRender says so")
+    hw = SCRATCH + 0x6000
+    m.call(m.risc3d["entry"], {0: 4, 1: hw, 2: 256, 12: m.risc3d["r12"]})
+    check("Interrupt\tnot used (NoIRQ)\n" in m.cstr(hw), "and the hardware text")
+    # a hang is still seen and recovered from
+    r, f7 = submit(mod, f, [9 << 27, 0x701])
+    r2, f8 = submit(mod, f, [NOP, 0])
+    m.run_fe()
+    n = 0
+    while m.gpu_resets == 1 and n < 400:
+        wait_fence(mod, f, 8)
+        n += 1
+    check(m.gpu_resets == 2 and wait_fence(mod, f, 7) == 0, "NoIRQ: a hang is reset")
+    m.run_fe()
+    check(wait_fence(mod, f, 8) == 0, "NoIRQ: the job behind it finishes")
+    m.fe_auto = True
+    check(mod.finalise() is None and m.vector is None and not m.hal_calls and not m.areas and not m.heap,
+          "NoIRQ: goes, with nothing to release")
+    check(m.fe_ends == 1 and not m.fe_running, "... the front end stopped at an END")
+    check(not m.gpu_errors, "the GPU saw nothing wrong: %s" % m.gpu_errors[:3])
+
+    # the interrupt claimed but never arriving (a wrong device number)
+    m, mod, err = load("NoWFI IRQ=99")
+    out, e = mod.swi(0)
+    stats = out[8]
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    for i in range(5):
+        r, fence = submit(mod, f, [NOP, 0])
+        m.run_fe()
+        check(wait_fence(mod, f, fence) == 0, "no interrupt arriving: job %d finishes" % fence)
+        m.output = ""
+        mod.command("EtnaRender")
+        check(("NOT ARRIVING" in m.output) == (i >= 3), "... called missing after four (%d)" % (i + 1))
+    check("Log: the GPU's interrupt isn't arriving: polling instead; device &00000063" in m.output, "... and logged")
+    hw = SCRATCH + 0x6000
+    m.call(m.risc3d["entry"], {0: 4, 1: hw, 2: 256, 12: m.risc3d["r12"]})
+    check("Interrupt\tdevice 99, not arriving (polled)\n" in m.cstr(hw), "... and in the hardware text")
+    m.fe_auto = True
+    check(mod.finalise() is None and (2, 99) in m.hal_calls and m.vector is None, "goes: device 99 disabled, released")
+
+    # both: the interrupt works, and a look gets there first now and then
+    m, mod, err = load()
+    out, e = mod.swi(0)
+    stats = out[8]
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    for i in range(8):
+        r, fence = submit(mod, f, [NOP, 0])
+        if i % 2:
+            m.gpu_irq()
+        else:
+            m.run_fe()
+            check(wait_fence(mod, f, fence) == 0, "found by a look")
+            check(m.gpu.get(HI_INTR_ACKNOWLEDGE, 0) == 0, "... which took the event")
+            m.irq()                             # the interrupt, late: nothing left
+        check(wait_fence(mod, f, fence) == 0, "job %d done once" % fence)
+    check(stat(0) == 8 and stat(1) == 4 and stat(2) == 4 and stat(POLLED) == 4 and stat(3) == 8,
+          "8 jobs: 4 by interrupt, 4 by looking, 4 empty interrupts, 8 events")
+    m.output = ""
+    mod.command("EtnaRender")
+    check("NOT ARRIVING" not in m.output, "an interrupt that works isn't called missing")
+    m.fe_auto = True
+    mod.finalise()
 
 
 try:

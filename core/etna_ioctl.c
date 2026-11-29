@@ -43,6 +43,7 @@ gem_new (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_new *args)
   if (ret)
     return ret;
   gpu->bos[bo].file = (int16_t) f;
+  file->pages += gpu->bos[bo].npages;
   file->handles[h] = (uint16_t) bo;
   args->handle = (uint32_t) h + 1;
   return 0;
@@ -129,6 +130,7 @@ gem_close (struct etna_dev *gpu, int f, struct drm_gem_close *args)
   if (!bo)
     return -ETNA_EINVAL;
   gpu->files[f].handles[args->handle - 1] = 0;
+  gpu->files[f].pages -= gpu->bos[bo].npages;
   etna_bo_put (gpu, bo);
   return 0;
 }
@@ -241,6 +243,7 @@ etna_init (struct etna_dev *gpu)
       gpu->free_jobs = &gpu->jobs[i];
     }
   etnaviv_validate_init ();
+  gpu->busy_file = -1;
   int ret = etna_bo_init (gpu);
   if (ret)
     return ret;

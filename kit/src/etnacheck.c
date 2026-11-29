@@ -43,12 +43,13 @@
 
 /* the statistics' words (struct etna_stats in core/etna.h) */
 enum { ST_JOBS, ST_IRQS, ST_IRQS_EMPTY, ST_EVENTS, ST_TIMEOUTS, ST_RESETS, ST_REQUEUED,
-       ST_RESET_FAILURES, ST_MMU_FAULTS, ST_BUS_ERRORS, ST_REFUSED };
+       ST_RESET_FAILURES, ST_MMU_FAULTS, ST_BUS_ERRORS, ST_REFUSED,
+       ST_POLLED = 56 /* EtnaRender 0.02 on */ };
 
 static FILE *out;
 static int file, passed, failed;
 static const uint32_t *stats;
-static unsigned pixel_pipes;
+static unsigned pixel_pipes, driver_version;
 
 static void
 say (const char *fmt, ...)
@@ -209,6 +210,9 @@ counters (const char *when)
        (unsigned) stats[ST_IRQS], (unsigned) stats[ST_IRQS_EMPTY], (unsigned) stats[ST_EVENTS],
        (unsigned) stats[ST_TIMEOUTS], (unsigned) stats[ST_RESETS],
        (unsigned) stats[ST_MMU_FAULTS], (unsigned) stats[ST_BUS_ERRORS]);
+  if (driver_version >= 2)
+    say ("  finished work found by looking, not by the interrupt: %u times\n",
+	 (unsigned) stats[ST_POLLED]);
 }
 
 static int
@@ -275,12 +279,13 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 1)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 2)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
   if (!result (!e, e ? e : "EtnaRender answers"))
     goto done;
+  driver_version = version;
   say ("  EtnaRender %u.%02u, Vivante GC%X revision %X, core clock %u MHz\n", version / 100,
        version % 100, model, revision, hz / 1000000);
   e = sys_open (&file);
@@ -353,13 +358,20 @@ main (int argc, char **argv)
   counters ("after");
   if (!result (r == 0, "the job finished"))
     {
-      if (stats[ST_IRQS] == irqs)
+      if (stats[ST_IRQS] == irqs && driver_version < 2)
 	say ("  No interrupt arrived from the GPU. Either the front end never ran\n"
 	     "  the job, or the interrupt's device number is wrong: see the ReadMe\n"
 	     "  (the IRQ option). Please send this file and *EtnaRender's output.\n");
+      else if (stats[ST_IRQS] == irqs)
+	say ("  The GPU never reported the job done, by its interrupt or when the\n"
+	     "  driver looked: the front end didn't run it. Please send this file.\n");
       goto done;
     }
-  result (stats[ST_IRQS] > irqs, "its interrupt arrived");
+  if (!result (stats[ST_IRQS] > irqs, "its interrupt arrived"))
+    say ("  The job ran, and the driver found it finished by looking at the GPU:\n"
+	 "  the GPU works. But its interrupt didn't reach the driver, most likely\n"
+	 "  because the interrupt's device number is wrong (see the ReadMe: the\n"
+	 "  IRQ option). The rest of the tests go on without it.\n");
 
   say ("5 200 jobs\n");
   t0 = now_cs ();

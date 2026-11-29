@@ -25,8 +25,10 @@
    Files are closed when the Wimp task that opened them ends, and
    RISC3D's contexts on this driver are files too.
 
-   RISC3D: the module registers as a driver of the "DRM device" kind
-   (RISC3D_Register r4 bit 0): a context is a file here, and the
+   RISC3D: the module registers (RISC3D_Register, &5AF81, found by its
+   name) as a driver of the "DRM device" kind (r4 bit 0) that describes
+   its hardware (bit 3, reason 4) and gives statistics (bit 5, reason 6:
+   RISC3D's r3d_stats.h): a context is a file here, and the
    program's Mesa (its etnaviv driver, through libdrm) sends the work
    straight to EtnaRender_Ioctl, without RISC3D's command stream.
    Programs reach this module only through RISC3D.
@@ -40,6 +42,11 @@
      IRQ <n>     the GPU's interrupt device number (else EtnaRender$IRQ,
 		 else 41)
      NoWFI       wait for the GPU without the CPU's wait-for-interrupt
+     NoIRQ       don't claim the GPU's interrupt: its finished work is
+		 found by looking (as it is anyway, should the interrupt
+		 not arrive)
+     KeepClocks  leave the GPU's clock sources as found, not as Linux
+		 sets them
      Force       start even if the machine's name isn't one known for an
 		 i.MX6 (the processor and the i.MX6's own identity
 		 register are still checked)
@@ -49,13 +56,17 @@
 #include "cmodule.h"
 #include "etna.h"
 #include "plat_imx6.h"
+#include "risc3d/r3d_stats.h"
 
-#define VERSION 1		/* 0.01 */
+#define VERSION 2		/* 0.02 */
 #define SWI_BASE 0xC3D80
 #define OS_ClaimDeviceVector	0x4B
 #define OS_ReleaseDeviceVector	0x4C
 #define Wimp_ReadSysInfo	0x400F2
-#define RISC3D_Register		0xC3D01		/* provisional */
+#define RISC3D_Register		0x5AF81		/* allocated 18 Nov 2026 */
+#define OS_SWINumberFromString	0x39
+#define TaskManager_TaskNameFromHandle 0x42680
+#define R3D_FLAGS (1u | 1u << 3 | 1u << 5)	/* a DRM device; hardware; statistics */
 /* The 3D core's interrupt is SPI 9 (Linux's imx6qdl.dtsi), which is GIC
    interrupt 41. RISC OS's device number for it on the i.MX6 HAL is
    taken to be the GIC's number: NOT CONFIRMED on hardware, so it can be
@@ -74,7 +85,7 @@ static void *private_word;
 static void *hal_irqclear;
 static unsigned hal_sb;
 static unsigned irq_device = IRQ_DEVICE_DEFAULT;
-static int vector_claimed, registered, was_off, forced;
+static int vector_claimed, registered, was_off, forced, no_irq, irq_absent;
 
 ERROR_BLOCK (err_swi, 0x1E6, "SWI value out of range for module EtnaRender");
 ERROR_BLOCK (err_file, 0x81D380, "Not an EtnaRender file");
@@ -108,7 +119,158 @@ irq_c (void)
   call_hal (irq_device, hal_irqclear, hal_sb);
 }
 
+/* Is the interrupt arriving? The service routine also looks at the
+   GPU's interrupt register (etna_poll), so work gets done either way;
+   but four pieces of it found by looking, with no interrupt ever, says
+   the interrupt isn't coming (a wrong device number, most likely: it
+   is unconfirmed). From then on waits don't sleep for an interrupt
+   that won't wake them: they go round looking. */
+static void
+irq_watch (void)
+{
+  if (irq_absent || no_irq || dev->stats.irqs || dev->stats.polled < 4)
+    return;
+  irq_absent = 1;
+  imx6_no_wfi = 1;
+  plat_log (dev, "the GPU's interrupt isn't arriving: polling instead; device", irq_device);
+}
+
 /* ---- RISC3D ---- */
+
+/* RISC3D's SWI by its name, as V3DRender finds it; its allocated number
+   if the name isn't known (then RISC3D isn't loaded, and the call says
+   so). */
+static unsigned
+risc3d_register (void)
+{
+  regs r = {{ 0, (unsigned) "RISC3D_Register" }};
+  if (swix_regs (OS_SWINumberFromString, &r))
+    return RISC3D_Register;
+  return r.r[0] & ~0x20000u;
+}
+
+/* text into a buffer that may be too small: need counts what it takes */
+struct text { char *at; unsigned room, need; };
+
+static void
+t_str (struct text *t, const char *s)
+{
+  for (; *s; s++, t->need++)
+    if (t->need + 1 < t->room)
+      t->at[t->need] = *s;
+}
+
+static void
+t_num (struct text *t, uint32_t v, int hex)
+{
+  char d[12];
+  int n = 0;
+  do
+    {
+      uint32_t digit = hex ? v & 15 : v % 10;
+      d[n++] = (char) (digit < 10 ? '0' + digit : 'A' + digit - 10);
+      v = hex ? v >> 4 : v / 10;
+    }
+  while (v);
+  char s[2] = { 0, 0 };
+  while (n)
+    {
+      s[0] = d[--n];
+      t_str (t, s);
+    }
+}
+
+/* RISC3D's reason 4: what the hardware is, as lines of label, tab,
+   value. r1 -> buffer, r2 = its size -> r2 = the size it takes. */
+static void
+hardware_text (regs *r)
+{
+  struct text t = { (char *) r->r[1], r->r[2], 0 };
+  uint32_t core = dev->base_rate_core / 1000000, shader = imx6_shader_rate () / 1000000;
+  t_str (&t, "GPU\tVivante GC");
+  t_num (&t, dev->identity.model, 1);
+  t_str (&t, ", revision ");
+  t_num (&t, dev->identity.revision, 1);
+  t_str (&t, "\nClock\t");
+  t_num (&t, core, 0);
+  t_str (&t, " MHz");
+  if (imx6_has_shader_clock (imx6_digprog ()))
+    {
+      t_str (&t, " core, ");
+      t_num (&t, shader, 0);
+      t_str (&t, " MHz shaders");
+    }
+  t_str (&t, "\nGPU memory\t");
+  t_num (&t, dev->pages_used * 4, 0);
+  t_str (&t, " KB in use of ");
+  t_num (&t, dev->area_pages * 4, 0);
+  t_str (&t, " KB\nInterrupt\t");
+  if (no_irq)
+    t_str (&t, "not used (NoIRQ)");
+  else
+    {
+      t_str (&t, "device ");
+      t_num (&t, irq_device, 0);
+      if (irq_absent)
+	t_str (&t, ", not arriving (polled)");
+    }
+  t_str (&t, "\n");
+  if (t.room)
+    t.at[t.need < t.room ? t.need : t.room - 1] = 0;
+  r->r[2] = t.need + 1;
+}
+
+/* RISC3D's reason 6: struct r3d_stats into r1 (zeroed by RISC3D, r2
+   bytes) -> r2 = the size all of it takes. Nothing here waits or
+   claims memory. One engine: the core takes one stream at a time.
+   Times are the service routine's estimate, to the centisecond. */
+static void
+statistics (regs *r)
+{
+  struct r3d_stats *s = (struct r3d_stats *) r->r[1];
+  unsigned room = r->r[2], n = 0;
+  for (int f = 0; f < ETNA_MAX_FILES; f++)
+    n += dev->files[f].used;
+  r->r[2] = sizeof *s + n * sizeof (struct r3d_client);
+  if (room < sizeof *s)
+    return;
+  s->version = R3D_STATS_VERSION;
+  s->flags = R3D_STATS_MEMORY | R3D_STATS_CLOCK | R3D_STATS_CLIENTS | R3D_STATS_RESETS;
+  s->nengines = 1;
+  s->now_ns = (uint64_t) plat_time_cs () * 10000000u;
+  s->mem_used = (uint64_t) dev->pages_used * ETNA_PAGE;
+  s->mem_limit = (uint64_t) dev->area_pages * ETNA_PAGE;
+  s->clock_mhz = s->clock_max_mhz = dev->base_rate_core / 1000000;
+  s->resets = dev->stats.resets;
+  s->timeouts = dev->stats.timeouts;
+  memcpy (s->engine[0].name, "3D", 3);
+  s->engine[0].jobs = dev->stats.jobs;
+  s->engine[0].busy_ns = (uint64_t) dev->stats.busy_cs * 10000000u;
+  unsigned fits = (room - sizeof *s) / sizeof (struct r3d_client), c = 0;
+  for (int f = 0; f < ETNA_MAX_FILES && c < fits; f++)
+    {
+      struct etna_file *file = &dev->files[f];
+      if (!file->used)
+	continue;
+      struct r3d_client *cl = &s->client[c++];
+      cl->task = file->owner;
+      if (file->owner)
+	{
+	  regs t = {{ file->owner }};
+	  if (!swix_regs (TaskManager_TaskNameFromHandle, &t) && t.r[0])
+	    {
+	      const char *name = (const char *) t.r[0];
+	      for (unsigned i = 0; i < sizeof cl->name - 1 && name[i] >= ' '; i++)
+		cl->name[i] = name[i];
+	    }
+	}
+      cl->jobs = file->jobs;
+      cl->busy_ns = (uint64_t) file->busy_cs * 10000000u;
+      cl->mem_bytes = (uint64_t) file->pages * ETNA_PAGE;
+    }
+  s->nclients = c;
+  s->size = sizeof *s + c * sizeof (struct r3d_client);
+}
 
 static void
 register_risc3d (void)
@@ -116,8 +278,8 @@ register_risc3d (void)
   if (registered)
     return;
   regs r = {{ 0, (unsigned) driver_entry, 0, (unsigned) "EtnaRender (the i.MX6's GPU)",
-	      1, SWI_BASE + 3, (unsigned) "etnaviv" }};
-  registered = !swix_regs (RISC3D_Register, &r);
+	      R3D_FLAGS, SWI_BASE + 3, (unsigned) "etnaviv" }};
+  registered = !swix_regs (risc3d_register (), &r);
 }
 
 static void
@@ -126,7 +288,7 @@ deregister_risc3d (void)
   if (!registered)
     return;
   regs r = {{ 1, (unsigned) driver_entry, 0 }};
-  swix_regs (RISC3D_Register, &r);
+  swix_regs (risc3d_register (), &r);
   registered = 0;
 }
 
@@ -179,7 +341,8 @@ recover (int all, int report)
 }
 
 /* RISC3D's calls: r0 = 0 open -> r0 = our file; 1 close r1 = file;
-   2 sync: not for this kind of driver; 3 describe: r0 = 0, on a GPU */
+   2 sync: not for this kind of driver; 3 describe: r0 = 0, on a GPU;
+   4 hardware; 6 statistics */
 oserror *
 driver_call (regs *r)
 {
@@ -201,6 +364,12 @@ driver_call (regs *r)
       return 0;
     case 3:
       r->r[0] = 0;
+      return 0;
+    case 4:
+      hardware_text (r);
+      return 0;
+    case 6:
+      statistics (r);
       return 0;
     }
   return ERR (err_sync);
@@ -238,6 +407,7 @@ mod_swi (unsigned number, regs *r)
       if (!etna_file_valid (dev, f))
 	return ERR (err_file);
       r->r[0] = (unsigned) etna_ioctl (dev, f, r->r[1], (void *) r->r[2]);
+      irq_watch ();
       return 0;
     case 4:
       return recover ((r->r[0] & 1) != 0, 0);
@@ -353,7 +523,7 @@ mod_init (const char *tail, int instance, void *pw)
   imx6_no_wfi = 0;
   imx6_area_mb = 0;
   irq_device = 0;
-  forced = 0;
+  forced = no_irq = irq_absent = imx6_keep_clocks = 0;
   for (const char *t = tail; t && *t >= ' ';)
     {
       while (*t == ' ')
@@ -364,6 +534,10 @@ mod_init (const char *tail, int instance, void *pw)
 	imx6_no_wfi = 1;
       else if (word_is (t, "force"))
 	forced = 1;
+      else if (word_is (t, "noirq"))
+	no_irq = 1;
+      else if (word_is (t, "keepclocks"))
+	imx6_keep_clocks = 1;
       else if (word_is (t, "size") || word_is (t, "irq"))
 	{
 	  int size = (t[0] | 32) == 's';
@@ -425,20 +599,25 @@ mod_init (const char *tail, int instance, void *pw)
       goto fail;
     }
 
-  regs h = {{ 0, 0, 0, 0, 0, 0, 0, 0, 1, HAL_IRQClear }};	/* OS_Hardware 1 */
-  e = swix_regs (OS_Hardware, &h);
-  if (e)
-    goto fail;
-  hal_irqclear = (void *) h.r[0];
-  hal_sb = h.r[1];
-  regs c = {{ irq_device, (unsigned) irq_entry, (unsigned) pw }};
-  e = swix_regs (OS_ClaimDeviceVector, &c);
-  if (e)
-    goto fail;
-  vector_claimed = 1;
-  e = hal (HAL_IRQEnable);
-  if (e)
-    goto fail;
+  if (no_irq)
+    imx6_no_wfi = 1;			/* nothing would wake the wait but the clock */
+  else
+    {
+      regs h = {{ 0, 0, 0, 0, 0, 0, 0, 0, 1, HAL_IRQClear }};	/* OS_Hardware 1 */
+      e = swix_regs (OS_Hardware, &h);
+      if (e)
+	goto fail;
+      hal_irqclear = (void *) h.r[0];
+      hal_sb = h.r[1];
+      regs c = {{ irq_device, (unsigned) irq_entry, (unsigned) pw }};
+      e = swix_regs (OS_ClaimDeviceVector, &c);
+      if (e)
+	goto fail;
+      vector_claimed = 1;
+      e = hal (HAL_IRQEnable);
+      if (e)
+	goto fail;
+    }
 
   register_risc3d ();
   return 0;
@@ -539,6 +718,23 @@ mod_command (int index, const char *tail, int argc)
       write0 (was_off ? "The PU supply was off: EtnaRender turned it on."
 		      : "The PU supply was on already.");
       newline ();
+      int shaders = imx6_has_shader_clock (now.digprog);
+      for (int i = 0; i < 2; i++)
+	{
+	  uint32_t c = i ? now.cbcmr : imx6_power_at_load.cbcmr;
+	  write0 (i ? "Clock sources now:  core " : "Clock sources then: core ");
+	  write0 (imx6_source_name (c, 0));
+	  if (shaders)
+	    {
+	      write0 (", shaders ");
+	      write0 (imx6_source_name (c, 1));
+	    }
+	  newline ();
+	}
+      write0 (imx6_keep_clocks ? "They were left as found (KeepClocks)."
+	      : imx6_clocks_changed ? "EtnaRender set them as Linux does."
+	      : "They were as Linux sets them already.");
+      newline ();
       return 0;
     }
 
@@ -568,7 +764,20 @@ mod_command (int index, const char *tail, int argc)
   write_dec (id->varyings_count);
   newline ();
   line ("Core clock (MHz):      ", dev->base_rate_core / 1000000);
-  line ("Interrupt device:      ", irq_device);
+  if (imx6_has_shader_clock (imx6_digprog ()))
+    line ("Shader clock (MHz):    ", imx6_shader_rate () / 1000000);
+  if (no_irq)
+    {
+      write0 ("Interrupt:             not used (NoIRQ)");
+      newline ();
+    }
+  else
+    line ("Interrupt device:      ", irq_device);
+  if (irq_absent)
+    {
+      write0 ("  NOT ARRIVING: the GPU's work is found by looking (try the IRQ option)");
+      newline ();
+    }
   line ("Buffer memory (KB):    ", dev->area_pages * 4);
   line ("  in use (KB):         ", dev->pages_used * 4);
   hex ("Linear window base:    ", dev->memory_base);
@@ -583,6 +792,8 @@ mod_command (int index, const char *tail, int argc)
   line ("Jobs:                  ", s->jobs);
   line ("Interrupts:            ", s->irqs);
   line ("  with nothing to do:  ", s->irqs_empty);
+  line ("  found by looking:    ", s->polled);
+  line ("GPU time (cs):         ", s->busy_cs);
   line ("Events:                ", s->events);
   line ("Timeouts:              ", s->timeouts);
   line ("Resets:                ", s->resets);

@@ -6,11 +6,22 @@ finds the driver through RISC3D.
 
 ## Through RISC3D
 
-EtnaRender registers with RISC3D_Register: r4 = 1 (a DRM device), r5 =
+EtnaRender registers with RISC3D_Register (&5AF81, found by name): r4 =
+&29 (bit 0 a DRM device, bit 3 hardware text, bit 5 statistics), r5 =
 its ioctl SWI (EtnaRender_Ioctl, &C3D83, provisional), r6 -> "etnaviv".
 RISC3D_Info gives those back; RISC3D_Open gives an EtnaRender file in
-r1; RISC3D_Close closes it. A describe call (reason 3) answers 0: on a
-GPU. Files are closed when the Wimp task that opened them ends; a
+r1; RISC3D_Close closes it. It registers again when a RISC3D arrives
+(Service_ModulePostInit). The driver's entry answers:
+
+| Reason | |
+|---|---|
+| 0 open, 1 close | a file |
+| 2 sync | an error: there is no command stream |
+| 3 describe | 0: on a GPU |
+| 4 hardware | `GPU`, `Clock`, `GPU memory`, `Interrupt` lines (the last says if the interrupt isn't arriving) |
+| 6 statistics | `struct r3d_stats` (RISC3D's `r3d_stats.h`): flags memory, clock, clients, resets; one engine, "3D"; a client per open file with its task, jobs, GPU time and buffer memory. Times are an estimate to the centisecond. Nothing waits |
+| 5 desktop 2D, 7 counters | not offered |
+ Files are closed when the Wimp task that opened them ends; a
 command-line program must close its own (as with V3DRender).
 
 ## Requests
@@ -61,6 +72,14 @@ made. Addresses in streams are always relocations (no softpin).
 
 Chunk &C3D80 (provisional): Info, Open, Close, Ioctl, Reset, Debug.
 Errors &81D380-&81D38A (provisional). See `riscos/module.c`.
+
+## Mesa versions
+
+The requests Mesa's etnaviv driver makes are the same in 26.1.6 and
+26.3.1 (the header is identical; no new request). 26.3.x is the one to
+build: see `REVIEW-2026-11-29.md`. Linux has an unmerged
+`ETNAVIV_RESET_QUERY` (&0C, version 1.5); EtnaRender says 1.4 and
+doesn't have it.
 
 ## Hangs
 

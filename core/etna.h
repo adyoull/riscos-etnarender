@@ -164,6 +164,8 @@ struct etna_file
   uint32_t owner;			/* the platform's: a Wimp task, say */
   uint16_t *handles;			/* handle (from 1) -> BO */
   uint32_t jobs, resets;		/* jobs finished; resets its jobs caused */
+  uint32_t busy_cs;			/* GPU time of its jobs, centiseconds (an estimate) */
+  uint32_t pages;			/* its buffers' pages */
 };
 
 /* What the GPU was doing when a job was found hung, read just before
@@ -190,6 +192,11 @@ struct etna_stats
   uint32_t ring_wraps;
   uint32_t pad;
   struct etna_hang first_hang, last_hang;
+  /* 0.02 */
+  uint32_t polled;			/* interrupts' work found by looking, not by the interrupt */
+  uint32_t polled_events;
+  uint32_t busy_cs;			/* time with a job on the GPU, centiseconds (an estimate) */
+  uint32_t pad2;
 };
 
 struct etna_dev
@@ -232,6 +239,9 @@ struct etna_dev
   struct etna_job *free_jobs;
   volatile int fault;			/* the handler saw an MMU exception */
   uint32_t watch_seq, watch_cs, watch_first_cs;	/* the hang watch */
+  int no_poll;				/* don't look at the interrupt register in the service routine */
+  uint32_t busy_last_cs;		/* when the service routine last looked */
+  int busy_file;			/* whose job was on the GPU then (-1: none; -2: no look yet) */
   int reset_asked;
 
   /* command memory */
@@ -274,6 +284,7 @@ void etnaviv_gpu_hw_init (struct etna_dev *gpu);
 void etnaviv_gpu_start_fe (struct etna_dev *gpu, u32 address, u16 prefetch);
 void etnaviv_gpu_start_fe_idleloop (struct etna_dev *gpu);
 int etna_irq (struct etna_dev *gpu);		/* the interrupt: 1 if it was ours */
+int etna_poll (struct etna_dev *gpu);		/* the same work without the interrupt; interrupts off */
 int etna_job_progressing (struct etna_dev *gpu, struct etna_job *job);
 void etna_record_hang (struct etna_dev *gpu, struct etna_job *job);
 void etnaviv_gpu_recover_hang (struct etna_dev *gpu);	/* interrupts off */

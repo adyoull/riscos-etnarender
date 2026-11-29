@@ -21,6 +21,7 @@ struct simgpu
   int freeze_at_stall;			/* ... when it meets a STALL with no semaphore */
   int semaphore;			/* a token is on its way to the FE */
   int irqs_on;				/* the CPU's interrupts */
+  int irq_dead;				/* the GPU's interrupt never reaches the CPU */
   uint32_t now_cs;
   /* counts */
   int resets, starts, events, flushes_mmu, flushes_cache, pipe_selects, rs_kicks, links;

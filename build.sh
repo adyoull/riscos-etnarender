@@ -34,6 +34,15 @@ out/checkhost > out/obj/checkhost.txt || { cat out/obj/checkhost.txt; exit 1; }
 tail -1 out/obj/checkhost.txt
 out/checkhost hang > out/obj/checkhost-hang.txt || { cat out/obj/checkhost-hang.txt; exit 1; }
 tail -1 out/obj/checkhost-hang.txt
+# ... and with the GPU's interrupt never arriving: everything passes but
+# "its interrupt arrived", and the kit says why
+SIM_NOIRQ=1 out/checkhost > out/obj/checkhost-noirq.txt || true
+grep -q "^EtnaCheck: 21 passed, 1 failed" out/obj/checkhost-noirq.txt \
+  && grep -q "FAIL.*its interrupt arrived" out/obj/checkhost-noirq.txt \
+  && grep -q "found it finished by looking" out/obj/checkhost-noirq.txt \
+  || { cat out/obj/checkhost-noirq.txt; echo "the kit without the interrupt: not as expected"; exit 1; }
+SIM_NOIRQ=1 out/checkhost hang > out/obj/checkhost-noirq-hang.txt || { cat out/obj/checkhost-noirq-hang.txt; exit 1; }
+echo "EtnaCheck without the interrupt: as expected (21 passed, 1 failed: the interrupt; hang test passed)"
 
 T=${RISCOS_TOOLCHAIN:?set RISCOS_TOOLCHAIN}/bin/arm-riscos-gnueabihf-
 MC="-std=gnu11 -O2 -marm -march=armv7-a -mno-unaligned-access -fpie -fvisibility=hidden \
@@ -49,7 +58,13 @@ for c in common/cmodule.c riscos/module.c riscos/plat_imx6.c $CORE; do
   objs="$objs $o"
 done
 ${T}gcc $MC $ML -o out/obj/EtnaRender.elf $objs -lgcc
-${T}gcc $MC $ML -Wl,--defsym=__link_base=0x10000 -o out/obj/EtnaRender-64k.elf $objs -lgcc
+# (the second link, 64 KB up, through a copy of the script with the base
+# written in: this linker doesn't see a --defsym'd __link_base in the
+# script's DEFINED(), and both links came out at 0, which check-pic
+# then passed whatever the code held. It now refuses identical images.)
+sed 's/DEFINED(__link_base) ? __link_base : 0/0x10000/' common/module.ld > out/obj/module-64k.ld
+grep -q '^  \. = 0x10000;' out/obj/module-64k.ld
+${T}gcc $MC ${ML/common\/module.ld/out\/obj\/module-64k.ld} -o out/obj/EtnaRender-64k.elf $objs -lgcc
 ${T}objcopy -O binary out/obj/EtnaRender.elf out/obj/EtnaRender-0.bin
 ${T}objcopy -O binary out/obj/EtnaRender-64k.elf out/obj/EtnaRender-1.bin
 python3 -B common/check-pic.py out/obj/EtnaRender-0.bin out/obj/EtnaRender-1.bin 0x10000 \
