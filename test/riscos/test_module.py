@@ -669,7 +669,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 2 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 3 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -961,6 +961,7 @@ def main():
     mod4.finalise()
     check(not m.gpu_errors, "the GPU saw nothing wrong: %s" % m.gpu_errors[:3])
     clocks()
+    domain_in_use()
     polling()
 
 
@@ -1031,6 +1032,49 @@ def clocks():
     mod = Module(m, DATA, 0x20010000)
     check(initialise(mod, "NoWFI") is None and m.ccm[0x18] == 0x00022324,
           "a DualLite with the core on pll3: -> pll2_pfd1, the 2D core's source untouched (&%08X)" % m.ccm[0x18])
+    mod.finalise()
+
+
+def domain_in_use():
+    """an ARMX6 with R-Comp's 2D acceleration running: the PU domain is
+    up and the GC320 is at work in it when EtnaRender starts"""
+    m = IMX6(pu_target=16)
+    m.ccm[0x6C] = 0x03F00000                     # gpu2d clock on, gpu3d off
+    m.ccm[0x18] = 0x00022324
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI") is None, "starts with the 2D core running")
+    check(not m.gpc_writes and not m.anatop_writes, "no power-up asked for, the supply not written")
+    check(all(v & 0x03000000 == 0x03000000 for o, v in m.ccm_writes if o == 0x6C),
+          "the 2D core's clock never off")
+    check(not [o for o, v in m.ccm_writes if o in (0x74, 0x80)], "the vector and video cores' clocks not written")
+    check(m.ccm[0x6C] == 0x0FF00000 and m.ccm[0x18] == 0x00022204, "the 3D clock on, its sources set")
+    check(not m.gpu_errors and m.gpu_resets == 1, "the 3D core reset and set up")
+    m.output = ""
+    mod.command("EtnaPower")
+    check("the domain was in use, and no power-up was asked for" in m.output
+          and "The PU supply was on already." in m.output, "*EtnaPower says so")
+    out, e = mod.swi(1, {0: 0})
+    r, fence = submit(mod, out[0], [NOP, 0])
+    m.gpu_irq()
+    check(r == 0 and wait_fence(mod, out[0], fence) == 0, "a job runs")
+    m.fe_auto = True
+    check(mod.finalise() is None and m.ccm[0x6C] == 0x0FF00000, "goes; the clocks left on")
+    # the supply on but the 2D core's clock off (loaded a second time,
+    # or a HAL that powers the domain): the power-up is asked for, as before
+    m = IMX6(pu_target=16)
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI") is None and (0, 0x00100002) in m.gpc_writes and not m.anatop_writes,
+          "supply on, 2D clock off: power-up asked for")
+    m.output = ""
+    mod.command("EtnaPower")
+    check("the domain was in use" not in m.output, "... and not called in use")
+    mod.finalise()
+    # the 2D clock on but the supply off can't be a core at work: the full sequence
+    m = IMX6()
+    m.ccm[0x6C] = 0x03F00000
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI") is None and (0, 0x00100002) in m.gpc_writes and len(m.anatop_writes) == 1,
+          "2D clock on, supply off: supply and power-up as usual")
     mod.finalise()
 
 

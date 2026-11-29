@@ -58,7 +58,7 @@
 #include "plat_imx6.h"
 #include "risc3d/r3d_stats.h"
 
-#define VERSION 2		/* 0.02 */
+#define VERSION 3		/* 0.03 */
 #define SWI_BASE 0xC3D80
 #define OS_ClaimDeviceVector	0x4B
 #define OS_ReleaseDeviceVector	0x4C
@@ -718,6 +718,11 @@ mod_command (int index, const char *tail, int argc)
       write0 (was_off ? "The PU supply was off: EtnaRender turned it on."
 		      : "The PU supply was on already.");
       newline ();
+      if (imx6_domain_in_use)
+	{
+	  write0 ("The 2D core's clock was running: the domain was in use, and no power-up was asked for.");
+	  newline ();
+	}
       int shaders = imx6_has_shader_clock (now.digprog);
       for (int i = 0; i < 2; i++)
 	{

@@ -30,7 +30,7 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
   sim_dev (gpu);
   if (etna_init (gpu))
     return "the core didn't start";
-  *version = 2;
+  *version = 3;
   *model = gpu->identity.model;
   *revision = gpu->identity.revision;
   *hz = gpu->base_rate_core;

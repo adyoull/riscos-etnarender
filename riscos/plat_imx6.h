@@ -33,6 +33,7 @@ void pmp_handler (void);		/* the veneer (header.s) */
 extern int imx6_no_wfi;
 extern int imx6_keep_clocks;		/* the KeepClocks option */
 extern int imx6_clocks_changed;		/* the sources were changed at start */
+extern int imx6_domain_in_use;		/* the 2D core was running at start: no power-up asked */
 extern uint32_t imx6_area_mb;
 extern struct imx6_power imx6_power_at_load;
 

@@ -1,5 +1,24 @@
 # Changes
 
+## 0.03 (29 November 2026) - not yet run on hardware
+
+The first machine it will run on is an R-Comp ARMX6: an i.MX6 Quad, so
+a GC2000 with two pixel pipes.
+
+- **A power domain already in use is left alone.** The GPU's power
+  domain also holds the 2D core (GC320), which R-Comp's graphics
+  acceleration add-on for the ARMX6 and mini.m drives for the desktop.
+  0.02 asked the power controller for a power-up at every start, as
+  Linux does from off; what that request does to a core at work isn't
+  known. Now, if the supply is on and the 2D core's clock is running,
+  no power-up is asked for and only the 3D core's clock is touched.
+  `*EtnaPower` says when this happened.
+- riscos-mesa's 27test5 handoff (Mesa's etnaviv is in libMesaGPU)
+  checked against the driver: the hardware database's identity
+  parameters, ENXIO for cores past the first, the deadline clock and
+  the errno numbers are all as it expects. Nothing to change.
+- Kit 3. The module in the emulator: about 61,000 checks.
+
 ## 0.02 (29 November 2026) - not yet run on hardware
 
 Checked against Linux (mainline at a30be8b2de97: the etnaviv driver is

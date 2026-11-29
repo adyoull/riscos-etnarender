@@ -48,6 +48,15 @@
    clock isn't touched: it isn't this driver's. The KeepClocks option
    leaves the sources as found too.
 
+   A domain already in use (0.03 on): the PU domain also holds the 2D
+   core (GC320), and on R-Comp's ARMX6 and mini.m an add-on ("Turbo
+   Graphics") drives that core for the desktop's copies and fills. If
+   the supply is on and the 2D core's clock is running when this module
+   starts, the domain is up and somebody is working in it: no power-up
+   is asked for (Linux only asks from off; what the request does to a
+   core at work isn't known), and no clock but the 3D core's is
+   touched.
+
    Memory:
    - The BOs: a physical memory pool (PMP) "EtnaRender buffers". A BO's
      pages are claimed from RISC OS one by one, locked so that the OS
@@ -105,7 +114,7 @@ struct imx6
 };
 static struct imx6 imx6;
 struct imx6_power imx6_power_at_load;
-int imx6_keep_clocks, imx6_clocks_changed;
+int imx6_keep_clocks, imx6_clocks_changed, imx6_domain_in_use;
 
 ERROR_BLOCK (err_powerup, 0x81D387, "The i.MX6's power controller didn't finish powering the GPU up");
 ERROR_BLOCK (err_contig, 0x81D388, "There isn't enough contiguous memory for the GPU's page table and command memory");
@@ -298,10 +307,21 @@ imx6_power_on (int *was_off)
       plat_udelay (steps * (64u << step) / 24 + 1 + 380);
     }
 
-  /* the clocks of everything in the domain, while it comes out of
-     reset (Linux: "Enable reset clocks for all devices in the domain") */
   uint32_t ccgr1 = imx6.ccm[CCM_CCGR1 / 4], ccgr3 = imx6.ccm[CCM_CCGR3 / 4];
   uint32_t ccgr6 = imx6.ccm[CCM_CCGR6 / 4];
+
+  /* up already, with the 2D core at work in it: only our clock */
+  imx6_domain_in_use = pu != 0 && ((ccgr1 >> 24) & 3) != 0;
+  if (imx6_domain_in_use)
+    {
+      if (((ccgr1 >> 26) & 3) != 3)
+	imx6.ccm[CCM_CCGR1 / 4] = ccgr1 | (3u << 26);
+      plat_udelay (2);
+      return 0;
+    }
+
+  /* the clocks of everything in the domain, while it comes out of
+     reset (Linux: "Enable reset clocks for all devices in the domain") */
   imx6.ccm[CCM_CCGR1 / 4] = ccgr1 | (3u << 26) | (3u << 24);
   imx6.ccm[CCM_CCGR3 / 4] = ccgr3 | (3u << 30);
   imx6.ccm[CCM_CCGR6 / 4] = ccgr6 | (3u << 14);

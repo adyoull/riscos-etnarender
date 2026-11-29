@@ -1,9 +1,9 @@
 # What only an i.MX6 can settle
 
-EtnaRender (0.02 now) was written without the hardware. The GPU core's own
+EtnaRender (0.03 now) was written without the hardware. The GPU core's own
 behaviour is taken from Linux's driver, which runs on these machines
 every day; what follows is everything that rests on something else.
-Test kit 2 is ordered so that each test settles some of these.
+Test kit 3 is ordered so that each test settles some of these.
 
 ## About RISC OS on the i.MX6
 
@@ -55,6 +55,17 @@ Test kit 2 is ordered so that each test settles some of these.
 16. **GPU time in the statistics** is counted by the service routine
     (each request, each turn of a wait), so it is right to about a
     centisecond a job when the interrupt works and coarser without it.
+
+17. **Sharing the machine with R-Comp's 2D acceleration** (0.03). On
+    the ARMX6 an add-on drives the GC320 in the same power domain. If
+    its clock is running at start, EtnaRender asks for no power-up and
+    touches only the 3D core's clock and clock sources. Not known:
+    whether that add-on is how the domain gets powered at all (if it
+    isn't loaded, the full sequence runs); whether it minds the 3D
+    core being reset and run beside it (separate cores, separate
+    interrupts, but one bus and one supply); whether it also uses the
+    3D core for anything. *Settled by: Check run once with the add-on
+    loaded and once without, and the desktop still drawing after.*
 
 ## About the GPU
 

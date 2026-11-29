@@ -1,4 +1,4 @@
-EtnaRender test kit 2 (EtnaRender 0.02, 29 November 2026)
+EtnaRender test kit 3 (EtnaRender 0.03, 29 November 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -7,9 +7,18 @@ the DualLite and Solo. It is for RISC OS 5, and works with RISC3D.
 
 THIS VERSION HAS NEVER RUN ON A REAL i.MX6. It was written from Linux's
 driver for the same chip and tested against a simulation of the chip.
-This kit is the first run on hardware (kit 1 was never run; use this
-one). It may hang the computer: save
+This kit is the first run on hardware (kits 1 and 2 were never run;
+use this one). It may hang the computer: save
 your work first, and don't run it with anything open that matters.
+
+On an ARMX6 or mini.m with R-Comp's graphics acceleration
+-------------------------------------------------------
+That add-on uses another part of the same graphics chip. The driver
+is written to leave it alone, but the two have never met. For the
+first run, please start the computer WITHOUT the add-on if you can
+(hold nothing important open either way), run Check, and send
+Results. Then, if that passed, restart normally with the add-on and
+run Check again: Results is added to, not replaced.
 
 What to do
 ----------

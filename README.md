@@ -6,10 +6,10 @@ in the DualLite and Solo), written after Linux's etnaviv driver. It is a
 GPU driver for [RISC3D](https://github.com/adyoull/riscos-risc3d), as
 V3DRender is for the Raspberry Pi 4.
 
-**Status: 0.02, 29 November 2026. It has never run on a real i.MX6.**
+**Status: 0.03, 29 November 2026. It has never run on a real i.MX6.**
 It was written from Linux's driver and tested against a simulation of
-the chip (below). The first hardware run is test kit 2 (kit 1 was
-never run). 0.02 is 0.01 checked against the current Linux and Mesa
+the chip (below). The first hardware run is test kit 3, on an R-Comp
+ARMX6 (kits 1 and 2 were never run). 0.02 is 0.01 checked against the current Linux and Mesa
 (`docs/REVIEW-2026-11-29.md`). Until that has
 passed on a real machine, nothing here should be packaged or published.
 `docs/UNPROVEN.md` lists what only hardware can settle.
@@ -70,7 +70,7 @@ buffers cached for the CPU, importing a program's own memory
   with a two-pipe and (`SIM_GC880=1`) a one-pipe core, and
   (`SIM_NOIRQ=1`) with the GPU's interrupt never arriving.
 - `test/riscos/test_module.py`: the built module itself in Unicorn,
-  with a stand-in i.MX6 and RISC OS: about 54,000 checks. Needs
+  with a stand-in i.MX6 and RISC OS: about 61,000 checks. Needs
   `pip install unicorn`.
 
 and then the module (`out/EtnaRender,ffa`) and the kit
