@@ -1,5 +1,5 @@
-EtnaRender test kit 3 (EtnaRender 0.03, 29 November 2026)
-=========================================================
+EtnaRender test kit 4 (EtnaRender 0.04, 6 December 2026)
+========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
 (ARMX6, Wandboard): a Vivante GC2000 on the Quad and Dual, a GC880 on
@@ -7,9 +7,17 @@ the DualLite and Solo. It is for RISC OS 5, and works with RISC3D.
 
 THIS VERSION HAS NEVER RUN ON A REAL i.MX6. It was written from Linux's
 driver for the same chip and tested against a simulation of the chip.
-This kit is the first run on hardware (kits 1 and 2 were never run;
-use this one). It may hang the computer: save
-your work first, and don't run it with anything open that matters.
+This kit is the first run on hardware. Kit 3 was faulty: its Check,
+CheckForce and HangTest files were empty, so double-clicking them did
+nothing at all. If that is what you saw, this is why; use this kit. It
+may hang the computer: save your work first, and don't run it with
+anything open that matters.
+
+It needs two modules that programs built with GCC use: SharedUnixLibrary
+and ARMEABISupport, in !System's Modules. Any machine that has run a
+recent GCC-built program has them; if Check says one is missing,
+install "SharedLibs" (and "ARMEABISupport") with PackMan and run Check
+again.
 
 On an ARMX6 or mini.m with R-Comp's graphics acceleration
 -------------------------------------------------------
@@ -23,12 +31,13 @@ run Check again: Results is added to, not replaced.
 What to do
 ----------
 1. Copy this folder to the computer's disc.
-2. Double-click Check. It takes a few seconds and writes a file called
-   Results into this folder.
-3. Send Results back, whatever it says.
+2. Double-click Check. It takes a few seconds and writes two files into
+   this folder: Results, and Log (the driver's own notes of each step
+   as it starts).
+3. Send Results and Log back, whatever they say.
 
 If Check stops with an error box, note the error's words, and send
-Results too (it will have at least the machine's name in it).
+Results and Log too (they will have at least the machine's name).
 
 - "EtnaRender needs an i.MX6 computer": the driver goes by the name
   RISC OS gives the machine, and didn't know this one. Double-click
@@ -36,8 +45,9 @@ Results too (it will have at least the machine's name in it).
   version.
 - Anything else: please send the words.
 
-If the computer hangs, restart it, and say how far the screen got (the
-last line you saw). Results may have the lines up to then.
+If the computer hangs, restart it and send Log: the driver writes each
+step there before it takes it, so the last line is where it stopped.
+Results may have lines up to then too.
 
 If Check says every test passed, double-click HangTest too. It makes
 the graphics processor stop on purpose and checks that the driver gets

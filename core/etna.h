@@ -283,6 +283,7 @@ int etnaviv_hw_reset (struct etna_dev *gpu);
 void etnaviv_gpu_hw_init (struct etna_dev *gpu);
 void etnaviv_gpu_start_fe (struct etna_dev *gpu, u32 address, u16 prefetch);
 void etnaviv_gpu_start_fe_idleloop (struct etna_dev *gpu);
+int etna_probe (struct etna_dev *gpu);		/* what the core is, without starting it: 0 or -ENXIO */
 int etna_irq (struct etna_dev *gpu);		/* the interrupt: 1 if it was ours */
 int etna_poll (struct etna_dev *gpu);		/* the same work without the interrupt; interrupts off */
 int etna_job_progressing (struct etna_dev *gpu, struct etna_job *job);

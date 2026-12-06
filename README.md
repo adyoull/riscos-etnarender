@@ -6,10 +6,10 @@ in the DualLite and Solo), written after Linux's etnaviv driver. It is a
 GPU driver for [RISC3D](https://github.com/adyoull/riscos-risc3d), as
 V3DRender is for the Raspberry Pi 4.
 
-**Status: 0.03, 29 November 2026. It has never run on a real i.MX6.**
+**Status: 0.04, 6 December 2026. It has never run on a real i.MX6.**
 It was written from Linux's driver and tested against a simulation of
-the chip (below). The first hardware run is test kit 3, on an R-Comp
-ARMX6 (kits 1 and 2 were never run). 0.02 is 0.01 checked against the current Linux and Mesa
+the chip (below). The first hardware run is test kit 4, on an R-Comp
+ARMX6 (kits 1 and 2 were never run; kit 3 was faulty). 0.02 is 0.01 checked against the current Linux and Mesa
 (`docs/REVIEW-2026-11-29.md`). Until that has
 passed on a real machine, nothing here should be packaged or published.
 `docs/UNPROVEN.md` lists what only hardware can settle.
@@ -48,8 +48,11 @@ every GPU driver and loads the first that starts.
   a look at the GPU's interrupt register in case the interrupt doesn't
   arrive (`riscos/plat_imx6.c`, `riscos/module.c`).
 - For RISC3D: hardware text and statistics (`struct r3d_stats`).
+- The GPU's memory, set-up and interrupt taken when a program first
+  uses it (0.04), not at load; a start-up log.
 - `*EtnaRender`, `*EtnaPower`, `*EtnaReset`. Load options `Size`, `IRQ`,
-  `NoIRQ`, `NoWFI`, `KeepClocks`, `Force`.
+  `NoIRQ`, `NoWFI`, `KeepClocks`, `Force`, `Early`, `NoRISC3D`,
+  `Log <file>`; or `EtnaRender$Options`, `EtnaRender$Log`.
 
 Not in 0.02: MMU version 2 (so no i.MX8M; the i.MX6 QuadPlus if its
 core turns out to have it), the 2D (GC320) and vector (GC355) cores,
@@ -59,7 +62,7 @@ buffers cached for the CPU, importing a program's own memory
 
 ## Building and testing
 
-    RISCOS_TOOLCHAIN=<riscos-crossdev 1.12> LINUX=<a Linux tree, optional> ./build.sh
+    RISCOS_TOOLCHAIN=<riscos-crossdev 1.14> LINUX=<a Linux tree, optional> ./build.sh
 
 `build.sh` builds and runs, on the build machine:
 
@@ -70,7 +73,7 @@ buffers cached for the CPU, importing a program's own memory
   with a two-pipe and (`SIM_GC880=1`) a one-pipe core, and
   (`SIM_NOIRQ=1`) with the GPU's interrupt never arriving.
 - `test/riscos/test_module.py`: the built module itself in Unicorn,
-  with a stand-in i.MX6 and RISC OS: about 61,000 checks. Needs
+  with a stand-in i.MX6 and RISC OS: about 85,000 checks. Needs
   `pip install unicorn`.
 
 and then the module (`out/EtnaRender,ffa`) and the kit

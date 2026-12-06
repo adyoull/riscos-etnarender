@@ -29,7 +29,7 @@ module_start:
 	.word	flags - module_start
 
 title:	.asciz	"EtnaRender"
-help:	.asciz	"EtnaRender\t0.03 (29 Nov 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
+help:	.asciz	"EtnaRender\t0.04 (06 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
 swi_names:
 	.asciz	"EtnaRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
 	.align	2
@@ -77,11 +77,26 @@ service:
 @ return is through lr (PRM: OS_ClaimDeviceVector).
 	.global	irq_entry
 irq_entry:
+	@ (0.04) irq_c runs in SVC mode (interrupts still off), with SVC's
+	@ r14 and SPSR kept: a SWI made in IRQ mode overwrites them, and the
+	@ SVC code the interrupt had stopped then returns through a wrong
+	@ r14 (V3DRender 0.34: a CM4's "abort on instruction fetch at &0").
+	@ Nothing under irq_c makes a SWI today; this is so that nothing
+	@ added later can bring that fault here.
 	stmfd	sp!, {r0-r5, r12, lr}
-	mov	r4, sp
+	mrs	r4, cpsr			@ IRQ mode, I set
+	bic	r5, r4, #0x1F
+	orr	r5, r5, #0x13
+	msr	cpsr_c, r5			@ SVC mode, I still set
+	mrs	r1, spsr
+	stmfd	sp!, {r1, lr}			@ SVC's SPSR and r14
+	mov	r5, sp
 	bic	sp, sp, #7			@ C wants an 8-byte aligned stack
 	bl	irq_c
-	mov	sp, r4
+	mov	sp, r5
+	ldmfd	sp!, {r1, lr}
+	msr	spsr_cxsf, r1
+	msr	cpsr_c, r4			@ back to IRQ mode
 	ldmfd	sp!, {r0-r5, r12, pc}
 
 @ void call_hal (unsigned arg, void *routine, unsigned sb): a HAL routine

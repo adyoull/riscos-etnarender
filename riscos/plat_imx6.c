@@ -118,6 +118,7 @@ int imx6_keep_clocks, imx6_clocks_changed, imx6_domain_in_use;
 
 ERROR_BLOCK (err_powerup, 0x81D387, "The i.MX6's power controller didn't finish powering the GPU up");
 ERROR_BLOCK (err_contig, 0x81D388, "There isn't enough contiguous memory for the GPU's page table and command memory");
+ERROR_BLOCK (err_area, 0x81D38B, "RISC OS wouldn't give EtnaRender 16 MB of address space for its buffers");
 ERROR_BLOCK (err_reach, 0x81D389, "EtnaRender's memory is above 4 GB, out of the GPU's reach");
 
 /* ---- registers ---- */
@@ -424,7 +425,10 @@ pmp_create (struct pmp *a, const char *name, uint32_t pages)
     return e;
   a->area = r.r[1];
   a->base = (uint8_t *) r.r[3];
-  a->pages = pages;
+  /* R5 is the size it really got: RISC OS may clamp the maximum
+     (V3DRender 0.30: David Sharp's Doom 3 ran out of an area the
+     driver thought was bigger than it was) */
+  a->pages = r.r[5] / 4096 < pages ? r.r[5] / 4096 : pages;
   return 0;
 }
 
@@ -533,16 +537,119 @@ plat_page_pa (struct etna_dev *gpu, uint32_t page)
   return pa_of (imx6.bo.base + page * 4096);
 }
 
+/* (0.04) Free pages first (V3DRender 0.35, 0.50; ReelHWAccel r26).
+
+   OS_Memory 12 recommends a run of pages without regard to whether
+   they are in use, and claiming a page that is in use makes RISC OS
+   move its contents and remap it under whoever had it. That has hurt
+   three times in this project: imported pages moved under the GPU, a
+   CM4 that wouldn't start, and, the one that matters here, a GCC-built
+   program whose own first page was taken, which ARMEABISupport then
+   lost track of (its "EMT trap" at some later program's start). These
+   claims are made inside the first program's open of the GPU, and that
+   program is a GCC-built one.
+
+   So a run that is all free is looked for first. A page is free if it
+   is in the free pool: OS_DynamicArea 25 (PMP_GetPages), by physical
+   page, on the free pool's area 6, answers PMP index -1 for a page
+   that isn't the pool's. After a run with a page in use, the question
+   is asked again from just past that page (RISC OS 5.29 on). Where
+   these calls aren't there, or no free run turns up in 64 tries, the
+   first recommendation is used, as before. */
+#define FREE_POOL_AREA	6
+#define FREE_TRIES	64
+#define NO_PAGE		0xFFFFFFFFu
+
+uint32_t imx6_runs_free, imx6_runs_moved, imx6_free_skips;
+
+static int
+run_free (uint32_t page, uint32_t n, uint32_t *bad)
+{
+  static int32_t e[BATCH * 4];
+  for (uint32_t i = 0; i < n; i += BATCH)
+    {
+      uint32_t k = n - i < BATCH ? n - i : BATCH;
+      for (uint32_t j = 0; j < k; j++)
+	{
+	  e[j * 4] = -1;
+	  e[j * 4 + 1] = (int32_t) (page + i + j);
+	  e[j * 4 + 2] = -1;
+	  e[j * 4 + 3] = 0;
+	}
+      regs r = {{ 25, FREE_POOL_AREA, (unsigned) e, k }};
+      if (swix_regs (OS_DynamicArea, &r))
+	{
+	  *bad = NO_PAGE;
+	  return 0;
+	}
+      for (uint32_t j = 0; j < k; j++)
+	if (e[j * 4] == -1)
+	  {
+	    *bad = page + i + j;
+	    return 0;
+	  }
+    }
+  return 1;
+}
+
+/* a page's physical address (OS_Memory 64), 0 if RISC OS won't say or
+   it is beyond 4 GB */
+static uint32_t
+page_pa (uint32_t page)
+{
+  uint32_t b[5] = { page, 0, 0, 0, 0 };
+  regs r = {{ 64u | 1u << 8 | 1u << 13, (unsigned) b, 1 }};
+  if (swix_regs (OS_Memory, &r) || b[4])
+    return 0;
+  return b[3];
+}
+
+/* a run of n contiguous pages: its first page's number, or NO_PAGE */
+static uint32_t
+find_run (uint32_t n)
+{
+  regs r = {{ 12, n << 12, 12, 0 }};
+  if (swix_regs (OS_Memory, &r) || r.r[3] == NO_PAGE)
+    return NO_PAGE;
+  uint32_t first = r.r[3], bad;
+  if (run_free (first, n, &bad))
+    {
+      imx6_runs_free++;
+      return first;
+    }
+  for (int tries = 0; tries < FREE_TRIES && bad != NO_PAGE; tries++)
+    {
+      uint32_t from = page_pa (bad);
+      if (!from || from > 0xFFFFE000u)
+	break;
+      from += 4096;
+      /* (the same question from an address up, and below 4 GB: all the
+	 GPU's page table entries and registers can hold) */
+      regs q = {{ 12u | 1u << 9, n << 12, 12, 0, from, 0, 0xFFFFFFFFu, 0 }};
+      if (swix_regs (OS_Memory, &q) || q.r[3] == NO_PAGE)
+	break;
+      imx6_free_skips++;
+      if (run_free (q.r[3], n, &bad))
+	{
+	  imx6_runs_free++;
+	  return q.r[3];
+	}
+    }
+  imx6_runs_moved++;
+  return first;
+}
+
 /* a PMP of pages + extra pages, the first "pages" of them physically
-   contiguous (OS_Memory 12's recommendation, then checked) */
+   contiguous (a run found as above, then checked) */
 static oserror *
 contiguous (struct pmp *a, const char *name, uint32_t pages, uint32_t extra)
 {
   oserror *e = pmp_create (a, name, pages + extra);
   if (e)
     return e;
-  regs r = {{ 12, pages << 12, 12 }};
-  if (swix_regs (OS_Memory, &r))
+  regs r = {{ 0 }};
+  r.r[3] = find_run (pages);
+  if (r.r[3] == NO_PAGE)
     return ERR (err_contig);
   e = pmp_claim_map (a, 0, pages, r.r[3], PAGE_AP_PRIVILEGED);
   if (!e && extra)
@@ -567,11 +674,24 @@ oserror *
 imx6_memory (struct etna_dev *gpu)
 {
   oserror *e = 0;
+  /* RISC OS's limit on a dynamic area's size (OS_DynamicArea 8; 5.30
+     limits areas to 128 MB unless it has been raised) is lifted while
+     ours is made, and put back as it was (V3DRender 0.30) */
+  regs c = {{ 8, 0, 0xFFFFFFFF, 0 }};
+  int lifted = !swix_regs (OS_DynamicArea, &c);
   for (uint32_t mb = imx6_area_mb; mb >= 16; mb /= 2)
     if (!(e = pmp_create (&imx6.bo, "EtnaRender buffers", mb * 256)))
       break;
+  if (lifted)
+    {
+      regs back = {{ 8, 0, c.r[2], 0 }};
+      swix_regs (OS_DynamicArea, &back);
+    }
+  imx6_area_clamp = lifted ? c.r[2] : 0;
   if (e)
     return e;
+  if (imx6.bo.pages < 16 * 256)
+    return ERR (err_area);
   e = contiguous (&imx6.pt, "EtnaRender page table", PT_SIZE / 4096, 1);
   if (!e)
     e = contiguous (&imx6.cmd, "EtnaRender commands", SUBALLOC_SIZE / 4096, 0);
@@ -599,6 +719,7 @@ imx6_memory_free (void)
   pmp_remove (&imx6.pt);
   pmp_remove (&imx6.cmd);
   pmp_remove (&imx6.bo);
+  imx6.pt.pages = imx6.cmd.pages = imx6.bo.pages = 0;
 }
 
 /* ---- the rest of etna_plat.h ---- */
@@ -636,6 +757,7 @@ plat_irq_restore (unsigned cpsr)
    interrupts on. */
 int imx6_no_wfi;
 uint32_t imx6_area_mb = 256;
+uint32_t imx6_area_clamp;
 
 void
 plat_wait (void)

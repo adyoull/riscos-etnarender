@@ -1,9 +1,9 @@
 # What only an i.MX6 can settle
 
-EtnaRender (0.03 now) was written without the hardware. The GPU core's own
+EtnaRender (0.04 now) was written without the hardware. The GPU core's own
 behaviour is taken from Linux's driver, which runs on these machines
 every day; what follows is everything that rests on something else.
-Test kit 3 is ordered so that each test settles some of these.
+Test kit 4 is ordered so that each test settles some of these.
 
 ## About RISC OS on the i.MX6
 
@@ -66,6 +66,18 @@ Test kit 3 is ordered so that each test settles some of these.
     interrupts, but one bus and one supply); whether it also uses the
     3D core for anything. *Settled by: Check run once with the add-on
     loaded and once without, and the desktop still drawing after.*
+
+18. **Free pages and the area limit** (0.04). OS_DynamicArea 25 on the
+    free pool, OS_Memory 12 from an address up, OS_Memory 64 and
+    OS_DynamicArea 8 are used as V3DRender uses them on the Pi 4's
+    RISC OS 5.31. R-Comp's RISC OS for the ARMX6 may be older; each
+    call's absence is allowed for (the driver falls back to what 0.03
+    did), but which it has isn't known. *Settled by: `*EtnaRender`'s
+    "Contiguous memory" and "Buffer memory" lines in Results.*
+19. **The kit's own needs.** EtnaCheck is a GCC-built program: it needs
+    SharedUnixLibrary and ARMEABISupport in !System, and a RISC OS and
+    !System new enough for them. *Settled by: Check getting as far as
+    the machine's name in Results.*
 
 ## About the GPU
 

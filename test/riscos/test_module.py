@@ -28,7 +28,7 @@ import struct
 import sys
 
 from unicorn import UcError
-from unicorn.arm_const import UC_ARM_REG_CPSR, UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC
+from unicorn.arm_const import UC_ARM_REG_CPSR, UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SPSR
 import unicorn.arm_const as armc
 import emu
 from emu import Machine, Module, EmuError, REGS, SCRATCH, RETURN, X_BIT
@@ -114,6 +114,14 @@ class IMX6(Machine):
         self.task = 0
         self.swi_names = []
         self.task_names = {}
+        self.files = {}
+        self.handles = {}
+        self.irq_swis = 0
+        self.da25 = True                          # RISC OS 5.29 on: free pages can be told
+        self.busy = set()                         # physical pages in use by others
+        self.runs_offered = []
+        self.da_clamp = 128 << 20                 # RISC OS 5.30's
+        self.clamp_sets = []
 
     # -- the i.MX6's blocks
     def _blk_read(self, uc, off, size, regs):
@@ -301,6 +309,11 @@ class IMX6(Machine):
         check(self.vector is not None, "the device vector is claimed")
         dev, entry, r12 = self.vector
         saved_svc_sp = uc.reg_read(UC_ARM_REG_SP)
+        # (V3DRender 0.34) SVC's r14 and SPSR as the interrupted code had
+        # them: the handler runs its C in SVC mode and must put them back
+        uc.reg_write(UC_ARM_REG_CPSR, 0x93)
+        uc.reg_write(UC_ARM_REG_LR, 0xDEADBEE0)
+        uc.reg_write(UC_ARM_REG_SPSR, 0x60000010)
         uc.reg_write(UC_ARM_REG_CPSR, 0x92)            # IRQ mode, IRQs off
         uc.reg_write(UC_ARM_REG_SP, IRQ_STACK + 0xFFF4)  # not 8-aligned on purpose
         uc.reg_write(UC_ARM_REG_LR, RETURN)
@@ -314,6 +327,9 @@ class IMX6(Machine):
         check(uc.reg_read(UC_ARM_REG_SP) == IRQ_STACK + 0xFFF4, "the IRQ stack is balanced")
         check(uc.reg_read(UC_ARM_REG_CPSR) & 0x1F == 0x12, "still in IRQ mode")
         uc.reg_write(UC_ARM_REG_CPSR, 0x93)
+        check(uc.reg_read(UC_ARM_REG_LR) == 0xDEADBEE0, "SVC's r14 kept through the interrupt")
+        check(uc.reg_read(UC_ARM_REG_SPSR) == 0x60000010, "SVC's SPSR kept through the interrupt")
+        check(uc.reg_read(UC_ARM_REG_SP) == saved_svc_sp, "SVC's stack balanced")
         uc.reg_write(UC_ARM_REG_SP, saved_svc_sp)
 
     # -- the OS
@@ -338,8 +354,28 @@ class IMX6(Machine):
                 if getattr(self, "no_contiguous", False):
                     return self._fail(number, 0x1E7, "No contiguous memory")
                 start = self.phys_next
-                self.phys_next = start + pages + 5
+                if r[0] & (1 << 9):
+                    # from an address up, below a limit (RISC OS 5.29 on):
+                    # the first run at or after it, whoever is using it
+                    if not self.da25:
+                        return self._fail(number, 0x1E6, "OS_Memory 12 flags")
+                    check(r[5] == 0 and r[6] == 0xFFFFFFFF and r[7] == 0, "runs asked for below 4 GB")
+                    start = (r[4] + 4095) // 4096
+                # (pages locked in place, as this module's own are, aren't offered)
+                locked = {pa // 4096 for a in self.areas.values() for pa in a["claimed"].values()}
+                while True:
+                    hit = [p for p in range(start, start + pages) if p in locked]
+                    if not hit:
+                        break
+                    start = max(hit) + 1
+                self.phys_next = max(self.phys_next, start + pages + 5)
+                self.runs_offered.append((start, pages))
                 out(3, start)
+                return
+            if reason == 64 and self.da25:
+                check(r[0] == 64 | 1 << 8 | 1 << 13 and r[2] == 1, "OS_Memory 64: page number in, physical address out")
+                page = self.word(r[1])
+                self.uc.mem_write(r[1] + 12, struct.pack("<II", (page * 4096) & 0xFFFFFFFF, 0))
                 return
             if reason == 65:
                 for a in self.areas.values():
@@ -350,6 +386,39 @@ class IMX6(Machine):
                         out(1, pa >> 32)
                         return
                 return self._fail(number, 0xFC, "bad address")
+        if uc.reg_read(UC_ARM_REG_CPSR) & 0x1F == 0x12:
+            self.irq_swis += 1
+            check(False, "no SWI is made in IRQ mode (&%X)" % base)
+        if base == 0x24:                          # OS_SetVarVal
+            self.vars[self.cstr(r[0])] = bytes(self.uc.mem_read(r[1], r[2])).decode("latin-1")
+            return
+        if base == 0x0D:                          # OS_Find
+            if r[0] == 0:
+                self.handles.pop(r[1], None)
+                return
+            name = self.cstr(r[1])
+            if (r[0] & 0xC0) == 0x80:
+                self.files[name] = b""
+            elif name not in self.files:
+                if r[0] & 8:
+                    return self._fail(number, 0xD6, "File '%s' not found" % name)
+                out(0, 0)
+                return
+            h = 50 + len(self.handles)
+            self.handles[h] = name
+            out(0, h)
+            return
+        if base == 0x09 and r[0] == 2:            # OS_Args 2: extent
+            out(2, len(self.files[self.handles[r[1]]]))
+            return
+        if base == 0x0C and r[0] == 1:            # OS_GBPB 1: write at
+            name = self.handles[r[1]]
+            data = self.files[name]
+            check(r[4] == len(data), "the log is appended to")
+            self.files[name] = data[:r[4]] + bytes(self.uc.mem_read(r[2], r[3]))
+            return
+        if base == 0x08 and r[0] == 18:           # OS_File 18: set type
+            return
         if base == 0x23:                          # OS_ReadVarVal
             val = self.vars.get(self.cstr(r[0]))
             if val is None:
@@ -369,12 +438,16 @@ class IMX6(Machine):
         if base == 0x7A:                          # OS_Hardware
             if r[8] == 1:
                 check(r[9] == 3, "OS_Hardware 1 looks up HAL_IRQClear")
+                if getattr(self, "no_hal_clear", False):
+                    return self._fail(number, 0x1E6, "No such HAL routine")
                 out(0, HAL_CLEAR)
                 out(1, 0x5B5B5B5B)
             else:
                 self.hal_calls.append((r[9], r[0]))
             return
         if base == 0x4B:                          # OS_ClaimDeviceVector
+            if getattr(self, "no_vector", False):
+                return self._fail(number, 0x1E6, "Bad device number")
             self.vector = (r[0], r[1], r[2])
             return
         if base == 0x4C:
@@ -424,11 +497,36 @@ class IMX6(Machine):
             size = (r[5] + 0xFFFFF) & ~0xFFFFF
             if size > getattr(self, "space", 0x20000000):
                 return self._fail(number, 0x1E5, "Not enough address space")
+            # (RISC OS 5.30: an area's maximum is clamped, 128 MB unless raised)
+            got = min(r[5], self.da_clamp) if self.da_clamp else r[5]
             self.areas[n] = dict(base=self.area_next, pages=r[9], claimed={}, mapped={},
-                                 flags={}, name=self.cstr(r[8]))
+                                 flags={}, name=self.cstr(r[8]), max=got)
             out(1, n)
             out(3, self.area_next)
+            out(5, got)
             self.area_next += size
+            return
+        if reason == 25:
+            # PMP_GetPages on the free pool, by physical page: index -1
+            # for a page that isn't the pool's
+            if not self.da25:
+                return self._fail(number, 0x1E6, "OS_DynamicArea 25")
+            check(r[1] == 6, "the free pool is asked")
+            claimed = {pa // 4096 for a in self.areas.values() for pa in a["claimed"].values()}
+            for k in range(r[3]):
+                e = r[2] + 16 * k
+                page = self.word(e + 4)
+                taken = page in self.busy or page in claimed
+                self.uc.mem_write(e, struct.pack("<I", 0xFFFFFFFF if taken else page))
+            return
+        if reason == 8:                           # the clamps: r2 for areas of a given size
+            if getattr(self, "no_clamp_call", False):
+                return self._fail(number, 0x1E6, "Unknown OS_DynamicArea reason")
+            old = self.da_clamp
+            if r[2]:
+                self.da_clamp = 0 if r[2] == 0xFFFFFFFF else r[2]
+                self.clamp_sets.append(r[2])
+            out(2, old if old else 0xFFFFFFFF)
             return
         if reason == 1:
             a = self.areas.pop(r[1])
@@ -469,8 +567,17 @@ class IMX6(Machine):
 
 
 def initialise(mod, tail, max_steps=20_000_000):
-    """RISC OS passes the command tail in r10"""
+    """RISC OS passes the command tail in r10. (0.04) The module starts
+    the GPU when a program first uses it; the tests written for 0.01 to
+    0.03 expect it started at load, so they get the Early option unless
+    the tail says FirstUse (which is taken out) or Raw."""
     m = mod.m
+    if "FirstUse" in tail:
+        tail = tail.replace("FirstUse", "").strip()
+    elif tail != "Raw":
+        tail = (tail + " Early").strip()
+    else:
+        tail = ""
     t = SCRATCH + 0x1000
     m.uc.mem_write(t, tail.encode() + b"\0")
     keep = {7: 0x7007, 8: 0x8008, 9: 0x9009, 11: 0xB00B}
@@ -669,7 +776,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 3 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 4 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -896,7 +1003,12 @@ def main():
     out, e = mod.swi(1, {0: 0})
     f2 = out[0]
     new_bo(mod, f1, 4096)
-    m.call(mod.base + mod.service, {1: 0x53, 2: 0x1234, 12: m.pw})
+    # (r0 not 0: the task is starting a program inside itself and carries
+    # on: its files stay. V3DRender 0.36)
+    m.call(mod.base + mod.service, {0: 1, 1: 0x53, 2: 0x1234, 12: m.pw})
+    out, e = mod.swi(0)
+    check(out[6] == 2 and out[5] == 4096, "a task that isn't ending keeps its file and buffer")
+    m.call(mod.base + mod.service, {0: 0, 1: 0x53, 2: 0x1234, 12: m.pw})
     out, e = mod.swi(0)
     check(out[6] == 1 and out[5] == 0, "the ended task's file and buffer are gone")
     out, e = mod.swi(2, {0: f2})
@@ -963,6 +1075,8 @@ def main():
     clocks()
     domain_in_use()
     polling()
+    first_use()
+    free_pages()
 
 
 def clocks():
@@ -1075,6 +1189,274 @@ def domain_in_use():
     mod = Module(m, DATA, 0x20010000)
     check(initialise(mod, "NoWFI") is None and (0, 0x00100002) in m.gpc_writes and len(m.anatop_writes) == 1,
           "2D clock on, supply off: supply and power-up as usual")
+    mod.finalise()
+
+
+def first_use():
+    """0.04: the GPU is started when a program first uses it; the
+    start-up log; the options variable; RISC OS's limit on an area"""
+    m = IMX6()
+    m.vars["EtnaRender$Options"] = "NoWFI Log RAM::0.$.EtnaLog"
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "Raw") is None, "loads with no options given: EtnaRender$Options is read")
+    log = lambda: m.files.get("RAM::0.$.EtnaLog", b"").decode()
+    # at load: looked at the machine, power and clock, what the core is, RISC3D
+    check(not m.areas and m.vector is None and not m.hal_calls, "at load: no memory areas, no interrupt")
+    check(m.gpc_writes and m.ccm[0x18] == 0x0C020204, "... the power and clock are on")
+    check(m.gpu_resets == 0 and not m.fe_running and not m.gpu_errors, "... the core read, not reset or started")
+    check(m.risc3d is not None and m.risc3d["flags"] == 0x29, "... registered with RISC3D")
+    check(m.vars.get("EtnaRender$Step") == "ready", "EtnaRender$Step says ready")
+    steps = [l.split(": ", 1)[1] for l in log().splitlines()]
+    check(steps[:3] == ["1 checks", "options: NoWFI Log RAM::0.$.EtnaLog", "RISC OS calls this machine: " + (m.name or "")],
+          "the log begins: %s" % steps[:3])
+    check(steps[3] == "the processor's DIGPROG &630105" and "2 power and clock" in steps
+          and "CBCMR was &C020304" in steps and "3 what the GPU is" in steps and "model &2000" in steps
+          and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
+          and steps[-1] == "ready", "... and goes on to ready:\n" + log())
+    check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
+    check(all(l.split(" cs  EtnaRender 0.04: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    out, e = mod.swi(0)
+    check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
+    check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
+    stats = out[8]
+    check(m.word(stats) == 0, "... and its statistics are there, at nothing")
+    out, e = mod.swi(3, {0: 1, 1: 0, 2: ARG})
+    check(e and "file" in e, "no file is valid yet: %s" % e)
+    out, e = mod.swi(2, {0: 1})
+    check(e and "file" in e, "... to close either")
+    out, e = mod.swi(4, {0: 1})
+    check(e is None and m.gpu_resets == 0, "Reset has nothing to reset")
+    out, e = mod.swi(5, {0: 1})
+    check(e is None and out[:4] == [0, 0, 0, 0], "Debug answers nothing")
+    m.output = ""
+    mod.command("EtnaRender")
+    check("Vivante GC00002000 revision 00005108" in m.output and "Not started yet" in m.output
+          and "will ask for (MB): 256" in m.output and "Buffer memory" not in m.output, "*EtnaRender says it isn't started\n" + m.output)
+    m.output = ""
+    mod.command("EtnaReset")
+    check("nothing to reset" in m.output, "*EtnaReset says so")
+    m.output = ""
+    mod.command("EtnaPower")
+    check("When EtnaRender started:" in m.output, "*EtnaPower works")
+    d = m.risc3d
+    hw = SCRATCH + 0x6000
+    m.call(d["entry"], {0: 4, 1: hw, 2: 256, 12: d["r12"]})
+    check("GPU memory\tnone yet: taken when a program first uses the GPU (up to 256 MB)\n" in m.cstr(hw),
+          "RISC3D's hardware text says so: %r" % m.cstr(hw))
+    st = SCRATCH + 0x7000
+    m.uc.mem_write(st, bytes(512))
+    o, v, _ = m.call(d["entry"], {0: 6, 1: st, 2: 512, 12: d["r12"]})
+    blk = bytes(m.uc.mem_read(st, 64))
+    check(not v and o[2] == 288 and struct.unpack_from("<QQ", blk, 24) == (0, 0), "RISC3D's statistics: no memory, no clients")
+    # services before first use touch nothing
+    touched = m.gpu_touched
+    m.call(mod.base + mod.service, {0: 0, 1: 0x53, 2: 0x1234, 12: m.pw})
+    m.call(mod.base + mod.service, {1: 0x45, 12: m.pw})
+    check(m.gpu_touched == touched, "services before first use leave the GPU alone")
+    check(not m.areas and m.vector is None, "still nothing taken")
+    # the first program: RISC3D's open
+    o, v, _ = m.call(d["entry"], {0: 0, 12: d["r12"]})
+    f = o[0]
+    check(not v and f == 1, "the first open starts the GPU and gives file 1")
+    check(len(m.areas) == 3 and m.vector is not None and m.vector[0] == 41 and (1, 41) in m.hal_calls,
+          "... memory areas and the interrupt taken now")
+    check(m.gpu_resets == 1 and not m.gpu_errors, "... the core reset and set up")
+    steps = [l.split(": ", 1)[1] for l in log().splitlines()]
+    i = steps.index("5 memory")
+    check(steps[i - 1] == "ready" and steps[i + 1] == "buffer area, pages &10000" and steps[i + 3] == "6 GPU set-up"
+          and steps[i + 4] == "7 interrupt" and steps[i + 6] == "interrupt claimed, device &29"
+          and steps[i + 7:] == ["GPU ready", "first program opened the GPU"], "... and the log has it:\n" + log())
+    check(m.vars.get("EtnaRender$Step") == "GPU ready", "EtnaRender$Step says GPU ready")
+    # RISC OS's 128 MB limit on an area was lifted for ours, and put back
+    out, e = mod.swi(0)
+    check(out[4] == 256 << 20, "the whole 256 MB of address space, past RISC OS's 128 MB limit")
+    check(m.clamp_sets == [0xFFFFFFFF, 128 << 20] and m.da_clamp == 128 << 20, "the limit was lifted, then put back as it was")
+    r, fence = submit(mod, f, [NOP, 0])
+    check(r == 0 and m.gpu_irq() and wait_fence(mod, f, fence) == 0, "a job runs")
+    check(m.irq_swis == 0, "no SWI in IRQ mode")
+    o, v, _ = m.call(d["entry"], {0: 0, 12: d["r12"]})
+    check(not v and o[0] == 2 and len(m.areas) == 3 and m.gpu_resets == 1, "a second open starts nothing again")
+    n = len(log().splitlines())
+    m.fe_auto = True
+    check(mod.finalise() is None and not m.areas and m.vector is None and not m.heap, "goes, everything given back")
+    check(": final" in log().splitlines()[-1] and len(log().splitlines()) == n + 1, "the log ends: final")
+
+    # never used: goes with nothing to give back but the device
+    m, mod, err = load("NoWFI FirstUse")
+    check(err is None and not m.areas and m.vector is None, "loaded, unused")
+    check(mod.finalise() is None and not m.heap and m.gpu_resets == 0 and m.risc3d is None, "... and gone, the GPU never started")
+    check(not m.files, "no log unless asked for")
+
+    # the log named by EtnaRender$Log; the option wins over the variable
+    m = IMX6()
+    m.vars["EtnaRender$Log"] = "Var"
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI FirstUse") is None and list(m.files) == ["Var"], "EtnaRender$Log names the log")
+    mod.finalise()
+    m = IMX6()
+    m.vars["EtnaRender$Log"] = "Var"
+    m.vars["EtnaRender$Options"] = "Size 32"
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI Log=Opt FirstUse") is None and list(m.files) == ["Opt"], "the Log option wins")
+    out, e = mod.swi(0)
+    check(out[4] == 256 << 20, "options given: EtnaRender$Options isn't read")
+    mod.finalise()
+
+    # a refusal is logged, with its step
+    m = IMX6(name="PandaBoard ES")
+    mod = Module(m, DATA, 0x20010000)
+    err = initialise(mod, "Log L FirstUse")
+    text = m.files["L"].decode()
+    check(err and "RISC OS calls this machine: PandaBoard ES" in text and "failed: &81D381 " + err in text
+          and text.splitlines()[-1].endswith("final (fatal)"), "a refusal is in the log:\n" + text)
+    check(m.vars["EtnaRender$Step"] == "1 checks" and m.touched == 0, "... EtnaRender$Step stays at the step; nothing touched")
+
+    # NoRISC3D
+    m, mod, err = load("NoWFI NoRISC3D FirstUse Log L")
+    check(err is None and m.risc3d is None and "not registering (NoRISC3D)" in m.files["L"].decode(), "NoRISC3D: not registered")
+    out, e = mod.swi(1, {0: 0})
+    check(e is None and out[0] == 1 and len(m.areas) == 3, "... its own Open starts the GPU")
+    m.fe_auto = True
+    mod.finalise()
+
+    # the GPU won't start at first use (it has stopped answering): an error
+    # for that open and every later one, nothing kept, not tried again
+    m, mod, err = load("NoWFI FirstUse Log L")
+    model, m.model = m.model, 0
+    out, e = mod.swi(1, {0: 0})
+    check(e and "didn't answer" in e and not m.areas and m.vector is None, "a core that won't start: %s" % e)
+    n = m.gpu_touched
+    m.model = model
+    out, e2 = mod.swi(1, {0: 0})
+    check(e2 == e and m.gpu_touched == n and not m.areas, "... isn't tried again")
+    m.output = ""
+    mod.command("EtnaRender")
+    check("It was tried and failed: " + e in m.output, "*EtnaRender says so")
+    check("failed: &81D382" in m.files["L"].decode(), "... and the log")
+    check(mod.finalise() is None and not m.heap, "goes")
+
+    # no memory for it at first use: that open fails; a later one can succeed
+    m, mod, err = load("NoWFI FirstUse")
+    m.space = 1 << 20
+    out, e = mod.swi(1, {0: 0})
+    check(e is not None and not m.areas, "no address space at first use: %s" % e)
+    m.space = 0x20000000
+    out, e = mod.swi(1, {0: 0})
+    check(e is None and out[0] == 1 and len(m.areas) == 3, "... tried again when there is")
+    m.fe_auto = True
+    mod.finalise()
+
+    # the interrupt can't be claimed: the driver polls, and says so
+    for knob, why in (("no_vector", "couldn't be claimed"), ("no_hal_clear", "no interrupt-clear routine")):
+        m, mod, err = load("FirstUse Log L")
+        setattr(m, knob, True)
+        out, e = mod.swi(1, {0: 0})
+        f = out[0]
+        check(e is None and m.vector is None and not m.hal_calls, "%s: starts all the same" % knob)
+        check(why in m.files["L"].decode(), "... logged")
+        r, fence = submit(mod, f, [NOP, 0])
+        m.run_fe()
+        check(r == 0 and wait_fence(mod, f, fence) == 0, "... a job finishes, found by looking")
+        m.output = ""
+        mod.command("EtnaRender")
+        check("COULDN'T BE CLAIMED" in m.output and "NOT ARRIVING" not in m.output, "... *EtnaRender says so")
+        hw = SCRATCH + 0x6000
+        m.call(m.risc3d["entry"], {0: 4, 1: hw, 2: 256, 12: m.risc3d["r12"]})
+        check("Interrupt\tcouldn't be claimed (polled)\n" in m.cstr(hw), "... and the hardware text")
+        m.fe_auto = True
+        check(mod.finalise() is None and not m.hal_calls, "... goes without touching the HAL")
+
+    # a RISC OS that clamps the area and doesn't know the call to lift it
+    m, mod, err = load("NoWFI")
+    check(m.clamp_sets == [0xFFFFFFFF, 128 << 20], "(Early) the limit lifted and put back")
+    mod.finalise()
+    m = IMX6()
+    m.no_clamp_call = True
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI") is None, "starts where the limit can't be lifted")
+    out, e = mod.swi(0)
+    check(out[4] == 128 << 20, "... and knows it has 128 MB, not the 256 it asked for")
+    knows = out[4] == 128 << 20
+    m.output = ""
+    mod.command("EtnaRender")
+    check("Buffer memory (KB):    131072 (asked for 262144: RISC OS gave less)" in m.output, "... *EtnaRender says so")
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    # (a buffer that would fit in what was asked for but not in what was
+    # got: refused at once, not placed past the area's real end)
+    # (only asked if the driver knows its real size: otherwise it would
+    # go and claim 200 MB of pages here, which takes this test an hour)
+    r, d = ioctl(mod, f, ioc(3, 2, 16), struct.pack("<QII", 200 << 20, 0x20000, 0)) if knows else (0, b"")
+    check(r == -12 and not any(a["claimed"] for a in m.areas.values() if a["name"] == "EtnaRender buffers"),
+          "... a 200 MB buffer is refused, nothing claimed (%d)" % r)
+    mod.swi(2, {0: f})
+    mod.finalise()
+    # an area under 16 MB is no use
+    m = IMX6()
+    m.da_clamp = 8 << 20
+    m.no_clamp_call = True
+    mod = Module(m, DATA, 0x20010000)
+    err = initialise(mod, "NoWFI")
+    check(err and "address space" in err and not m.areas and not m.heap, "8 MB of address space: refused, nothing kept (%s)" % err)
+
+
+def free_pages():
+    """0.04: the contiguous claims (page table, command memory) take
+    free pages where they can: a claimed page in use is moved by RISC OS
+    under its owner"""
+    def used(m):
+        # (by the area's own page order: the run first, then any odd page)
+        return {a["name"]: [pa // 4096 for i, pa in sorted(a["claimed"].items())]
+                for a in m.areas.values() if a["name"] != "EtnaRender buffers"}
+    # all free: the first runs offered are taken
+    m, mod, err = load("NoWFI")
+    check(err is None and len(m.runs_offered) == 2, "two runs asked for, both free")
+    m.output = ""
+    mod.command("EtnaRender")
+    check("Contiguous memory:     2 runs of free pages (0 passed over), 0 that took pages in use" in m.output, "*EtnaRender says so")
+    first = m.runs_offered[0][0]
+    mod.finalise()
+    # a page in use in the middle of the first run offered, and one in the
+    # next: passed over, a later run taken, the pages in use left alone
+    m = IMX6()
+    m.busy = {first + 300, first + 300 + 512 + 5 - 290}
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI") is None, "starts with pages in use where the first runs are")
+    pt = used(m)["EtnaRender page table"]
+    check(not (set(pt) | set(used(m)["EtnaRender commands"])) & m.busy, "no page in use was claimed")
+    check(pt[:512] == list(range(pt[0], pt[0] + 512)) and pt[0] > max(m.busy), "the page table is one run, past them (%d)" % pt[0])
+    m.output = ""
+    mod.command("EtnaRender")
+    check("Contiguous memory:     2 runs of free pages (2 passed over), 0 that took pages in use" in m.output,
+          "*EtnaRender: 2 passed over\n" + [l for l in m.output.splitlines() if "Contiguous" in l][0])
+    out, e = mod.swi(1, {0: 0})
+    r, fence = submit(mod, out[0], [NOP, 0])
+    check(r == 0 and m.gpu_irq() and wait_fence(mod, out[0], fence) == 0, "a job runs from that memory")
+    m.fe_auto = True
+    mod.finalise()
+    # a RISC OS that can't tell: the first recommendation, as 0.03
+    m = IMX6()
+    m.da25 = False
+    m.busy = {first + 300}
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI Log L") is None and used(m)["EtnaRender page table"][0] == first,
+          "where free pages can't be told, the first run offered is used")
+    m.output = ""
+    mod.command("EtnaRender")
+    check("0 runs of free pages (0 passed over), 2 that took pages in use" in m.output, "... and counted as such")
+    check("contiguous memory took pages that were in use; runs &2" in m.files["L"].decode(), "... and logged")
+    mod.finalise()
+    # nothing free anywhere: gives up after 64 tries and takes the first
+    m = IMX6()
+    m.busy = set(range(first, first + 200000, 100))
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI") is None and used(m)["EtnaRender page table"][0] == first,
+          "no free run in 64 tries: the first one offered")
+    m.output = ""
+    mod.command("EtnaRender")
+    # (the 64 pages of command memory fit between pages in use 100 apart)
+    check("1 runs of free pages (64 passed over), 1 that took pages in use" in m.output,
+          "... after 64 tries: " + [l for l in m.output.splitlines() if "Contiguous" in l][0])
     mod.finalise()
 
 

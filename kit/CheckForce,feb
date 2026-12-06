@@ -1,0 +1,15 @@
+| CheckForce: as Check, for when Check stopped with "EtnaRender needs an
+| i.MX6 computer" on a machine that is one: loads EtnaRender with its
+| Force option (it then goes by the processor and the i.MX6's own
+| identity register, not by the machine's name).
+RMEnsure SharedUnixLibrary 1.16 RMLoad System:Modules.SharedULib
+RMEnsure SharedUnixLibrary 1.16 Error EtnaCheck needs the SharedUnixLibrary module, 1.16 or later (see the ReadMe)
+RMEnsure ARMEABISupport 0 RMLoad System:Modules.ARMEABISupport
+RMEnsure ARMEABISupport 0 Error EtnaCheck needs the ARMEABISupport module (see the ReadMe)
+Run <Obey$Dir>.EtnaCheck platform -o <Obey$Dir>.Results
+RMEnsure EtnaRender 0.04 RMLoad <Obey$Dir>.EtnaRender Force Log <Obey$Dir>.Log
+RMEnsure EtnaRender 0.04 Error EtnaRender didn't load
+WimpSlot -min 4096K -max 4096K
+Run <Obey$Dir>.EtnaCheck -o <Obey$Dir>.Results
+EtnaRender { >> <Obey$Dir>.Results }
+EtnaPower { >> <Obey$Dir>.Results }

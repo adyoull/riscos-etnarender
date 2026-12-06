@@ -797,6 +797,22 @@ etnaviv_gpu_start_fe_idleloop (struct etna_dev *gpu)
   gpu->state = ETNA_GPU_STATE_RUNNING;
 }
 
+/* (0.04) What the core is, without resetting or starting it: the first
+   lines of Linux's etnaviv_gpu_init, for the module's load (the rest
+   waits until a program first uses the GPU). Only reads registers; the
+   platform has the core powered and clocked. */
+int
+etna_probe (struct etna_dev *gpu)
+{
+  etnaviv_hw_identify (gpu);
+  if (gpu->identity.model == 0)
+    return -ETNA_ENXIO;
+  if (gpu->identity.features & chipFeatures_PIPE_VG
+      && gpu->identity.features & chipFeatures_FE20)
+    return -ETNA_ENXIO;
+  return 0;
+}
+
 /* Linux's etnaviv_gpu_init, without its power management: the platform
    has the core powered and clocked before this. */
 int

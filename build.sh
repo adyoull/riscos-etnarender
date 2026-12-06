@@ -74,7 +74,9 @@ cp out/obj/EtnaRender-0.bin "out/EtnaRender,ffa"
 
 # the module itself in Unicorn, with a stand-in i.MX6 (pip install unicorn)
 if python3 -c "import unicorn" 2>/dev/null; then
-  python3 -B test/riscos/test_module.py "out/EtnaRender,ffa" | tail -1
+  python3 -B test/riscos/test_module.py "out/EtnaRender,ffa" > out/obj/emulator.txt 2>&1 \
+    || { grep -A2 "^FAIL\|^Traceback" out/obj/emulator.txt | head -60; tail -1 out/obj/emulator.txt; exit 1; }
+  tail -1 out/obj/emulator.txt
 else
   echo "(unicorn isn't installed: the module's emulator test was skipped)"
 fi
@@ -85,7 +87,26 @@ ${T}gcc $AC -Iinclude -Icore -Ikit/src -static -o out/obj/etnacheck.elf kit/src/
 ${T}strip out/obj/etnacheck.elf
 "${RISCOS_TOOLCHAIN}/bin/elf2aif" -e out/obj/etnacheck.elf "out/obj/EtnaCheck,ff8" > /dev/null
 cp "out/EtnaRender,ffa" out/obj/
+# The kit's files are what they should be. (Kit 3 went out with Check,
+# CheckForce and HangTest EMPTY: a version edit had truncated them, and
+# nothing looked. An empty Obey file runs without a word.)
+ver=$(sed -n 's/^#define VERSION \([0-9]*\).*/\1/p' riscos/module.c)
+for f in kit/Check,feb kit/CheckForce,feb kit/HangTest,feb; do
+  grep -q "EtnaCheck" "$f" && grep -q "RMEnsure EtnaRender 0.0$ver " "$f" \
+    || { echo "kit: $f is empty or names another version than 0.0$ver"; exit 1; }
+done
+grep -q "(EtnaRender 0.0$ver," kit/ReadMe,fff || { echo "kit: the ReadMe names another version"; exit 1; }
+grep -qF 'EtnaRender\t0.0'"$ver"' (' riscos/header.s || { echo "the help string names another version"; exit 1; }
 python3 tools/mkkit.py out/EtnaRenderTest.zip EtnaRenderTest kit/ReadMe,fff kit/Check,feb \
   kit/CheckForce,feb kit/HangTest,feb "out/obj/EtnaCheck,ff8" "out/obj/EtnaRender,ffa"
+python3 - out/EtnaRenderTest.zip <<'PY'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+empty = [i.filename for i in z.infolist() if not i.filename.endswith("/") and i.file_size < 100]
+names = sorted(i.filename.split("/")[-1] for i in z.infolist() if not i.filename.endswith("/"))
+if empty or names != ["Check", "CheckForce", "EtnaCheck", "EtnaRender", "HangTest", "ReadMe"]:
+    sys.exit("kit: the zip isn't right: empty %s, files %s" % (empty, names))
+print("kit: six files, none empty")
+PY
 ls -la "out/EtnaRender,ffa" out/EtnaRenderTest.zip
 # (delivered kits are numbered at delivery)

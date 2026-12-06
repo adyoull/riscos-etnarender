@@ -24,6 +24,21 @@ r1; RISC3D_Close closes it. It registers again when a RISC3D arrives
  Files are closed when the Wimp task that opened them ends; a
 command-line program must close its own (as with V3DRender).
 
+## When the GPU is started (0.04)
+
+At load EtnaRender checks the machine, turns the GPU's power and clock
+on, reads what the core is and registers with RISC3D. Its memory (the
+buffer area's address space, the page table, the command memory), the
+core's reset and set-up and the interrupt are taken when a file is
+first opened (RISC3D_Open, or EtnaRender_Open), and kept until the
+module goes. So the first open takes longer than the rest (reset and
+memory: some centiseconds) and can fail for want of memory, to be
+tried again; a core that won't start gives the same error to every
+open. Before then EtnaRender_Info gives the core, its clock and, in
+r4, the address space that will be asked for; RISC3D's hardware text
+says "none yet". `Early` (load option, or in `EtnaRender$Options`)
+starts it at load.
+
 ## Requests
 
 `EtnaRender_Ioctl`: r0 = file, r1 = request, r2 -> its structure.
@@ -71,7 +86,7 @@ made. Addresses in streams are always relocations (no softpin).
 ## The module's own SWIs (for its kit and for RISC3D)
 
 Chunk &C3D80 (provisional): Info, Open, Close, Ioctl, Reset, Debug.
-Errors &81D380-&81D38A (provisional). See `riscos/module.c`.
+Errors &81D380-&81D38B (provisional). See `riscos/module.c`.
 
 ## Mesa versions
 
