@@ -290,7 +290,18 @@ struct etna_dev
   uint32_t screen_mapped_pages;
   int staging_bo;			/* a tiled source's frame, untiled (0: none) */
   uint32_t last_present_seq;		/* the last present's job */
+  uint32_t present_debug;		/* (0.07) EtnaRender_Debug 4: PRESENT_DBG_* */
+  int debug_bo;				/* (0.07) PRESENT_DBG_TO_BO's stand-in screen */
 };
+
+/* (0.07) EtnaRender_Debug 4's flags: ways of doing a present, for
+   finding out on the hardware what the RS will and won't do */
+#define PRESENT_DBG_TO_BO	1u	/* the RS writes a BO, the CPU copies it to the screen */
+#define PRESENT_DBG_LINEAR	2u	/* the screen through the linear window, not the MMU */
+#define PRESENT_DBG_ONE_PIPE	4u	/* no dual-pipe split of the window */
+#define PRESENT_DBG_NO_PIPE1	8u	/* pipe 1's addresses not loaded (Mesa's way) */
+#define PRESENT_DBG_NO_LEAD	16u	/* no flush, stall and TS_MEM_CONFIG first */
+#define PRESENT_DBG_NO_TAIL	32u	/* no FE<-PE stall at the end */
 
 /* Errors are Linux's errno values, negated. */
 #define ETNA_ENOENT 2

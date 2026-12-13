@@ -126,30 +126,33 @@ below; 0.05 acts on it. Kit 5 is ordered as kit 4.
     costs more than reading uncached memory. So this may never be
     worth doing here.)
 
-## About the present (0.06)
+## About the present (0.06; settled on the ARMX6 with 0.07)
 
-Nothing of the present has run on hardware. The register programming
-follows Mesa's `etnaviv_rs.c` exactly but for the second pipe's
+0.07's present passed kit 7 on the ARMX6 at 32 bpp (1920 x 1200 TBGR):
+the GPU's copies in step, the ragged edges, a 4x4-tiled source, 200
+presents of 640 x 480 at 298 a second. 0.06 hung on the hardware: its
+first stall (RA -> PE) was sent as the front end's STALL command, not
+as Mesa's STALL_TOKEN state (see CHANGELOG 0.07). The register
+programming follows Mesa's `etnaviv_rs.c` but for the second pipe's
 addresses (always loaded here, with the values Mesa computes and skips
-loading). The host model checks the driver's arithmetic and states
-against Mesa's rules, not the hardware's behaviour.
+loading); that works on the GC2000.
 
-15. **The RS writing the screen through the MMU.** RS writes through the
-    page table are settled (test 6 clears a BO); the screen's pages are
-    mapped the same way. Untested: that its physical address is in the
-    GPU's reach, and that the ARMX6's screen is one physical run
-    (`*EtnaRender`: "screen mapped ... at").
-16. **The screen not cached.** If R-Comp's ROM maps the screen cached,
-    every present answers `-EBUSY` (EGL then plots with the CPU). Not
-    known.
+15. **The RS writing the screen through the MMU.** Settled (0.07): the
+    ARMX6's screen is one physical run at &10000000 (the start of RAM),
+    mapped at GPU &F0000000, written by the RS.
+16. **The screen not cached.** Settled for the ARMX6: dynamic area 2's
+    flags are &160 (not cached).
 17. **The RS copy from one raster buffer to another, at an offset into
     each.** Mesa only ever gives the RS 16-pixel, 4-row aligned
     addresses and strides that are multiples of 16 pixels; the present
     keeps to that. Whether the RS takes finer alignment (so that more of
     a window could go by the GPU) isn't known, and isn't tried.
 18. **Single pipe mode.** A copy whose height isn't a multiple of 8 is
-    sent as Mesa sends it: both pipes' offsets 0, the full height. Mesa
-    does the same; nothing here has seen the result.
+    sent as Mesa sends it: both pipes' offsets 0, the full height. Kit
+    7's ragged case (rows 12-107, 96 high: a multiple of 8) didn't test
+    it; with EtnaRender_Debug 4 flag 4 (every copy single-pipe) the
+    other cases passed on the ARMX6 except P5, which then had the
+    window-redraw pixels the kit 7 test now counts apart.
 19. **The tiled resolve.** 4x4 tiles are Mesa's layout, modelled exactly.
     Supertiled and split layouts are modelled with the model's own
     arrangement (Mesa has no CPU formula): the host test checks the

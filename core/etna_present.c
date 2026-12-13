@@ -130,13 +130,22 @@ st (struct stream *s, u32 reg, u32 value)
   *s->p++ = value;
 }
 
-/* Mesa's etna_stall: a semaphore and a stall, from -> to */
+/* Mesa's etna_stall: a semaphore, then the front end's STALL command
+   if the front end is what waits, else the STALL_TOKEN state. (0.06
+   sent the front end's STALL for RA -> PE too: the FE then waits for a
+   token that never comes to it, and on the GC2000 every present hung
+   there, before its RS copy had started.) */
 static void
 stall (struct stream *s, u32 from, u32 to)
 {
   st (s, VIVS_GL_SEMAPHORE_TOKEN, VIVS_GL_SEMAPHORE_TOKEN_FROM (from) | VIVS_GL_SEMAPHORE_TOKEN_TO (to));
-  *s->p++ = VIV_FE_STALL_HEADER_OP_STALL;
-  *s->p++ = VIV_FE_STALL_TOKEN_FROM (from) | VIV_FE_STALL_TOKEN_TO (to);
+  if (from == SYNC_RECIPIENT_FE)
+    {
+      *s->p++ = VIV_FE_STALL_HEADER_OP_STALL;
+      *s->p++ = VIV_FE_STALL_TOKEN_FROM (from) | VIV_FE_STALL_TOKEN_TO (to);
+    }
+  else
+    st (s, VIVS_GL_STALL_TOKEN, VIVS_GL_STALL_TOKEN_FROM (from) | VIVS_GL_STALL_TOKEN_TO (to));
 }
 
 /* One RS copy, as Mesa's etna_compile_rs_state and etna_submit_rs_state
@@ -161,7 +170,8 @@ rs_copy (struct etna_dev *gpu, struct stream *s, const struct rs *r)
   u32 window = VIVS_RS_WINDOW_SIZE_WIDTH (r->width) | VIVS_RS_WINDOW_SIZE_HEIGHT (r->height);
   u32 offset1 = 0;
   /* Mesa: dual-pipe mode when the height is a multiple of 8 */
-  if (gpu->identity.pixel_pipes > 1 && !(r->height & 7))
+  if (gpu->identity.pixel_pipes > 1 && !(r->height & 7)
+      && !(gpu->present_debug & PRESENT_DBG_ONE_PIPE))
     {
       window = VIVS_RS_WINDOW_SIZE_WIDTH (r->width) | VIVS_RS_WINDOW_SIZE_HEIGHT (r->height / 2);
       offset1 = VIVS_RS_PIPE_OFFSET_X (0) | VIVS_RS_PIPE_OFFSET_Y (r->height / 2);
@@ -178,9 +188,11 @@ rs_copy (struct etna_dev *gpu, struct stream *s, const struct rs *r)
      having set them equal to the first's otherwise; they are loaded
      here always, with those values) */
   st (s, VIVS_RS_PIPE_SOURCE_ADDR (0), r->src);
-  st (s, VIVS_RS_PIPE_SOURCE_ADDR (1), src1);
+  if (!(gpu->present_debug & PRESENT_DBG_NO_PIPE1) || (r->src_layout & F_MULTI))
+    st (s, VIVS_RS_PIPE_SOURCE_ADDR (1), src1);
   st (s, VIVS_RS_PIPE_DEST_ADDR (0), r->dst);
-  st (s, VIVS_RS_PIPE_DEST_ADDR (1), r->dst);
+  if (!(gpu->present_debug & PRESENT_DBG_NO_PIPE1))
+    st (s, VIVS_RS_PIPE_DEST_ADDR (1), r->dst);
   st (s, VIVS_RS_PIPE_OFFSET (0), 0);
   st (s, VIVS_RS_PIPE_OFFSET (1), offset1);
   st (s, VIVS_RS_WINDOW_SIZE, window);
@@ -248,6 +260,9 @@ etna_present_fini (struct etna_dev *gpu)
   if (gpu->staging_bo)
     etna_bo_put (gpu, gpu->staging_bo);
   gpu->staging_bo = 0;
+  if (gpu->debug_bo)
+    etna_bo_put (gpu, gpu->debug_bo);
+  gpu->debug_bo = 0;
 }
 
 /* ---- the CPU's part ---- */
@@ -480,8 +495,36 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
   int gpu_ok = scr.bpp == s.bpp
     && (s.bpp == 4 ? !scr.alpha : (scr.is565 && scr.rgb == s.rgb))
     && !(scr.stride & (block - 1)) && !(scr.pa & (block - 1)) && !(s.stride & (block - 1));
-  uint32_t screen_iova = gpu_ok ? map_screen (gpu, &scr) : 0;
-  if (!screen_iova)
+  uint32_t dbg = gpu->present_debug;
+  uint32_t screen_iova = 0;
+  int linear_ok = 0;
+  if (gpu_ok && (dbg & PRESENT_DBG_TO_BO))
+    {
+      /* (0.07, a test) a BO the screen's size stands in for it */
+      uint32_t need = scr.stride * scr.height;
+      if (gpu->debug_bo && gpu->bos[gpu->debug_bo].npages * ETNA_PAGE < need)
+	{
+	  etna_bo_put (gpu, gpu->debug_bo);
+	  gpu->debug_bo = 0;
+	}
+      if (!gpu->debug_bo && etna_bo_create (gpu, need, 0, &gpu->debug_bo))
+	gpu->debug_bo = 0;
+      if (gpu->debug_bo)
+	screen_iova = etna_bo_iova (gpu, gpu->debug_bo);
+    }
+  else if (gpu_ok && (dbg & PRESENT_DBG_LINEAR))
+    {
+      /* (0.07, a test) through the linear window, as command buffers are */
+      if (scr.pa >= gpu->memory_base && scr.pa - gpu->memory_base < 0x80000000u
+	  && (uint64_t) (scr.pa - gpu->memory_base) + (uint64_t) scr.stride * scr.height <= 0x80000000u)
+	{
+	  screen_iova = scr.pa - gpu->memory_base;
+	  linear_ok = 1;		/* (it may be 0: the window's start) */
+	}
+    }
+  else if (gpu_ok)
+    screen_iova = map_screen (gpu, &scr);
+  if (!screen_iova && !linear_ok)
     gpu_ok = 0;
   u32 format = s.bpp == 4 ? RS_FORMAT_A8R8G8B8 : RS_FORMAT_R5G6B5;
   u32 swap = s.bpp == 4 && scr.rgb != s.rgb;
@@ -510,9 +553,12 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
      resolve (if tiled), then a copy a rectangle */
   struct stream st_ = { gpu->scratch, gpu->scratch };
   struct stream *sm = &st_;
-  st (sm, VIVS_GL_FLUSH_CACHE, VIVS_GL_FLUSH_CACHE_COLOR | VIVS_GL_FLUSH_CACHE_DEPTH);
-  stall (sm, SYNC_RECIPIENT_RA, SYNC_RECIPIENT_PE);
-  st (sm, VIVS_TS_MEM_CONFIG, 0);
+  if (!(dbg & PRESENT_DBG_NO_LEAD))
+    {
+      st (sm, VIVS_GL_FLUSH_CACHE, VIVS_GL_FLUSH_CACHE_COLOR | VIVS_GL_FLUSH_CACHE_DEPTH);
+      stall (sm, SYNC_RECIPIENT_RA, SYNC_RECIPIENT_PE);
+      st (sm, VIVS_TS_MEM_CONFIG, 0);
+    }
   int njobs = 0;
   if (staging)
     {
@@ -561,10 +607,19 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
   if (njobs)
     {
       /* (the job's end waits for the copies to be done) */
-      stall (sm, SYNC_RECIPIENT_FE, SYNC_RECIPIENT_PE);
-      int bos[2] = { s.bo, staging };
+      if (!(dbg & PRESENT_DBG_NO_TAIL))
+	stall (sm, SYNC_RECIPIENT_FE, SYNC_RECIPIENT_PE);
+      int bos[3] = { s.bo, staging, 0 };
+      u32 nb = staging ? 2 : 1, wr = staging ? 2u : 0u;
+      if (dbg & PRESENT_DBG_TO_BO)
+	{
+	  bos[nb] = gpu->debug_bo;
+	  wr |= 1u << nb;
+	  nb++;
+	  cpu_part = 1;
+	}
       ret = etna_submit_kernel (gpu, f, sm->start, (u32) (sm->p - sm->start), bos,
-				staging ? 2 : 1, staging ? 2u : 0u, &seq);
+				nb, wr, &seq);
       if (ret)
 	goto out;
       gpu->last_present_seq = seq;
@@ -596,6 +651,15 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
 	  uint32_t n = 0;
 	  if (gpu_ok && !((u32) ox & 15) && !((u32) oy & 3) && x1 > x0 && y1 > y0)
 	    {
+	      if (dbg & PRESENT_DBG_TO_BO)
+		{
+		  /* (0.07, a test) what the GPU wrote into the stand-in */
+		  const uint8_t *b = etna_bo_cpu (gpu, gpu->debug_bo);
+		  for (int32_t y = y0 + oy; y < y1 + oy; y++)
+		    memcpy (scr.cpu + (u32) y * scr.stride + ((u32) (x0 + ox) << s.log2bpp),
+			    b + (u32) y * scr.stride + ((u32) (x0 + ox) << s.log2bpp),
+			    (u32) (x1 - x0) << s.log2bpp);
+		}
 	      /* the edges round what the GPU copied */
 	      n += cpu_copy (&scr, &s, src, c.dx, c.dy, c.sx, c.sy, c.w, y0 - c.sy);
 	      n += cpu_copy (&scr, &s, src, c.dx, y1 + oy, c.sx, y1, c.w, c.sy + c.h - y1);

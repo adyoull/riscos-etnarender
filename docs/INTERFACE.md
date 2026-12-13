@@ -230,6 +230,7 @@ EtnaRender_Debug (&C3D85), for the kit only:
 | 0 | r1 = GPU address -> r0 = its page table entry |
 | 1 | -> r0 memory base, r1 command memory's GPU address, r2 page table PA, r3 bad page PA |
 | 3 | (0.05) r1 = file: that file's next job of 8 bytes or more is made to loop for ever (its first two words become a LINK to themselves), so that the hang watch and reset can be tested. r1 = 0 takes it back. A lone STALL doesn't hang a GC2000 |
+| 4 | (0.07) r1 = how presents are done, for testing on hardware (0: as they should be) -> r1 the old value. 1 the RS writes a BO the screen's size, the CPU copies it to the screen; 2 the screen through the linear window, not the MMU; 4 no dual-pipe split; 8 pipe 1's addresses not loaded; 16 no flush, stall and TS_MEM_CONFIG first; 32 no stall at the end |
 
 ## Mesa versions
 

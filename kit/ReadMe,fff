@@ -1,4 +1,4 @@
-EtnaRender test kit 6 (EtnaRender 0.06, 13 December 2026)
+EtnaRender test kit 7 (EtnaRender 0.07, 13 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -53,6 +53,13 @@ the graphics processor go round the same command for ever, on purpose,
 and checks that the driver notices within a second or two, resets it
 and carries on. Send Results again afterwards.
 
+Then double-click Present. It draws coloured rectangles straight onto
+the screen with the driver's present (the graphics processor copying a
+picture to the screen, as RISC3D's programs will), reads the screen
+back to check every pixel, and times 200 presents. The rectangles stay
+on the screen until the desktop redraws them, which Present asks for at
+the end. Send Results again afterwards.
+
 What Check tests
 ----------------
 1 The driver has loaded and found the graphics processor
@@ -66,6 +73,20 @@ What Check tests
 7 Twenty 1920 x 1088 pictures, timed
 8 A command the driver must refuse
 9 That nothing went wrong on the way
+
+What Present tests
+------------------
+P1 Whether the driver will present to this screen mode
+P2 A rectangle copied by the processor, checked pixel by pixel, and
+   the pixels around it untouched
+P3 Rectangles not lined up with the processor's grid (copied by the
+   ARM, wholly or at the edges), checked the same way
+P4 A picture in the processor's own (tiled) layout, checked
+P5 200 presents of 640 x 480, timed. The area is made green first: a
+   pixel still green afterwards is one the processor didn't write. A
+   window under the area that redraws itself meanwhile paints over the
+   presents; those pixels are counted apart and don't fail the test
+P6 The desktop asked to redraw where the rectangles were
 
 If test 4 says "FAILED: its interrupt arrived"
 ---------------------------------------------

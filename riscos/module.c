@@ -62,7 +62,7 @@
 #include "risc3d/r3d_stats.h"
 #include "risc3d/r3d_present.h"
 
-#define VERSION 6		/* 0.06 */
+#define VERSION 7		/* 0.07 */
 #define SWI_BASE 0xC3D80
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -515,6 +515,15 @@ mod_swi (unsigned number, regs *r)
 	  if (r->r[1] && !etna_file_valid (dev, (int) r->r[1] - 1))
 	    return ERR (err_file);
 	  dev->hang_next = (int) r->r[1];
+	  return 0;
+	}
+      if (r->r[0] == 4)
+	{
+	  /* (0.07) r1 = PRESENT_DBG_* flags for the presents that follow;
+	     the old flags back in r1 */
+	  uint32_t old = dev->present_debug;
+	  dev->present_debug = r->r[1];
+	  r->r[1] = old;
 	  return 0;
 	}
       return ERR (err_swi);

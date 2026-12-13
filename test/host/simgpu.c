@@ -401,6 +401,16 @@ sim_step (struct etna_dev *gpu, int budget)
 	  sim.pc = p[1];
 	  break;
 	case FE_OPCODE_STALL:
+	  /* (0.07) the front end's STALL waits for a token sent to it,
+	     from it: one from another unit (0.06's RA -> PE, which Mesa
+	     sends as the STALL_TOKEN state) never comes, and the GC2000
+	     hangs there for good */
+	  if ((p[1] & VIV_FE_STALL_TOKEN_FROM__MASK) != VIV_FE_STALL_TOKEN_FROM (SYNC_RECIPIENT_FE))
+	    {
+	      bad ("the front end's STALL not from the FE (the GC2000 hangs)", p[1]);
+	      sim.freeze = 1;
+	      return;
+	    }
 	  if (!sim.semaphore && sim.freeze_at_stall)
 	    {
 	      sim.freeze = 1;		/* nothing will ever release it */

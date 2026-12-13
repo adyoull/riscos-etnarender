@@ -26,6 +26,15 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
     }
   sim.freeze_at_stall = !getenv ("SIM_STALLPASSES");	/* (as the real GC2000 does) */
   sim.irq_dead = getenv ("SIM_NOIRQ") != 0;
+  /* (kit 6) a model screen for "present": 1024 x 768, 32 bpp, RISC OS's
+     usual TBGR (SIM_SCREEN16: 16 bpp 5:6:5); 3 MB of the 4 MB, from
+     the second row of a 4 KB-aligned start, so the stride isn't the
+     width */
+  int s16 = getenv ("SIM_SCREEN16") != 0;
+  sim.screen_ret = 0;
+  sim.screen = (struct etna_screen) { 0, 0, s16 ? 2048 + 64 : 4096 + 64, 1024, 768, s16 ? 2 : 4,
+				      1, (uint8_t) s16, 0, 0 };
+  sim.screen_offset = sim.screen.stride;
   gpu = calloc (1, sizeof *gpu);
   sim_dev (gpu);
   if (etna_init (gpu))
@@ -67,6 +76,27 @@ sys_hang_next (int file)
     return "Unknown EtnaRender operation";
   gpu->hang_next = file;
   return 0;
+}
+
+const char *
+sys_screen (uint8_t **base, uint32_t *stride, uint32_t *width, uint32_t *height,
+	    uint32_t *bpp, int *rgb, int *is565)
+{
+  *base = sim.screen_mem + sim.screen_offset;
+  *stride = sim.screen.stride;
+  *width = sim.screen.width;
+  *height = sim.screen.height;
+  *bpp = sim.screen.bpp;
+  *rgb = sim.screen.rgb;
+  *is565 = sim.screen.is565;
+  return 0;
+}
+
+const char *
+sys_redraw (uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+  (void) x; (void) y; (void) w; (void) h;
+  return "no desktop on the build machine";
 }
 
 unsigned

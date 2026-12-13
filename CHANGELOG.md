@@ -1,5 +1,39 @@
 # Changes
 
+## 0.07 (13 December 2026) - the present works on the ARMX6
+
+- **The present's stall** (the fix): 0.06's job began, as Mesa's
+  resolves do, with a semaphore and stall from the rasteriser to the
+  pixel engine, but sent that stall as the front end's STALL command.
+  Mesa's `etna_stall` sends the STALL command only when the front end
+  is what waits, and the `VIVS_GL_STALL_TOKEN` state otherwise; the
+  front end, given a STALL from the RA, waits for a token that never
+  comes to it. On the ARMX6 every present hung there before its RS copy
+  started (kit 6: P2-P4 wrote nothing, their fences let go only by the
+  reset; P5 151 timeouts). Now Mesa's form. On the ARMX6 (kit 7):
+  Present 35 passed, 0 failed; the 200 presents of 640 x 480 in 67 cs,
+  298 a second, 366 MB/s, no timeouts.
+- What was ruled out on the way: the screen's physical address (it
+  really is &10000000, the start of RAM), the screen's mapping through
+  the GPU's MMU at &F0000000, and the RS programming (the same form as
+  Mesa's two-pipe `etna_submit_rs_state`).
+- `EtnaRender_Debug` 4 (r1 = flags, the old flags back in r1): ways of
+  doing a present, for testing on hardware: 1 the RS writes a BO the
+  screen's size and the CPU copies it to the screen; 2 the screen
+  through the linear window, not the MMU; 4 no dual-pipe split; 8 pipe
+  1's addresses not loaded (Mesa's way for unsplit surfaces); 16 no
+  flush, stall and TS_MEM_CONFIG first; 32 no stall at the end. 0 (the
+  default) is the present as it should be.
+- The host model's front end now hangs (and counts an error) on a
+  STALL command whose token isn't from the FE, as the GC2000 does; with
+  0.06's stall put back, the host test fails 52 checks and the kit's
+  present test fails P2-P5.
+- Kit 7: P5 makes its area green by the CPU first, and tells a pixel
+  the GPU didn't write (still green) from one a window under the area
+  painted over afterwards (on the ARMX6, RISC3D's window repainted
+  1536 pixels of the area during kit 6's and kit 7's runs); only the
+  first fail the test.
+
 ## 0.06 (13 December 2026) - a present by the GPU
 
 - **`DRM_IOCTL_RISCOS_PRESENT`** (`'R'` 4): V3DRender's request, the
