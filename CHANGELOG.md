@@ -1,5 +1,18 @@
 # Changes
 
+## Documents (13 December 2026, after 0.12)
+
+- README: the status now (0.12, runs on the ARMX6 with riscos-mesa's
+  etnaviv; what each version since the first runs brought), what is
+  in 0.12, the test kit, the test counts.
+- docs/UNPROVEN.md: what the ARMX6 settled (cached buffers, the PL310
+  barriers, the tiled resolve, the counters, the temperature) and what
+  is still open.
+- docs/INTERFACE.md: tiled sources straight to the screen, `*EtnaRender
+  cache`, Debug 4 flag 64, reason 9 as RISC3D 0.16 has it, memory
+  ordering.
+- docs/handoff-risc3d-counters.md removed (sent to RISC3D on 13 Dec).
+
 ## 0.12 (13 December 2026) - a tiled frame straight to the screen
 
 riscos-mesa (`2026-12-13-mesa-etnarender-present-speed-asks.md`): with

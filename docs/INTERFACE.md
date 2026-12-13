@@ -74,6 +74,9 @@ gating is off while a selection counts (Linux turns it off around a
 sampled job) and back on when it stops. A GPU reset loses what the
 counters held: what was counted up to it is kept.
 
+`*EtnaRender cache [<KB>]` (0.11) shows or sets from what size a cached
+buffer's cleaning does the whole cache (default 1 MB; 0 puts that back).
+
 `*EtnaRender counters <event> ...` selects from the command line
 (numbers or names, any case), `*EtnaRender counters` shows the totals,
 `*EtnaRender counters list` the events, `*EtnaRender counters off`
@@ -182,9 +185,13 @@ struct drm_riscos_present
   - So EGL gets an all-GPU present by putting its frame on the screen
     in step and in whole blocks. A window at any position is still
     right, with the edges or all of it done by the CPU.
-- **Tiled sources** are first resolved whole (the padded frame) into a
-  raster staging buffer of the driver's by the RS, in one pass, as Mesa
-  programs it; the copies come from there.
+- **Tiled sources.** (0.12) A 4x4 tiled source (flags 0x100 alone;
+  layout 5) is resolved by the RS straight from the tiles to the screen,
+  each in-step rectangle in one pass; the CPU reads the ragged edges
+  from the tiles. Supertiled and split sources (layouts 6-8) are first
+  resolved whole (the padded frame) into a raster staging buffer of the
+  driver's, as Mesa programs it, and the copies come from there.
+  `*EtnaRender` counts both ("tiled, to the screen", "tiled, resolved").
 - **Pixels.** The GPU copies only between the same depth: 32 bpp to a
   32 bpp screen without alpha (R and B swapped by the RS when the orders
   differ), RGB565 to a 5:6:5 TRGB screen. The GPU leaves the top byte
@@ -226,15 +233,15 @@ struct drm_riscos_present
   the GPU copied, pixels the CPU copied, tiled resolves, waits and the
   screen's mapping.
 
-### Through RISC3D: driver reason 9 (proposed for RISC3D 0.16)
+### Through RISC3D: driver reason 9 (RISC3D 0.16)
 
 The present is the driver's own call (`etna_present` in
 `core/etna_present.c`: a BO handle, format, size, stride, layout,
 padded height and rectangles -> a fence), with no request's structure
 in it. The 'R' 4 request above is a thin translation into it, and so is
-RISC3D's proposed GPU-agnostic call:
+RISC3D's GPU-agnostic call (RISC3D 0.16 on):
 
-- EtnaRender registers with RISC3D_Register flags bit 8 (`&129` in all).
+- EtnaRender registers with RISC3D_Register flags bit 8 (`&169` in all, with the counters).
 - `RISC3D_Present` (&5AF8A) reaches the driver as reason 9: r1 = file
   (as reason 0 gave it), r2 -> `struct r3d_present` (64 bytes,
   `include/risc3d/r3d_present.h`, a stand-in for RISC3D's header). Out:
@@ -249,10 +256,10 @@ RISC3D's proposed GPU-agnostic call:
   anything else: `-EINVAL`.
 - `flags`: VSYNC `-EOPNOTSUPP`; SCALE, BILINEAR `-EINVAL`. `in_sync`
   and `out_sync` must be 0 (etnaviv has no sync objects).
-- **Offset 60 (`fence`)**: EtnaRender's PROPOSAL for the reserved word:
+- **Offset 60 (`fence`)**, as RISC3D settled it:
   the fence to wait on with `DRM_ETNAVIV_WAIT_FENCE` (0: no GPU part),
   written when `size` is 64. r1 has it anyway.
-- Reasons 10 and 11 (reserve, import, proposed): `-ENOTTY` for now.
+- Reasons 10 and 11 (RISC3D_Reserve, RISC3D_Import): `-ENOTTY` for now.
 
 ## Time
 
@@ -285,7 +292,7 @@ EtnaRender_Debug (&C3D85), for the kit only:
 | 0 | r1 = GPU address -> r0 = its page table entry |
 | 1 | -> r0 memory base, r1 command memory's GPU address, r2 page table PA, r3 bad page PA |
 | 3 | (0.05) r1 = file: that file's next job of 8 bytes or more is made to loop for ever (its first two words become a LINK to themselves), so that the hang watch and reset can be tested. r1 = 0 takes it back. A lone STALL doesn't hang a GC2000 |
-| 4 | (0.07) r1 = how presents are done, for testing on hardware (0: as they should be) -> r1 the old value. 1 the RS writes a BO the screen's size, the CPU copies it to the screen; 2 the screen through the linear window, not the MMU; 4 no dual-pipe split; 8 pipe 1's addresses not loaded; 16 no flush, stall and TS_MEM_CONFIG first; 32 no stall at the end |
+| 4 | (0.07) r1 = how presents are done, for testing on hardware (0: as they should be) -> r1 the old value. 1 the RS writes a BO the screen's size, the CPU copies it to the screen; 2 the screen through the linear window, not the MMU; 4 no dual-pipe split; 8 pipe 1's addresses not loaded; 16 no flush, stall and TS_MEM_CONFIG first; 32 no stall at the end; (0.12) 64 a 4x4 tiled source through the staging buffer, as 0.06-0.11 |
 
 ## Mesa versions
 
@@ -294,6 +301,18 @@ The requests Mesa's etnaviv driver makes are the same in 26.1.6 and
 build: see `REVIEW-2026-11-29.md`. Linux has an unmerged
 `ETNAVIV_RESET_QUERY` (&0C, version 1.5); EtnaRender says 1.4 and
 doesn't have it.
+
+## Memory ordering (0.10)
+
+The i.MX6's Cortex-A9 has an outer PL310 L2 whose store buffer holds,
+and may reorder, writes to Normal non-cacheable memory. EtnaRender's
+barriers are the kernel's DSB_ReadWrite ARMop (OS_MMUControl 2, index
+6), which drains it, and every GPU register write is preceded by one
+(Linux's mb() and writel()). So the ring, the job streams and buffers
+written by the CPU before a submit are in memory when the GPU reads
+them. `*EtnaRender` says which barrier is in use. A program writing a
+buffer the GPU then reads needs nothing more: the submit's barrier
+covers its writes too.
 
 ## Hangs
 

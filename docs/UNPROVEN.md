@@ -4,10 +4,14 @@ EtnaRender was written without the hardware. The GPU core's own
 behaviour is taken from Linux's driver, which runs on these machines
 every day; what follows is everything that rested on something else.
 
-**Kit 4 ran on an R-Comp ARMX6 on 13 December 2026** (i.MX6 Quad,
-DIGPROG &00630005, RISC OS 5.31 of 21 Jul 2024; EtnaRender 0.04, loaded
-with Force): all 22 tests passed. What it settled is marked SETTLED
-below; 0.05 acts on it. Kit 5 is ordered as kit 4.
+**Kits 4 to 12 ran on an R-Comp ARMX6 on 13 December 2026** (i.MX6
+Quad, DIGPROG &00630005, RISC OS 5.31 of 21 Jul 2024), as did programs
+through riscos-mesa (Mesa 26.1.6 etnaviv): what they settled is marked
+SETTLED below. Still open after them: items 4-8 (they work on the ARMX6,
+but other HALs may differ), 13 (QuadPlus), 18 (single-pipe copies), 19
+(supertiled and split layouts on the chip), 21 (16 bpp), 22, the
+SH-SHADER_CYCLES counter (23), and the GC880 (DualLite, Solo), which no
+kit has run on.
 
 ## About RISC OS on the i.MX6
 
@@ -118,13 +122,20 @@ below; 0.05 acts on it. Kit 5 is ordered as kit 4.
 13. **The i.MX6 QuadPlus** (GC3000 by another name). The model is
     recognised as Linux does; if its MMU is version 2 the module says
     so and refuses. Not known which it is.
-14. **Every buffer is uncached for the CPU.** Right, but slow to read
-    back (V3DRender began the same way). Cached buffers need the
-    Cortex-A9's outer cache (the i.MX6's L2) handled, which wants
-    hardware to test on. (Mesa 26.3 itself uses cached read-back
-    buffers on arm64 only: on 32-bit ARM it finds the cache work
-    costs more than reading uncached memory. So this may never be
-    worth doing here.)
+14. **Cached buffers. SETTLED (0.09, 0.11).** On the ARMX6 the ARM reads
+    a write-combined buffer at 38 MB/s and a cached one at 228 MB/s.
+    ETNA_BO_CACHED is honoured with the kernel's cache ARMops (21
+    Cache_CleanInvalidateRange; the whole cache, ARMop 0, above 1 MB);
+    kit 9's check (the GPU's half of a picture seen, the CPU's kept)
+    passed, so they clean the PL310 too. riscos-mesa reads back through
+    them from 29test7.
+14a. **Barriers and the PL310. SETTLED (0.10).** A DSB doesn't drain
+    the PL310's store buffer, which holds and reorders writes to Normal
+    non-cacheable memory (ring, streams, page table, Mesa's buffers).
+    0.06-0.09's bare `dsb sy` let the GPU read stale stream words: GPU
+    hangs about once in 200 jobs in ClassiCube. 0.10's barriers use the
+    DSB_ReadWrite ARMop (and come before every register write): no
+    hangs since (5,649 jobs, then everyday use).
 
 ## About the present (0.06; settled on the ARMX6 with 0.07)
 
@@ -153,7 +164,9 @@ loading); that works on the GC2000.
     it; with EtnaRender_Debug 4 flag 4 (every copy single-pipe) the
     other cases passed on the ARMX6 except P5, which then had the
     window-redraw pixels the kit 7 test now counts apart.
-19. **The tiled resolve.** 4x4 tiles are Mesa's layout, modelled exactly.
+19. **The tiled resolve.** 4x4 tiles are Mesa's layout, modelled exactly;
+    SETTLED on the ARMX6 (kit 12's patterned sources, resolved straight
+    to the screen from 0.12, right pixel by pixel).
     Supertiled and split layouts are modelled with the model's own
     arrangement (Mesa has no CPU formula): the host test checks the
     states and addresses, not the pixels' order on a real GC2000.
@@ -169,7 +182,12 @@ loading); that works on the GC2000.
     finishes its last job before mapping a moved screen, but a mode
     change itself doesn't wait for it: a job queued just before could
     write the old screen's memory. The window is one present's GPU time.
-23. **(0.07) The performance counters.** Linux reads them only at a sync
+23. **(0.08) The performance counters.** SETTLED for most: on the
+    ARMX6 HI-TOTAL_CYCLES counts 528 million a second (the core clock)
+    and the pixel, quad and byte counts are sensible under glbench, with
+    no hangs. Open: **SH-SHADER_CYCLES reads 0 in every test**, GLSL
+    included; HI-IDLE_CYCLES is a second cycle counter on the GC2000.
+    The original note: Linux reads them only at a sync
     point, with the front end stopped between two jobs. EtnaRender reads
     the per-pipe ones (choosing pixel pipe 1 in VIVS_HI_CLOCK_CONTROL,
     then 0 again) while the front end loops in its WAIT/LINK with no
@@ -180,7 +198,9 @@ loading); that works on the GC2000.
     free running and not cleared by choosing them (Linux and Mesa assume
     so), that they keep counting with module clock gating off and the
     debug registers on, and what HI-IDLE_CYCLES counts on the GC2000.
-24. **(0.07) The temperature.** The fuse's 25 C count and Linux's
+24. **(0.08) The temperature. SETTLED:** the ARMX6 reads about 36-40 C
+    and an ARM clock of 1020 MHz under load (336 MHz idle). The
+    original note: The fuse's 25 C count and Linux's
     i.MX6Q constants; that RISC OS doesn't use TEMPMON itself (the first
     look sets it measuring once a second if it was off or idle); and
     the ARM clock read from PLL1, CCSR and CACRR. The ARMX6's own

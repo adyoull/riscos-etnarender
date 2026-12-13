@@ -6,15 +6,30 @@ in the DualLite and Solo), written after Linux's etnaviv driver. It is a
 GPU driver for [RISC3D](https://github.com/adyoull/riscos-risc3d), as
 V3DRender is for the Raspberry Pi 4.
 
-**Status: 0.06, 13 December 2026.** Kit 4 (0.04) ran on an R-Comp
-ARMX6 on 13 December 2026 and passed all 22 of its tests: the GPU runs
-jobs, takes its interrupt, and clears pictures right with both pixel
-pipes. 0.05 mends what that run found (no machine name, the free-page
-search, a hang test that didn't hang). No program has drawn through
-Mesa with it yet. 0.02 is 0.01 checked against the current Linux and Mesa
-(`docs/REVIEW-2026-11-29.md`). Until that has
-passed on a real machine, nothing here should be packaged or published.
-`docs/UNPROVEN.md` lists what only hardware can settle.
+**Status: 0.12, 13 December 2026. Runs on real hardware.** Tested on
+an R-Comp ARMX6 (i.MX6 Quad, GC2000 rev 5108, RISC OS 5.31) with
+riscos-mesa's etnaviv (Mesa 26.1.6) through RISC3D: OpenGL 2.1, OpenGL
+ES 2.0 and 1.1 programs draw on the GPU (ClassiCube, YSFlight,
+ioquake3, the riscos-mesa tests), windows are presented by the GPU, and
+the test kit passes (Check 22/22, HangTest 14/14, Present 53/53, Speed
+18/18). glbench on the GPU is 1.5 to 6.7 times faster than software
+Mesa; its game scene goes from 20 to 103 frames a second.
+
+Since the first runs:
+- 0.07: the present (a frame copied to the screen by the GPU's resolve
+  engine) works on the GC2000.
+- 0.08: the GPU's performance counters and fuller statistics for
+  !RISC3DStats (temperature, ARM clock, frames).
+- 0.09/0.11: cached buffers for reading pictures back (6 times faster
+  than write-combined memory on the ARMX6).
+- 0.10: barriers that drain the i.MX6's PL310 cache: this ended the GPU
+  hangs programs met (about one in 200 jobs before, none since).
+- 0.12: a tiled frame goes straight to the screen in one pass (a
+  640 x 480 present in 2.6 ms).
+
+The SWI chunk (&C3D80) and error block (&81D380) are still provisional
+(the allocation from ROOL is awaited). `docs/UNPROVEN.md` lists what the
+ARMX6 has and hasn't settled; `CHANGELOG.md` has every version.
 
 ## How it fits
 
@@ -26,14 +41,14 @@ structures, as Linux's etnaviv driver (`include/drm/etnaviv_drm.h` is
 Linux's file, unchanged), so Mesa's etnaviv driver needs only a thin
 layer under it. It registers with RISC3D as a "DRM device" called
 `etnaviv`. Programs never call EtnaRender themselves: RISC3D is the way
-in. riscos-mesa's GPU library does not include Mesa's etnaviv driver
-yet; that is riscos-mesa's work, after the hardware test.
+in. riscos-mesa's GPU library (libMesaGPU in !MesaLibs) includes Mesa's
+etnaviv driver and uses this one through RISC3D.
 
 The module refuses to start anywhere but on an i.MX6, without touching
 hardware that might not be there, because RISC3D's one package carries
 every GPU driver and loads the first that starts.
 
-## What is in 0.02
+## What is in 0.12
 
 - Identifying the core, reset, clock gating and set-up: Linux's
   functions, with Linux's text (`core/etna_hw.c`).
@@ -45,22 +60,42 @@ every GPU driver and loads the first that starts.
 - Buffers, files, submits with relocations, fences, waits, up to four
   jobs on the GPU at once (as Linux), hang detection and recovery
   (`core/etna_gem.c`, `core/etna_submit.c`, `core/etna_ioctl.c`).
+- Cached buffers (`ETNA_BO_CACHED`), kept right in GEM_CPU_PREP and
+  GEM_CPU_FINI with the kernel's cache ARMops, which cover the PL310.
+- Barriers through the kernel's DSB_ReadWrite ARMop, and before every
+  register write, as Linux's mb() and writel() (the PL310 holds writes
+  to uncached memory otherwise).
+- The present: a program's frame (linear or Mesa's tiled layouts) copied
+  to the screen's visible rectangles by the resolve engine, with the
+  CPU doing edges the engine can't (`core/etna_present.c`). Through
+  RISC3D_Present (driver reason 9) or V3DRender's 'R' 4 request.
+- The GPU's performance counters (RISC3D_Counters: 47 events, Linux's
+  names) and statistics (`struct r3d_stats`), for !RISC3DStats.
 - The i.MX6 under RISC OS: the PU power domain and the GPU's clocks as
-  Linux sets them (sources too, from 0.02), memory, the interrupt, and
-  a look at the GPU's interrupt register in case the interrupt doesn't
-  arrive (`riscos/plat_imx6.c`, `riscos/module.c`).
-- For RISC3D: hardware text and statistics (`struct r3d_stats`).
+  Linux sets them, memory, the interrupt, and a look at the GPU in case
+  the interrupt doesn't arrive (`riscos/plat_imx6.c`, `riscos/module.c`);
+  the chip's temperature and the ARM's clock (`riscos/imx6_sensors.c`).
 - The GPU's memory, set-up and interrupt taken when a program first
-  uses it (0.04), not at load; a start-up log.
-- `*EtnaRender`, `*EtnaPower`, `*EtnaReset`. Load options `Size`, `IRQ`,
-  `NoIRQ`, `NoWFI`, `KeepClocks`, `Force`, `Early`, `NoRISC3D`,
-  `Log <file>`; or `EtnaRender$Options`, `EtnaRender$Log`.
+  uses it, not at load; a start-up log.
+- `*EtnaRender [counters ... | cache <KB>]`, `*EtnaPower`, `*EtnaReset`.
+  Load options `Size`, `IRQ`, `NoIRQ`, `NoWFI`, `NoCached`, `KeepClocks`,
+  `Force`, `Early`, `NoRISC3D`, `Log <file>`; or `EtnaRender$Options`,
+  `EtnaRender$Log`.
 
-Not in 0.02: MMU version 2 (so no i.MX8M; the i.MX6 QuadPlus if its
-core turns out to have it), the 2D (GC320) and vector (GC355) cores,
-buffers cached for the CPU, importing a program's own memory
-(`GEM_USERPTR`), sync files, the performance monitor, PRIME. See
-`docs/INTERFACE.md`.
+Not in 0.12: MMU version 2 (so no i.MX8M; the i.MX6 QuadPlus if its
+core turns out to have it), the 2D (GC320) and vector (GC355) cores, a
+GPU copy at any screen position or scaled (that needs the 3D engine or
+the GC320), RISC3D_Reserve and RISC3D_Import (driver reasons 10 and
+11), importing a program's own memory (`GEM_USERPTR`), sync files,
+PRIME. See `docs/INTERFACE.md`.
+
+## The test kit
+
+`out/EtnaRenderTest.zip` (kit 12): `Check` (the GPU's first tests and
+six performance counters), `HangTest` (a job that never ends is found
+and the GPU reset), `Present` (copies to the screen checked pixel by
+pixel, and timed), `Speed` (the ARM reading and writing GPU buffers;
+what a job costs). Each appends to `Results`; see the kit's ReadMe.
 
 ## Building and testing
 
@@ -69,13 +104,13 @@ buffers cached for the CPU, importing a program's own memory
 `build.sh` builds and runs, on the build machine:
 
 - `out/sim`: the core against a simulated GC2000 whose front end really
-  reads the command stream (`test/host/simgpu.c`): 664 checks, with the
+  reads the command stream (`test/host/simgpu.c`): 960 checks, with the
   address and undefined-behaviour checkers on.
 - `out/checkhost`: the kit's EtnaCheck against the same simulation,
   with a two-pipe and (`SIM_GC880=1`) a one-pipe core, and
   (`SIM_NOIRQ=1`) with the GPU's interrupt never arriving.
 - `test/riscos/test_module.py`: the built module itself in Unicorn,
-  with a stand-in i.MX6 and RISC OS: about 85,000 checks. Needs
+  with a stand-in i.MX6 and RISC OS: about 102,000 checks. Needs
   `pip install unicorn`.
 
 and then the module (`out/EtnaRender,ffa`) and the kit
@@ -85,8 +120,8 @@ headers here are still exactly Linux's.
 What these tests can and can't show: they show the driver does what
 Linux's does, register for register and command for command, on a
 model of the chip built from the same knowledge. They can't show that
-the model is the chip, or that RISC OS's i.MX6 HAL leaves the machine
-as the driver expects.
+the model is the chip: that's what the kit on a real i.MX6 is for (and
+the model has been corrected where the ARMX6 showed it wrong).
 
 ## Licence
 
