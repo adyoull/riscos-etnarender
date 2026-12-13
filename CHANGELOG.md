@@ -1,5 +1,52 @@
 # Changes
 
+## 0.08 (13 December 2026) - the GPU's performance counters, for !RISC3DStats
+
+- **RISC3D reason 7** (`RISC3D_Counters`, &5AF88; registered with flags
+  bit 6, so &169 with the present): list (r1 = 0: r2 an event -> r0
+  name, r1 description; error &81D38C past the last), select (r1 = 1:
+  r2 -> r3 event numbers, up to 32, 0 stops; error &81D38D; one
+  selection for everyone, the last wins; it stops when the selecting
+  task ends, Service_WimpCloseDown r0 = 0), read (r1 = 2: the 400-byte
+  `struct r3d_counters`, V3DRender 0.45's layout). Other r1: &81D38E.
+- **47 events**: Linux's for the Vivante 3D core (etnaviv_perfmon.c,
+  doms_3d: HI, PE, SH, PA, SE, RA, TX, MC), named `DOMAIN-SIGNAL` as
+  Linux names them (`HI-TOTAL_CYCLES`, `PE-PIXEL_COUNT_DRAWN_BY_COLOR_PIPE`)
+  and read as Linux reads each: a domain's profile-configuration field
+  chooses the counter, per-pipe counters are summed over the GC2000's
+  two pixel pipes with pipe 0 chosen again after, and on the GC2000 the
+  total cycles come from the memory controller's cycle counter.
+  Descriptions give Mesa's name (`hi-total-cycles`). core/etna_pctr_names.h
+  is made by tools/mkpctr.py from Linux's and Mesa's files.
+- The counters are free running; totals are 64-bit, from the 32-bit
+  differences since the last look. Looks come with every request and
+  wait, and once a second while a selection counts (an OS_CallEvery
+  ticker), so the core clock's count (round in about 7 s) can't wrap
+  unseen. Per-pipe counters are read only when no job is on the GPU.
+  Module clock gating is off while a selection counts, on again when
+  it stops. A reset keeps what was counted and counts on from there.
+  The hang check's own use of the profile register now has interrupts
+  off, as the ticker's look writes it too.
+- `*EtnaRender counters <event> ...` (numbers or names, up to 32),
+  `*EtnaRender counters` (the totals), `... list` (the 47 events),
+  `... off`; *EtnaRender shows whether they count. The command takes
+  up to 33 words now.
+- **Reason 6 fills more**: presents (`R3D_STATS_PRESENTS`: frames the
+  GPU copied, part or whole; new `stats.present_frames_gpu`, where 0.06
+  had padding), the chip's temperature (`R3D_STATS_TEMPERATURE`: anatop
+  TEMPMON with the OCOTP_ANA1 calibration, as Linux's imx_thermal.c;
+  the first look starts the sensor measuring once a second if it isn't,
+  later looks read it; nothing waits) and the ARM's clock
+  (`R3D_STATS_ARM_CLOCK`: PLL1 or the step clock, divided by CACRR, as
+  Linux's clk-imx6q.c). The blocks (and the fuses, &021BC000) are
+  mapped at the first look (riscos/imx6_sensors.c).
+- Tests: the host model's counters run free, are chosen through the
+  configuration fields and the pixel pipe, read 0 with clock gating on,
+  count an error if a pipe is chosen while a job runs, and reset with
+  the core (sim: 914 checks); the emulator models them, the ticker, the
+  sensor and the clocks (95,166 checks). Kit: Check counts six events
+  through EtnaCheck and adds the totals to Results.
+
 ## 0.07 (13 December 2026) - the present works on the ARMX6
 
 - **The present's stall** (the fix): 0.06's job began, as Mesa's

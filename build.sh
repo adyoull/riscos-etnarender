@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p out/obj
-CORE="core/etna_hw.c core/etna_buffer.c core/etna_mmu.c core/etna_cmd.c core/etna_gem.c core/etna_submit.c core/etna_ioctl.c core/etna_present.c"
+CORE="core/etna_hw.c core/etna_buffer.c core/etna_mmu.c core/etna_cmd.c core/etna_gem.c core/etna_submit.c core/etna_ioctl.c core/etna_present.c core/etna_pctr.c"
 INC="-Iinclude -Icore"
 HOSTC="gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined $INC"
 
@@ -81,7 +81,7 @@ MC="-std=gnu11 -O2 -marm -march=armv7-a -mno-unaligned-access -fpie -fvisibility
 ML="-nostdlib -static -Wl,--no-dynamic-linker -Wl,-T,common/module.ld -Wl,--build-id=none -Wl,-z,norelro"
 ${T}as -I common -o out/obj/header.o riscos/header.s
 objs="out/obj/header.o"
-for c in common/cmodule.c riscos/module.c riscos/plat_imx6.c $CORE; do
+for c in common/cmodule.c riscos/module.c riscos/plat_imx6.c riscos/imx6_sensors.c $CORE; do
   o=out/obj/$(basename "${c%.c}").o
   ${T}gcc $MC -c -o "$o" "$c"
   objs="$objs $o"

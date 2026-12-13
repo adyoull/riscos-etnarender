@@ -53,6 +53,19 @@ struct simgpu
   int rs_pixels;
   int rs_tiled_reads;			/* of which from a tiled source */
   int run_on_wait_only;			/* the GPU runs only in plat_wait, not when interrupts come back on */
+  /* (0.07) the performance counters: free running, a domain's profile
+     configuration field choosing which one its read register shows.
+     Each job (its event) adds sim_pctr_step (read register, field,
+     pipe) x pctr_scale to every counter; the cycle counter runs with the
+     clock (pctr_mhz per microsecond: now_cs x 10000 x pctr_mhz). A soft
+     reset sets them all to 0. */
+  uint32_t pctr[0x80][32][2];		/* [read register / 4 - 0x100][field][pipe] */
+  uint32_t pctr_bytes[2][2];		/* HI_PROFILE_READ/WRITE_BYTES8, by pipe */
+  uint32_t pctr_scale;			/* (1 if 0) */
+  uint32_t pctr_mhz;			/* the core clock (528 if 0) */
+  uint32_t pctr_cycles_base;		/* the cycle counter's value at now_cs 0, less the resets */
+  int pctr_gated_reads;			/* counters read with module clock gating on (they read 0) */
+  int pctr_busy_pipe_selects;		/* pixel pipe chosen (not 0) while a job was on the GPU */
 };
 
 extern struct simgpu sim;
@@ -61,6 +74,8 @@ void sim_dev (struct etna_dev *gpu);	/* fill in what the platform sets */
 void sim_step (struct etna_dev *gpu, int budget);	/* the front end runs */
 void sim_poll (struct etna_dev *gpu);	/* run, and deliver the interrupt if enabled */
 uint32_t sim_page_pa (uint32_t page);
+uint32_t sim_pctr_step (uint32_t read_reg, uint32_t field, uint32_t pipe);	/* (0.07) */
+uint32_t sim_pctr_cycles (void);
 void *sim_gpu_ptr (uint32_t addr, int write);	/* as the GPU's engines see memory */
 /* (0.06) where pixel (x, y) is in a surface laid out as the present's
    flags say (DRM_RISCOS_PRESENT_SRC_*), stride Mesa's: the model's

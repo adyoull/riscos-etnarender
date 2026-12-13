@@ -208,7 +208,7 @@ struct etna_stats
   uint32_t present_resolves;		/* tiled sources resolved into the staging buffer */
   uint32_t present_waits;		/* presents that waited for the GPU before the CPU's part */
   uint32_t screen_maps;			/* times the screen was mapped for the GPU */
-  uint32_t pad3;
+  uint32_t present_frames_gpu;		/* (0.07) presents the GPU copied (part of): RISC3D's "presents" */
 };
 
 /* (0.06) The screen, as the platform finds it on each present. */
@@ -227,6 +227,24 @@ struct etna_screen
 #define ETNA_SCREEN_IOVA 0xF0000000u	/* where the screen is mapped for the GPU (256 MB) */
 #define ETNA_SCREEN_MAX_PAGES (0x10000000u / ETNA_PAGE)
 #define ETNA_PRESENT_MAX_RECTS 256
+
+/* (0.07) The performance counters (etna_pctr.c): one selection for
+   everyone, 64-bit totals of the hardware's 32-bit counts. */
+#define ETNA_PCTR_MAX 32
+struct etna_pctr
+{
+  uint32_t n;				/* events selected (0: not counting) */
+  uint32_t events[ETNA_PCTR_MAX];
+  uint32_t last[ETNA_PCTR_MAX];		/* each counter's value at the last look */
+  uint64_t total[ETNA_PCTR_MAX];	/* since the select */
+  uint32_t have;			/* a bit each: last[] has been read */
+  unsigned owner;			/* the task that selected, or 0 */
+  uint32_t samples;			/* looks */
+  uint32_t pipe_waits;			/* per-pipe counters left for an idle moment */
+  uint32_t selects;
+  uint8_t gating_off;			/* module clock gating turned off for them */
+  uint8_t pad[3];
+};
 
 struct etna_dev
 {
@@ -292,6 +310,9 @@ struct etna_dev
   uint32_t last_present_seq;		/* the last present's job */
   uint32_t present_debug;		/* (0.07) EtnaRender_Debug 4: PRESENT_DBG_* */
   int debug_bo;				/* (0.07) PRESENT_DBG_TO_BO's stand-in screen */
+
+  /* (0.08) the performance counters */
+  struct etna_pctr pctr;
 };
 
 /* (0.07) EtnaRender_Debug 4's flags: ways of doing a present, for
@@ -420,6 +441,14 @@ int etna_present_ioctl (struct etna_dev *gpu, int file, struct drm_riscos_presen
 struct r3d_present;
 int etna_present_r3d (struct etna_dev *gpu, int file, struct r3d_present *p, uint32_t *fence);
 void etna_present_fini (struct etna_dev *gpu);
+
+/* etna_pctr.c (0.07): the performance counters. Each takes interrupts
+   off itself. */
+uint32_t etna_pctr_count (void);	/* how many events there are */
+const char *etna_pctr_name (uint32_t event, const char **description);	/* 0 past the last */
+int etna_pctr_select (struct etna_dev *gpu, const uint32_t *events, uint32_t n, unsigned owner);
+void etna_pctr_sample (struct etna_dev *gpu);	/* the totals brought up to date */
+void etna_pctr_program (struct etna_dev *gpu);	/* after a reset or a power-up */
 
 /* etna_ioctl.c */
 int etna_ioctl (struct etna_dev *gpu, int file, uint32_t request, void *arg);

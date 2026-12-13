@@ -29,7 +29,7 @@ module_start:
 	.word	flags - module_start
 
 title:	.asciz	"EtnaRender"
-help:	.asciz	"EtnaRender\t0.07 (13 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
+help:	.asciz	"EtnaRender\t0.08 (13 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
 swi_names:
 	.asciz	"EtnaRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
 	.align	2
@@ -37,7 +37,7 @@ commands:
 	.asciz	"EtnaRender"
 	.align	2
 	.word	cm_command_0 - module_start
-	.word	0x00000000			@ no parameters
+	.word	0x00210000			@ (0.07) 0-33 parameters: counters <event> ... (32)
 	.word	0
 	.word	cmd_help - module_start
 	.asciz	"EtnaPower"
@@ -54,7 +54,7 @@ commands:
 	.word	reset_help - module_start
 	.word	0
 cmd_help:
-	.asciz	"*EtnaRender shows the GPU, its memory and what it has done.\rSyntax: *EtnaRender"
+	.asciz	"*EtnaRender shows the GPU, its memory and what it has done. *EtnaRender counters <event> ... counts up to 32 of the GPU's performance counter events (by number or name), for every program; *EtnaRender counters shows the totals, *EtnaRender counters list the events, *EtnaRender counters off stops them.\rSyntax: *EtnaRender [counters [list | off | <event> ...]]"
 power_help:
 	.asciz	"*EtnaPower shows the i.MX6's power and clock registers for the GPU, as they are now and as they were when EtnaRender started.\rSyntax: *EtnaPower"
 reset_help:
@@ -97,6 +97,27 @@ irq_entry:
 	ldmfd	sp!, {r1, lr}
 	msr	spsr_cxsf, r1
 	msr	cpsr_c, r4			@ back to IRQ mode
+	ldmfd	sp!, {r0-r5, r12, pc}
+
+@ (0.07) The counters' ticker (OS_CallEvery): IRQ or SVC mode, interrupts
+@ off, r12 = our private word. ticker_c runs in SVC mode, with SVC's r14
+@ and SPSR kept, as irq_c does; the return is through lr.
+	.global	ticker_entry
+ticker_entry:
+	stmfd	sp!, {r0-r5, r12, lr}
+	mrs	r4, cpsr
+	orr	r5, r4, #0x13			@ (from IRQ, 0x12, or SVC, 0x13)
+	orr	r5, r5, #0x80			@ interrupts still off
+	msr	cpsr_c, r5
+	mrs	r1, spsr
+	stmfd	sp!, {r1, lr}
+	mov	r5, sp
+	bic	sp, sp, #7
+	bl	ticker_c
+	mov	sp, r5
+	ldmfd	sp!, {r1, lr}
+	msr	spsr_cxsf, r1
+	msr	cpsr_c, r4
 	ldmfd	sp!, {r0-r5, r12, pc}
 
 @ void call_hal (unsigned arg, void *routine, unsigned sb): a HAL routine

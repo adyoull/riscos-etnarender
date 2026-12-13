@@ -7,7 +7,8 @@ finds the driver through RISC3D.
 ## Through RISC3D
 
 EtnaRender registers with RISC3D_Register (&5AF81, found by name): r4 =
-&29 (bit 0 a DRM device, bit 3 hardware text, bit 5 statistics), r5 =
+&169 (bit 0 a DRM device, bit 3 hardware text, bit 5 statistics, (0.08)
+bit 6 counters, (0.06) bit 8 the present), r5 =
 its ioctl SWI (EtnaRender_Ioctl, &C3D83, provisional), r6 -> "etnaviv".
 RISC3D_Info gives those back; RISC3D_Open gives an EtnaRender file in
 r1; RISC3D_Close closes it. It registers again when a RISC3D arrives
@@ -19,10 +20,64 @@ r1; RISC3D_Close closes it. It registers again when a RISC3D arrives
 | 2 sync | an error: there is no command stream |
 | 3 describe | 0: on a GPU |
 | 4 hardware | `GPU`, `Clock`, `GPU memory`, `Interrupt` lines (the last says if the interrupt isn't arriving) |
-| 6 statistics | `struct r3d_stats` (RISC3D's `r3d_stats.h`): flags memory, clock, clients, resets; one engine, "3D"; a client per open file with its task, jobs, GPU time and buffer memory. Times are an estimate to the centisecond. Nothing waits |
-| 5 desktop 2D, 7 counters | not offered |
+| 6 statistics | `struct r3d_stats` (RISC3D's `r3d_stats.h`): flags memory, clock, clients, resets, (0.08) presents, and the temperature and ARM clock when they can be read; one engine, "3D"; a client per open file with its task, jobs, GPU time and buffer memory. Times are an estimate to the centisecond. Nothing waits |
+| 7 counters (0.08) | RISC3D_Counters: see below |
+| 5 desktop 2D | not offered |
  Files are closed when the Wimp task that opened them ends; a
 command-line program must close its own (as with V3DRender).
+
+## The performance counters (0.08)
+
+Reason 7, as V3DRender 0.45 gives it (RISC3D's `r3d_stats.h`):
+
+- r1 = 0, list: r2 = an event -> r0 -> its name, r1 -> its description
+  (static). Error &81D38C past the last (event 47), so a caller can count
+  them.
+- r1 = 1, select: r2 -> r3 words, event numbers (r3 at most 32; 0 stops).
+  One selection for everyone: the last select wins. It stops when the
+  selecting task ends (Service_WimpCloseDown, r0 = 0); a selection made
+  by `*EtnaRender counters` (task 0) isn't stopped by any task's end.
+  Error &81D38D for an event past the last or more than 32.
+- r1 = 2, read: r2 -> buffer, r3 = its size -> r3 = the size written: the
+  400-byte `struct r3d_counters` (count, events[32], the selecting task
+  at 132, now_ns at 136, values[32] as 64-bit totals since the select,
+  at 144).
+
+The events are Linux's for the 3D core (etnaviv_perfmon.c, doms_3d), in
+Linux's order, named DOMAIN-SIGNAL; `*EtnaRender counters list` prints
+them with their descriptions, which give Mesa's GALLIUM_HUD name too:
+
+| | | | |
+|---|---|---|---|
+| 0 HI-TOTAL_READ_BYTES8 | 1 HI-TOTAL_WRITE_BYTES8 | 2 HI-TOTAL_CYCLES | 3 HI-IDLE_CYCLES |
+| 4-6 HI-AXI_CYCLES_... (read request, write request, write data stalled) | 7-10 PE-PIXEL_COUNT_ KILLED_BY_COLOR_PIPE, KILLED_BY_DEPTH_PIPE, DRAWN_BY_COLOR_PIPE, DRAWN_BY_DEPTH_PIPE | 11 SH-SHADER_CYCLES | 12 SH-PS_INST_COUNTER |
+| 13 SH-RENDERED_PIXEL_COUNTER | 14 SH-VS_INST_COUNTER | 15 SH-RENDERED_VERTICE_COUNTER | 16-19 SH- VTX_BRANCH, VTX_TEXLD, PXL_BRANCH, PXL_TEXLD _INST_COUNTER |
+| 20-25 PA- INPUT_VTX, INPUT_PRIM, OUTPUT_PRIM, DEPTH_CLIPPED, TRIVIAL_REJECTED, CULLED (_COUNTER) | 26-27 SE-CULLED_TRIANGLE_COUNT, SE-CULLED_LINES_COUNT | 28-34 RA- VALID_PIXEL_COUNT, TOTAL_QUAD_COUNT, VALID_QUAD_COUNT_AFTER_EARLY_Z, TOTAL_PRIMITIVE_COUNT, PIPE_CACHE_MISS_COUNTER, PREFETCH_CACHE_MISS_COUNTER, CULLED_QUAD_COUNT | 35-43 TX- TOTAL_BILINEAR_REQUESTS, TOTAL_TRILINEAR_REQUESTS, TOTAL_DISCARDED_TEXTURE_REQUESTS, TOTAL_TEXTURE_REQUESTS, MEM_READ_COUNT, MEM_READ_IN_8B_COUNT, CACHE_MISS_COUNT, CACHE_HIT_TEXEL_COUNT, CACHE_MISS_TEXEL_COUNT |
+| 44-46 MC- TOTAL_READ_REQ_8B_FROM_PIPELINE, TOTAL_READ_REQ_8B_FROM_IP, TOTAL_WRITE_REQ_8B_FROM_PIPELINE | | | |
+
+Values are the hardware's own units: the BYTES8 and 8B events count
+8-byte units (Mesa multiplies `hi-total-read-bytes` and
+`tx-mem-read-bytes` by 8). On the GC2000 Linux reads HI-IDLE_CYCLES
+from the host interface's total-cycles register, so it is a second
+cycle count, not idle time; busy time is in reason 6.
+
+How they are counted: the counters are free running, and a look adds
+each one's 32-bit difference since the last into a 64-bit total. Looks
+come with every request and every wait, and once a second while a
+selection counts (OS_CallEvery), so no counter goes round 2^32 between
+looks (the core clock's does in about 7 s). Per-pipe counters (pixel
+pipe chosen in VIVS_HI_CLOCK_CONTROL; the PE events, the SH vertex and
+branch/texture-load counts, three PA events, the HI byte counts) are
+read only while no job is on the GPU (Linux: "to prevent GPU hang"), so
+one is only lost if it goes round within one busy stretch. Module clock
+gating is off while a selection counts (Linux turns it off around a
+sampled job) and back on when it stops. A GPU reset loses what the
+counters held: what was counted up to it is kept.
+
+`*EtnaRender counters <event> ...` selects from the command line
+(numbers or names, any case), `*EtnaRender counters` shows the totals,
+`*EtnaRender counters list` the events, `*EtnaRender counters off`
+stops them.
 
 ## When the GPU is started (0.04)
 
