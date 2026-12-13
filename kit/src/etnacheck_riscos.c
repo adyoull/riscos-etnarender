@@ -54,6 +54,47 @@ sys_hang_next (int file)
   return e ? e->errmess : 0;
 }
 
+/* the VDU variables used (OS_ReadVduVariables) */
+enum { V_MODEFLAGS = 0, V_NCOLOUR = 3, V_XEIG = 4, V_YEIG = 5, V_LINELENGTH = 6,
+       V_LOG2BPP = 9, V_XWINDLIMIT = 11, V_YWINDLIMIT = 12, V_SCREENSTART = 148 };
+#define MODEFLAGS_565 (1u << 7)
+#define MODEFLAGS_RGB (1u << 14)	/* R in the high bits (TRGB) */
+
+const char *
+sys_screen (uint8_t **base, uint32_t *stride, uint32_t *width, uint32_t *height,
+	    uint32_t *bpp, int *rgb, int *is565)
+{
+  int vars[] = { V_MODEFLAGS, V_NCOLOUR, V_LINELENGTH, V_LOG2BPP, V_XWINDLIMIT,
+		 V_YWINDLIMIT, V_SCREENSTART, -1 };
+  unsigned v[7];
+  _kernel_oserror *e = _swix (OS_ReadVduVariables, _INR (0, 1), vars, v);
+  if (e)
+    return e->errmess;
+  *base = (uint8_t *) v[6];
+  *stride = v[2];
+  *width = v[4] + 1;
+  *height = v[5] + 1;
+  *bpp = v[3] == 5 ? 4 : v[3] == 4 && v[1] != 4095 ? 2 : 0;
+  *rgb = !(v[0] & MODEFLAGS_RGB);
+  *is565 = (v[0] & MODEFLAGS_565) != 0;
+  return 0;
+}
+
+/* Wimp_ForceRedraw -1: the box in OS units, y up from the bottom */
+const char *
+sys_redraw (uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+  int vars[] = { V_XEIG, V_YEIG, V_YWINDLIMIT, -1 };
+  unsigned v[3];
+  _kernel_oserror *e = _swix (OS_ReadVduVariables, _INR (0, 1), vars, v);
+  if (e)
+    return e->errmess;
+  int top = (int) v[2] + 1;
+  e = _swix (Wimp_ForceRedraw, _INR (0, 4), -1, (int) x << v[0], (top - (int) (y + h)) << v[1],
+	     (int) (x + w) << v[0], (top - (int) y) << v[1]);
+  return e ? e->errmess : 0;
+}
+
 unsigned
 now_cs (void)
 {

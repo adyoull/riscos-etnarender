@@ -18,8 +18,12 @@
      9 nothing went wrong on the way (no timeouts, resets or faults)
    With "hang": a stream that stops the front end for ever; the driver
    must notice, reset the GPU and carry on (about a second).
+   With "present" (kit 6, EtnaRender 0.06): the GPU present ('R' 4) to
+   the real screen, read back from screen memory: in step (the resolve
+   engine), out of step (the CPU's edges), from a tiled source, and 200
+   presents timed. The Wimp is asked to redraw the area at the end.
 
-   Usage: EtnaCheck [hang | platform] [-o file]   (the file is appended to)
+   Usage: EtnaCheck [hang | present | platform] [-o file]   (the file is appended to)
    "platform" only prints what RISC OS calls the machine, and needs no
    module.
 
@@ -31,6 +35,7 @@
 #include <string.h>
 #include "drm/drm.h"
 #include "drm/etnaviv_drm.h"
+#include "drm/drm_riscos.h"
 #include "etnacheck.h"
 #include "mesa/rs_states.h"
 
@@ -44,7 +49,10 @@
 /* the statistics' words (struct etna_stats in core/etna.h) */
 enum { ST_JOBS, ST_IRQS, ST_IRQS_EMPTY, ST_EVENTS, ST_TIMEOUTS, ST_RESETS, ST_REQUEUED,
        ST_RESET_FAILURES, ST_MMU_FAULTS, ST_BUS_ERRORS, ST_REFUSED,
-       ST_POLLED = 56 /* EtnaRender 0.02 on */ };
+       ST_POLLED = 56 /* EtnaRender 0.02 on */,
+       ST_PRESENTS = 60 /* 0.06 on */, ST_PRESENT_CHECKS, ST_PRESENT_REFUSED, ST_PRESENT_RECTS,
+       ST_PRESENT_GPU_RECTS, ST_PRESENT_CPU_PIXELS, ST_PRESENT_RESOLVES, ST_PRESENT_WAITS,
+       ST_SCREEN_MAPS };
 
 static FILE *out;
 static int file, passed, failed;
@@ -270,13 +278,296 @@ hang_test (void)
   return 1;
 }
 
+/* ---- (kit 6) the present test ---- */
+
+static struct
+{
+  uint8_t *base;
+  uint32_t stride, width, height, bpp;
+  int rgb, is565;
+} scr;
+
+static void
+present_counters (void)
+{
+  if (driver_version < 6)
+    return;
+  say ("  presents %u (%u checks, %u refused), rectangles %u: %u by the GPU, %u pixels by the CPU,\n"
+       "  tiled sources resolved %u, waits for the GPU %u, the screen mapped %u times\n",
+       (unsigned) stats[ST_PRESENTS], (unsigned) stats[ST_PRESENT_CHECKS],
+       (unsigned) stats[ST_PRESENT_REFUSED], (unsigned) stats[ST_PRESENT_RECTS],
+       (unsigned) stats[ST_PRESENT_GPU_RECTS], (unsigned) stats[ST_PRESENT_CPU_PIXELS],
+       (unsigned) stats[ST_PRESENT_RESOLVES], (unsigned) stats[ST_PRESENT_WAITS],
+       (unsigned) stats[ST_SCREEN_MAPS]);
+}
+
+/* the screen's pixel, without the alpha byte (bit) */
+static uint32_t
+scr_px (uint32_t x, uint32_t y)
+{
+  const uint8_t *row = scr.base + y * scr.stride;
+  if (scr.bpp == 4)
+    return ((const uint32_t *) row)[x] & 0xffffff;
+  return ((const uint16_t *) row)[x] & (scr.is565 ? 0xffff : 0x7fff);
+}
+
+/* what a source colour (&RRGGBB, each 0 or &FF) is on this screen */
+static uint32_t
+scr_colour (uint32_t c)
+{
+  uint32_t r = c >> 16 & 255, g = c >> 8 & 255, b = c & 255;
+  uint32_t lo = scr.rgb ? r : b, hi = scr.rgb ? b : r;
+  if (scr.bpp == 4)
+    return hi << 16 | g << 8 | lo;
+  if (scr.is565)
+    return (hi >> 3) << 11 | (g >> 2) << 5 | lo >> 3;
+  return (hi >> 3) << 10 | (g >> 3) << 5 | lo >> 3;
+}
+
+/* the source's format and a clear's word for a colour: the screen's
+   depth (16 bpp: 5:6:5, R in the top bits, two pixels a word) */
+static uint32_t
+src_format (void)
+{
+  return scr.bpp == 4 ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_RGB565;
+}
+
+static uint32_t
+src_word (uint32_t c)
+{
+  if (scr.bpp == 4)
+    return 0xff000000 | c;
+  uint32_t px = (c >> 19 & 31) << 11 | (c >> 10 & 63) << 5 | (c >> 3 & 31);
+  return px | px << 16;
+}
+
+/* a w x h source of one colour, cleared by the GPU and waited for:
+   its handle, or 0. The clear's rows are 32-bit words: w x bpp / 4 */
+static uint32_t
+make_source (uint32_t w, uint32_t h, uint32_t colour)
+{
+  uint32_t *cpu = 0, handle = new_bo (w * h * scr.bpp, &cpu), fence = 0;
+  if (!handle)
+    return 0;
+  int r = clear (handle, 0, w * scr.bpp / 4, h, src_word (colour), &fence);
+  r = r ? r : wait_fence (fence, 300);
+  if (r)
+    {
+      say ("  the clear failed: %d\n", r);
+      close_bo (handle);
+      return 0;
+    }
+  return handle;
+}
+
+static int
+present (uint32_t handle, uint32_t flags, uint32_t w, uint32_t h, uint32_t pad,
+	 struct drm_riscos_present_rect *rects, uint32_t n, uint32_t *fence)
+{
+  struct drm_riscos_present p;
+  memset (&p, 0, sizeof p);
+  p.handle = handle;
+  p.format = src_format ();
+  p.flags = flags;
+  p.width = w;
+  p.height = h;
+  p.uif_height_or_stride = w * scr.bpp;
+  p.rect_count = n;
+  p.pad = pad;
+  p.rects = (uintptr_t) rects;
+  int r = io (DRM_IOCTL_RISCOS_PRESENT_FENCE, &p);
+  if (fence)
+    *fence = p.out_sync;
+  return r;
+}
+
+/* the touched area, for the Wimp at the end */
+static uint32_t dirty_x0 = ~0u, dirty_y0 = ~0u, dirty_x1, dirty_y1;
+
+static void
+dirty (uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+  dirty_x0 = x < dirty_x0 ? x : dirty_x0;
+  dirty_y0 = y < dirty_y0 ? y : dirty_y0;
+  dirty_x1 = x + w > dirty_x1 ? x + w : dirty_x1;
+  dirty_y1 = y + h > dirty_y1 ? y + h : dirty_y1;
+}
+
+/* A 256 x 128 source of one colour, its rw x rh from (sx, sy) presented
+   at (x, y), and the screen read back: every pixel of the rectangle the
+   colour, the pixel just outside each edge as it was. */
+#define SRCW 256
+#define SRCH 128
+static int
+present_one (const char *what, uint32_t x, uint32_t y, uint32_t flags, uint32_t colour,
+	     uint32_t sx, uint32_t sy, uint32_t rw, uint32_t rh)
+{
+  say ("  %s: %u x %u of the 256 x 128 source from (%u, %u), at (%u, %u)%s, colour &%06X\n",
+       what, (unsigned) rw, (unsigned) rh, (unsigned) sx, (unsigned) sy, (unsigned) x,
+       (unsigned) y, flags ? ", tiled 4 x 4" : "", (unsigned) colour);
+  if (x + rw >= scr.width || y + rh >= scr.height || !x || !y)
+    {
+      say ("  the screen is too small for it\n");
+      return result (0, "the rectangle fits the screen");
+    }
+  uint32_t handle = make_source (SRCW, SRCH, colour);
+  if (!result (handle != 0, "the source made and cleared by the GPU"))
+    return 0;
+  /* the ring of pixels around the rectangle, before */
+  static uint32_t ring[2 * (SRCW + 2) + 2 * SRCH];
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < rw + 2; i++)
+    {
+      ring[n++] = scr_px (x - 1 + i, y - 1);
+      ring[n++] = scr_px (x - 1 + i, y + rh);
+    }
+  for (uint32_t j = 0; j < rh; j++)
+    {
+      ring[n++] = scr_px (x - 1, y + j);
+      ring[n++] = scr_px (x + rw, y + j);
+    }
+  unsigned gpu0 = driver_version >= 6 ? stats[ST_PRESENT_GPU_RECTS] : 0;
+  unsigned cpu0 = driver_version >= 6 ? stats[ST_PRESENT_CPU_PIXELS] : 0;
+  struct drm_riscos_present_rect rect = { (int32_t) x, (int32_t) y, (int32_t) rw, (int32_t) rh, (int32_t) sx, (int32_t) sy };
+  uint32_t fence = 0;
+  dirty (x - 1, y - 1, rw + 2, rh + 2);
+  int r = present (handle, flags, SRCW, SRCH, flags ? SRCH : 0, &rect, 1, &fence);
+  say ("  the present answered %d, fence %u\n", r, (unsigned) fence);
+  if (!result (r == 0, "the present taken"))
+    {
+      close_bo (handle);
+      return 0;
+    }
+  r = fence ? wait_fence (fence, 300) : 0;
+  result (r == 0, fence ? "its fence let go" : "no GPU part: nothing to wait for");
+  if (driver_version >= 6)
+    say ("  by the GPU: %u rectangles; by the CPU: %u pixels\n",
+	 (unsigned) (stats[ST_PRESENT_GPU_RECTS] - gpu0),
+	 (unsigned) (stats[ST_PRESENT_CPU_PIXELS] - cpu0));
+  uint32_t want = scr_colour (colour), wrong = 0, fx = 0, fy = 0, got = 0;
+  for (uint32_t j = 0; j < rh; j++)
+    for (uint32_t i = 0; i < rw; i++)
+      {
+	uint32_t v = scr_px (x + i, y + j);
+	if (v != want && !wrong++)
+	  fx = i, fy = j, got = v;
+      }
+  if (wrong)
+    say ("  %u of %u pixels wrong; the first at (%u, %u) of the rectangle is &%X (wanted &%X)\n",
+	 (unsigned) wrong, (unsigned) (rw * rh), (unsigned) fx, (unsigned) fy, (unsigned) got, (unsigned) want);
+  int ok = result (!wrong, "every pixel of the rectangle has the colour");
+  n = 0;
+  uint32_t changed = 0;
+  for (uint32_t i = 0; i < rw + 2; i++)
+    {
+      changed += ring[n++] != scr_px (x - 1 + i, y - 1);
+      changed += ring[n++] != scr_px (x - 1 + i, y + rh);
+    }
+  for (uint32_t j = 0; j < rh; j++)
+    {
+      changed += ring[n++] != scr_px (x - 1, y + j);
+      changed += ring[n++] != scr_px (x + rw, y + j);
+    }
+  if (changed)
+    say ("  %u of the %u pixels around it changed\n", (unsigned) changed, (unsigned) n);
+  ok &= result (!changed, "the pixels just outside each edge unchanged");
+  close_bo (handle);
+  return ok;
+}
+
+static void
+present_test (void)
+{
+  say ("Present test: EtnaRender's present ('R' 4) to the screen\n");
+  const char *e = sys_screen (&scr.base, &scr.stride, &scr.width, &scr.height, &scr.bpp,
+			      &scr.rgb, &scr.is565);
+  if (!result (!e, e ? e : "the screen's mode read"))
+    return;
+  say ("  %u x %u, %u bytes a row, %u bytes a pixel%s, %s, at &%08X\n", (unsigned) scr.width,
+       (unsigned) scr.height, (unsigned) scr.stride, (unsigned) scr.bpp,
+       scr.bpp == 2 ? (scr.is565 ? " (5:6:5)" : " (1:5:5:5)") : "",
+       scr.rgb ? "red in the low bits (TBGR)" : "red in the high bits (TRGB)",
+       (unsigned) (uintptr_t) scr.base);
+  if (!result (scr.bpp == 4 || scr.bpp == 2, "a mode the test can read (16 or 32 bpp)"))
+    return;
+
+  say ("P1 The probe (no buffer, no rectangles: would a present be taken?)\n");
+  struct drm_riscos_present p;
+  memset (&p, 0, sizeof p);
+  p.format = src_format ();		/* (a format the driver knows, or -EINVAL) */
+  int r = io (DRM_IOCTL_RISCOS_PRESENT_FENCE, &p);
+  say ("  the probe answered %d%s\n", r,
+       r == 0 ? " (presents offered for this screen)" : r == -16 ? " (-EBUSY: the screen is cached)"
+       : r == -22 ? " (-EINVAL: a mode it can't present to)" : r == -25 ? " (-ENOTTY: not offered)" : "");
+  present_counters ();
+  say ("  (*EtnaRender, after this, says where the screen was mapped)\n");
+  if (!result (r == 0, "presents offered"))
+    return;
+
+  say ("P2 A present in step (the GPU)\n");
+  int ok = present_one ("in step", 64, 64, 0, 0xffff00, 0, 0, SRCW, SRCH);
+  say ("P3 Presents out of step (the CPU)\n");
+  ok &= present_one ("out of step", 33, 202, 0, 0x00ffff, 0, 0, SRCW, SRCH);
+  /* in step (64, 64 from the source's place) but no edge on the GPU's
+     16 x 4 grid: the GPU the middle, the CPU the ragged edges */
+  ok &= present_one ("in step, ragged edges", 69, 395, 0, 0xff00ff, 5, 11, 243, 109);
+  say ("P4 A tiled source\n");
+  ok &= present_one ("tiled", 352, 96, DRM_RISCOS_PRESENT_SRC_TILED_4X4, 0xff0000, 0, 0,
+		     SRCW, SRCH);
+  present_counters ();
+
+  say ("P5 200 presents, 640 x 480\n");
+  if (scr.width < 64 + 640 || scr.height < 64 + 480)
+    say ("  the screen is too small: not timed\n");
+  else
+    {
+      uint32_t handle = make_source (640, 480, 0x0000ff), fence = 0;
+      if (result (handle != 0, "the source made and cleared by the GPU"))
+	{
+	  struct drm_riscos_present_rect rect = { 64, 64, 640, 480, 0, 0 };
+	  dirty (64, 64, 640, 480);
+	  unsigned t0 = now_cs ();
+	  int bad = 0;
+	  for (int i = 0; i < 200 && !bad; i++)
+	    bad = present (handle, 0, 640, 480, 0, &rect, 1, &fence);
+	  unsigned t1 = now_cs ();
+	  r = bad ? bad : fence ? wait_fence (fence, 1000) : 0;
+	  unsigned t2 = now_cs ();
+	  say ("  the requests took %u cs (the CPU's time), all done after %u cs", t1 - t0, t2 - t0);
+	  if (t2 > t0)
+	    say (": %u presents a second, %u MB/s", 20000 / (t2 - t0),
+		 200 * 640 * 480 / 10000 * scr.bpp / (t2 - t0));
+	  say ("\n");
+	  result (r == 0, "all finished");
+	  uint32_t want = scr_colour (0x0000ff), wrong = 0;
+	  for (uint32_t j = 0; j < 480; j++)
+	    for (uint32_t i = 0; i < 640; i++)
+	      wrong += scr_px (64 + i, 64 + j) != want;
+	  result (!wrong, "the last one is on the screen");
+	  close_bo (handle);
+	}
+    }
+  present_counters ();
+
+  say ("P6 The desktop put back\n");
+  e = dirty_x1 ? sys_redraw (dirty_x0, dirty_y0, dirty_x1 - dirty_x0, dirty_y1 - dirty_y0) : 0;
+  if (e)
+    say ("  the Wimp wasn't asked to redraw it: %s\n", e);
+  else
+    say ("  the Wimp asked to redraw (%u, %u) to (%u, %u)\n", (unsigned) dirty_x0,
+	 (unsigned) dirty_y0, (unsigned) dirty_x1, (unsigned) dirty_y1);
+  (void) ok;
+}
+
 int
 main (int argc, char **argv)
 {
-  int hang = 0, platform = 0;
+  int hang = 0, platform = 0, presents = 0;
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
       hang = 1;
+    else if (!strcmp (argv[i], "present"))
+      presents = 1;
     else if (!strcmp (argv[i], "platform"))
       platform = 1;
     else if (!strcmp (argv[i], "-o") && i + 1 < argc)
@@ -358,6 +649,11 @@ main (int argc, char **argv)
   if (hang)
     {
       hang_test ();
+      goto done;
+    }
+  if (presents)
+    {
+      present_test ();
       goto done;
     }
 
@@ -458,7 +754,8 @@ done:
     sys_close (file);
   say ("\n");
   sys_status ();
-  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : "", passed, failed);
+  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : presents ? " present" : "",
+       passed, failed);
   if (out)
     fclose (out);
   return failed != 0;

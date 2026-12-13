@@ -37,6 +37,22 @@ grep -q "makes the first job loop for ever" out/obj/checkhost-hang.txt \
   && grep -q "passed: one timeout, one reset" out/obj/checkhost-hang.txt \
   || { cat out/obj/checkhost-hang.txt; echo "the hang test didn't use the looping job"; exit 1; }
 tail -1 out/obj/checkhost-hang.txt
+# (kit 6) the present test against the model screen: the GPU's copy,
+# the CPU's (out of step, ragged edges), a tiled source, every step
+# passed; and on a 16 bpp screen (the CPU converting)
+for v in "" SIM_SCREEN16=1; do
+  env $v out/checkhost present > out/obj/checkhost-present.txt || { cat out/obj/checkhost-present.txt; exit 1; }
+  grep -q "^EtnaCheck present: [0-9]* passed, 0 failed" out/obj/checkhost-present.txt \
+    && grep -q "the probe answered 0" out/obj/checkhost-present.txt \
+    && [ "$(grep -c "passed: every pixel of the rectangle has the colour" out/obj/checkhost-present.txt)" = 4 ] \
+    && [ "$(grep -c "passed: the pixels just outside each edge unchanged" out/obj/checkhost-present.txt)" = 4 ] \
+    && grep -q "passed: the last one is on the screen" out/obj/checkhost-present.txt \
+    || { cat out/obj/checkhost-present.txt; echo "the present test ($v): not as expected"; exit 1; }
+  [ -n "$v" ] || grep -q "by the GPU: 1 rectangles; by the CPU: 0 pixels" out/obj/checkhost-present.txt \
+    && grep -q "by the GPU: 0 rectangles; by the CPU: 32768 pixels" out/obj/checkhost-present.txt \
+    || { cat out/obj/checkhost-present.txt; echo "the present test: GPU and CPU parts not as expected"; exit 1; }
+  echo "$v $(tail -1 out/obj/checkhost-present.txt)"
+done
 # (0.05) the hang test against an older EtnaRender (no Debug 3): the
 # STALL, which the simulated GPU hangs on, and which the real GC2000
 # goes past (SIM_STALLPASSES): no failure either way
@@ -104,22 +120,22 @@ cp "out/EtnaRender,ffa" out/obj/
 # CheckForce and HangTest EMPTY: a version edit had truncated them, and
 # nothing looked. An empty Obey file runs without a word.)
 ver=$(sed -n 's/^#define VERSION \([0-9]*\).*/\1/p' riscos/module.c)
-for f in kit/Check,feb kit/CheckForce,feb kit/HangTest,feb; do
+for f in kit/Check,feb kit/CheckForce,feb kit/HangTest,feb kit/Present,feb; do
   grep -q "EtnaCheck" "$f" && grep -q "RMEnsure EtnaRender 0.0$ver " "$f" \
     || { echo "kit: $f is empty or names another version than 0.0$ver"; exit 1; }
 done
 grep -q "(EtnaRender 0.0$ver," kit/ReadMe,fff || { echo "kit: the ReadMe names another version"; exit 1; }
 grep -qF 'EtnaRender\t0.0'"$ver"' (' riscos/header.s || { echo "the help string names another version"; exit 1; }
 python3 tools/mkkit.py out/EtnaRenderTest.zip EtnaRenderTest kit/ReadMe,fff kit/Check,feb \
-  kit/CheckForce,feb kit/HangTest,feb "out/obj/EtnaCheck,ff8" "out/obj/EtnaRender,ffa"
+  kit/CheckForce,feb kit/HangTest,feb kit/Present,feb "out/obj/EtnaCheck,ff8" "out/obj/EtnaRender,ffa"
 python3 - out/EtnaRenderTest.zip <<'PY'
 import sys, zipfile
 z = zipfile.ZipFile(sys.argv[1])
 empty = [i.filename for i in z.infolist() if not i.filename.endswith("/") and i.file_size < 100]
 names = sorted(i.filename.split("/")[-1] for i in z.infolist() if not i.filename.endswith("/"))
-if empty or names != ["Check", "CheckForce", "EtnaCheck", "EtnaRender", "HangTest", "ReadMe"]:
+if empty or names != ["Check", "CheckForce", "EtnaCheck", "EtnaRender", "HangTest", "Present", "ReadMe"]:
     sys.exit("kit: the zip isn't right: empty %s, files %s" % (empty, names))
-print("kit: six files, none empty")
+print("kit: seven files, none empty")
 PY
 ls -la "out/EtnaRender,ffa" out/EtnaRenderTest.zip
 # (delivered kits are numbered at delivery)
