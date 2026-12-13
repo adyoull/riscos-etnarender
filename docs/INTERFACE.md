@@ -59,12 +59,145 @@ unchanged); a shorter structure is taken with the rest zero.
 | `ETNAVIV_PM_QUERY_DOM` / `SIG` | EINVAL: no domains, which ends Mesa's listing |
 | `DRM_IOCTL_GEM_CLOSE` | As Linux |
 | `DRM_IOCTL_GET_CAP` | 0 for everything: no PRIME, no sync objects |
+| `DRM_IOCTL_RISCOS_PRESENT` (`'R'` 4) | (0.06) V3DRender's present: see below |
 
 Not there at all (ENOTTY or EINVAL): PRIME, GEM_OPEN, GEM_FLINK, sync
 objects.
 
 A stream may be up to 128 KB less 8 bytes (Linux's own limit in
 practice: the link back takes 8 bytes of the allocator's 128 KB run).
+
+## Presenting a frame (0.06)
+
+**`DRM_IOCTL_RISCOS_PRESENT`**: V3DRender's request, the same number,
+structure and flag bits (`'R'`, nr 4, `_IOC(_IOC_WRITE, 'R', 0x04, 56)`;
+the 48-byte form is also taken), so EGL's probe finds it. The
+definitions are in `include/drm/drm_riscos.h`, which stands in for the
+GPU-agnostic header RISC3D is to own. The GPU copies a program's
+finished frame (a BO) to the screen: EGL's swap for a window on the
+desktop.
+
+```c
+struct drm_riscos_present_rect { __s32 dst_x, dst_y, width, height, src_x, src_y; };
+struct drm_riscos_present
+{
+  __u32 handle, format, flags;
+  __u32 width, height;            /* the source's, pixels (1 to 8192) */
+  __u32 uif_height_or_stride;     /* here: the source's stride, bytes a row */
+  __u32 rect_count, pad;          /* pad: 0 (raster), or a tiled source's padded height */
+  __u64 rects;                    /* rect_count rectangles, at most 256 */
+  __u32 in_sync, out_sync;        /* in_sync: 0. out_sync: see "Order" */
+  __u32 scaled_width, scaled_height;  /* (SCALE: not offered; ignored) */
+};
+/* V3DRender's: SRC_UIF 1, VSYNC 2, SRC_UIF_XOR 4, SCALE 8, LINEAR 16 */
+/* Source layouts: PROPOSED FOR RISC3D'S SHARED drm_riscos.h, NOT YET AGREED */
+#define DRM_RISCOS_PRESENT_SRC_TILED_4X4        0x100u
+#define DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64 0x200u
+#define DRM_RISCOS_PRESENT_SRC_MULTI_PIPE       0x400u  /* with one of the two above */
+```
+
+- **Source formats:** `ABGR8888`/`XBGR8888` (bytes R, G, B, A),
+  `ARGB8888`/`XRGB8888` (bytes B, G, R, A), `RGB565` (R in the top bits).
+- **Source layouts** (Mesa etnaviv's, as its resource gives them):
+  - none of the layout flags: raster. `uif_height_or_stride` = bytes a
+    row (at least `width` x bytes a pixel); `pad` 0. The frame must lie
+    inside the BO.
+  - `SRC_TILED_4X4` (Mesa's `ETNA_LAYOUT_TILED`),
+    `SRC_SUPERTILED_64X64` (`ETNA_LAYOUT_SUPER_TILED`), either with
+    `SRC_MULTI_PIPE` (`ETNA_LAYOUT_MULTI_TILED`,
+    `ETNA_LAYOUT_MULTI_SUPERTILED`). `uif_height_or_stride` = Mesa's
+    level stride (padded width x bytes a pixel, at most 65535), `pad` =
+    Mesa's padded height. The padding must be Mesa's for the GC2000:
+    width a multiple of 16 (tiled) or 64 (supertiled); height of 4 or
+    64, twice that when split. Otherwise `-EINVAL`.
+  - A layout of another GPU's (`SRC_UIF`, `SRC_UIF_XOR`): `-EINVAL`.
+  - The source must be resolved of its tile status (fast clear) first:
+    no TS is used. Mesa's `flush_resource` on a shared resource does this.
+- **Rectangles:** in screen pixels from the top left, each with the
+  source pixel it starts from, each clipped to the screen and to the
+  source. A negative width or height: `-EINVAL`; 0: nothing.
+- **Who copies what.** The GC2000's resolve engine (RS) copies only in
+  blocks of 16 x 4 pixels, on 16-pixel, 4-row boundaries of both
+  source and screen. So per rectangle:
+  - the GPU copies the whole 16 x 4 blocks of the source inside it,
+    when the rectangle is *in step*: `dst_x - src_x` a multiple of 16
+    and `dst_y - src_y` a multiple of 4;
+  - the CPU copies the rest (its ragged edges; all of a rectangle out of
+    step), after the GPU's job has finished.
+  - So EGL gets an all-GPU present by putting its frame on the screen
+    in step and in whole blocks. A window at any position is still
+    right, with the edges or all of it done by the CPU.
+- **Tiled sources** are first resolved whole (the padded frame) into a
+  raster staging buffer of the driver's by the RS, in one pass, as Mesa
+  programs it; the copies come from there.
+- **Pixels.** The GPU copies only between the same depth: 32 bpp to a
+  32 bpp screen without alpha (R and B swapped by the RS when the orders
+  differ), RGB565 to a 5:6:5 TRGB screen. The GPU leaves the top byte
+  as the source has it (a screen without alpha ignores it). The CPU
+  converts anything else, with alpha written as 1 (top byte FF; bit 15
+  of 1:5:5:5).
+- **Screens taken:** 32 bpp TBGR or TRGB, with or without alpha; 16 bpp
+  5:6:5 and 1:5:5:5, TBGR or TRGB. Any other (4K colours, 8 bpp and
+  below, 24 bpp packed, YCbCr, text): `-EINVAL`. Read afresh on each
+  call: VDU variables 0, 3, 6, 9, 11, 12 and 148 (ScreenStart: the bank
+  being written). The CPU caching the screen (dynamic area 2 without
+  its not-cacheable flag): `-EBUSY`. The GPU reaches the screen through
+  its MMU (mapped at &F0000000, again when it moves); a screen that
+  isn't one physical run, or whose rows or start aren't on 16-pixel
+  boundaries, is copied by the CPU.
+- **Order:**
+  - The GPU's part is a job of the calling file's, after its earlier
+    jobs (one queue): it follows the program's drawing without a fence.
+  - It is recorded on the source BO (and the staging buffer), so
+    `GEM_CPU_PREP` (write) and `GEM_WAIT` on the source wait for it,
+    and the next frame's drawing, also in the queue, comes after it.
+  - **`out_sync`:** etnaviv has no sync objects. With the request made
+    `_IOC_READ | _IOC_WRITE` (`DRM_IOCTL_RISCOS_PRESENT_FENCE`),
+    `out_sync` comes back as the present's etnaviv fence, to wait on
+    with `DRM_ETNAVIV_WAIT_FENCE` (pipe 0), or 0 when there was no GPU
+    part (done by the time the call returns). With the write-only
+    request nothing is written back. `in_sync` must be 0.
+  - A present with a CPU part returns after the GPU's part has finished
+    and the CPU's is done. One that is all GPU returns at once.
+- **Return values:** 0; `rect_count` 0 is a check (of the screen, and
+  the source if `handle` isn't 0) that copies nothing: 0 if a present
+  would be taken. `-ENOTTY` not offered; `-EOPNOTSUPP` `VSYNC`;
+  `-EBUSY` a cached screen; `-ENOENT` no such BO; `-EINVAL` anything
+  else wrong (the flags above, `SCALE`, `LINEAR`, a size other than 48
+  or 56, a direction without `_IOC_WRITE`, rectangles but no BO);
+  `-EFAULT` rectangles with no pointer; `-ETIMEDOUT` the GPU's part
+  didn't finish within 6 s (the CPU's part is then not done).
+- `*EtnaRender` shows presents, checks, refusals, rectangles, how many
+  the GPU copied, pixels the CPU copied, tiled resolves, waits and the
+  screen's mapping.
+
+### Through RISC3D: driver reason 9 (proposed for RISC3D 0.16)
+
+The present is the driver's own call (`etna_present` in
+`core/etna_present.c`: a BO handle, format, size, stride, layout,
+padded height and rectangles -> a fence), with no request's structure
+in it. The 'R' 4 request above is a thin translation into it, and so is
+RISC3D's proposed GPU-agnostic call:
+
+- EtnaRender registers with RISC3D_Register flags bit 8 (`&129` in all).
+- `RISC3D_Present` (&5AF8A) reaches the driver as reason 9: r1 = file
+  (as reason 0 gave it), r2 -> `struct r3d_present` (64 bytes,
+  `include/risc3d/r3d_present.h`, a stand-in for RISC3D's header). Out:
+  r0 = 0 or a negated errno (V clear); r1 = the fence.
+- Only the fields `size` covers are read (4 to 64 bytes).
+- Layouts: 0 raster (`pitch` bytes a row); 5 tiled 4x4, 6 supertiled
+  64x64, 7 and 8 the same split between two pipes, `pitch` = Mesa's
+  level stride. For 7 and 8 `pitch2` = the second half's offset (Mesa's
+  stride x padded height / 2), which gives the padded height (0, or not
+  whole rows: `-EINVAL`); for 5 and 6 the padded height is Mesa's
+  padding of `height` (to 4 or 64 rows). 1 to 4 (V3D's and VC4's) and
+  anything else: `-EINVAL`.
+- `flags`: VSYNC `-EOPNOTSUPP`; SCALE, BILINEAR `-EINVAL`. `in_sync`
+  and `out_sync` must be 0 (etnaviv has no sync objects).
+- **Offset 60 (`fence`)**: EtnaRender's PROPOSAL for the reserved word:
+  the fence to wait on with `DRM_ETNAVIV_WAIT_FENCE` (0: no GPU part),
+  written when `size` is 64. r1 has it anyway.
+- Reasons 10 and 11 (reserve, import, proposed): `-ENOTTY` for now.
 
 ## Time
 
@@ -82,11 +215,21 @@ MMU version 1: buffers are at &80000000 + their offset in EtnaRender's
 buffer area (256 MB of address space by default: `Size`,
 `EtnaRender$Size`). The area's pages are only claimed as buffers are
 made. Addresses in streams are always relocations (no softpin).
+(0.06) The screen is mapped at &F0000000 for the present (up to 256
+MB), so the buffer area must end below that (it does: 1.75 GB).
 
 ## The module's own SWIs (for its kit and for RISC3D)
 
 Chunk &C3D80 (provisional): Info, Open, Close, Ioctl, Reset, Debug.
 Errors &81D380-&81D38B (provisional). See `riscos/module.c`.
+
+EtnaRender_Debug (&C3D85), for the kit only:
+
+| r0 | |
+|---|---|
+| 0 | r1 = GPU address -> r0 = its page table entry |
+| 1 | -> r0 memory base, r1 command memory's GPU address, r2 page table PA, r3 bad page PA |
+| 3 | (0.05) r1 = file: that file's next job of 8 bytes or more is made to loop for ever (its first two words become a LINK to themselves), so that the hang watch and reset can be tested. r1 = 0 takes it back. A lone STALL doesn't hang a GC2000 |
 
 ## Mesa versions
 

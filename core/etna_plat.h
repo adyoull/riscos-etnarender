@@ -31,5 +31,11 @@ void plat_wait (void);			/* until an interrupt, or a moment */
 void *plat_alloc (size_t bytes);	/* zeroed; not with interrupts off */
 void plat_free (void *p);
 void plat_log (struct etna_dev *gpu, const char *msg, uint32_t value);
+/* (0.06) the screen now, for a present (struct etna_screen: etna.h).
+   0, or -errno: -ENOTTY no present here; -EINVAL a screen no present is
+   for; -EBUSY the CPU caches the screen, so the GPU's writes would be
+   lost in it. */
+struct etna_screen;
+int plat_present_screen (struct etna_dev *gpu, struct etna_screen *scr);
 
 #endif

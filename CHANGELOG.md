@@ -1,5 +1,85 @@
 # Changes
 
+## 0.06 (13 December 2026) - a present by the GPU
+
+- **`DRM_IOCTL_RISCOS_PRESENT`** (`'R'` 4): V3DRender's request, the
+  same number, structure and flag bits, so riscos-mesa's EGL can show a
+  frame without reading it back. The GC2000's resolve engine copies the
+  frame from the program's BO to the screen, in a job on the program's
+  file after its drawing. The engine copies only whole 16 x 4 blocks on
+  aligned addresses (as Mesa uses it), so the GPU copies the blocks of
+  each rectangle that is in step with the screen (`dst_x - src_x` a
+  multiple of 16, `dst_y - src_y` of 4) and the CPU the edges and any
+  rectangle out of step, after the GPU. Tiled, supertiled and split
+  sources are resolved whole into a staging buffer first. 32 bpp
+  screens without alpha (R/B swapped by the engine) and 5:6:5 TRGB
+  screens from RGB565 go by the GPU; other screens by the CPU,
+  converting. The screen is read from the VDU variables on each call
+  and mapped for the GPU at &F0000000 when it moves; a cached screen
+  gives `-EBUSY`. `out_sync` with `_IOC_READ`: the etnaviv fence. See
+  docs/INTERFACE.md.
+- The 'R' definitions are in `include/drm/drm_riscos.h`, apart from
+  drm.h, to be swapped for RISC3D's GPU-agnostic header. The source
+  layout bits (0x100 tiled 4x4, 0x200 supertiled 64x64, 0x400 split
+  between two pipes) are proposed for it, not yet agreed.
+- **RISC3D's proposed present** (its 0.16): driver reason 9 with
+  `struct r3d_present` (include/risc3d/r3d_present.h, a stand-in),
+  registered with flags bit 8; the fence in r1 and (proposed) at offset
+  60. Reasons 10 and 11 answer `-ENOTTY`. Both routes are thin
+  translations into `etna_present`, which has no request's structure.
+- `etna_submit_kernel`: a stream the driver builds, queued as a file's
+  job. Statistics appended (presents and their parts); `*EtnaRender`
+  shows them.
+- Tests: the host model's resolve engine copies (raster, 4x4 tiles as
+  Mesa's layout, supertiled and split in the model's own layouts, one
+  or two pipes, R/B swap) and refuses what Mesa never asks of it; the
+  host test presents to a model screen and checks every pixel against
+  its own reading of the formats (820 checks). The emulator models the
+  screen (VDU variables, dynamic area 2, OS_Memory 65) and the engine's
+  copy, and presents end to end through the module.
+
+## 0.05 (13 December 2026) - from the first run on hardware
+
+**Kit 4 ran on an R-Comp ARMX6** (i.MX6 Quad, DIGPROG &00630005, RISC OS
+5.31 of 21 Jul 2024), 13 December 2026, EtnaRender 0.04 loaded with
+`Force`. All 22 of Check's tests passed: the GC2000 revision 5108 found
+and identified; buffers; the first job, its interrupt (device 41) and
+200 more; a 128 x 128 clear by both pixel pipes right in every pixel
+with the guard pages untouched; twenty 1920 x 1088 clears at 76 a
+second (615 MB/s); a LINK from a program refused; 0 timeouts, resets,
+MMU faults or bus errors. The clock sources were set as Linux's (the
+HAL had left the chip's reset ones); the power domain was found in use
+and left alone. What it found:
+
+- **The ARMX6 has no machine name.** OS_ReadSysInfo 9,7 answers 0 on
+  R-Comp's ROM, so 0.04 refused it without `Force`. Now a machine with
+  no name is taken if the IMXVideo module (R-Comp's i.MX6 video
+  driver) is loaded: OS_Module 18, before any hardware is touched, the
+  processor check before it and DIGPROG after it as before. The log
+  says how the machine was recognised.
+- **The search for free pages never found any.** RAM on the ARMX6 starts
+  at &10000000, OS_Memory 12 first offers a run low down where nearly
+  every page is in use, and 0.04 asked again from one page past each
+  page in use: 64 tries moved it a few hundred KB, and the page table
+  and command memory both took pages in use ("0 runs of free pages
+  (128 passed over), 2 that took pages in use"). A free page was there
+  for the asking at &20000000. Now each try skips further past the page
+  in use than the last (64 KB, doubling to 64 MB), and a free run found
+  is where the next claim's search starts (as V3DRender 0.51).
+- **A lone STALL doesn't hang a GC2000.** HangTest's stream went
+  straight through (no timeout, no reset: 12 passed, 1 failed).
+  EtnaRender_Debug 3 (the kit's, not a request a program can make)
+  makes a file's next job a LINK to itself, so the front end goes round
+  for ever; HangTest uses it, and says so if an older module doesn't
+  have it.
+- The ARMX6 had SharedUnixLibrary 1.12 and no ARMEABISupport: EtnaCheck
+  needs 1.16 and 1.08, which were put in its !System for the run. The
+  ReadMe says so.
+
+Kit 5. Tests: the emulator now models RAM that doesn't start at 0 and
+the ARMX6's busy low memory; the build runs the hang test against an
+older module both ways.
+
 ## 0.04 (6 December 2026) - not yet run on hardware
 
 What V3DRender has learnt on real machines since 0.03 (its 0.20 to

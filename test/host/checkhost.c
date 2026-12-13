@@ -24,13 +24,13 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
       sim.specs[0] &= ~(7u << 25);
       sim.specs[0] |= 1u << 25;
     }
-  sim.freeze_at_stall = 1;
+  sim.freeze_at_stall = !getenv ("SIM_STALLPASSES");	/* (as the real GC2000 does) */
   sim.irq_dead = getenv ("SIM_NOIRQ") != 0;
   gpu = calloc (1, sizeof *gpu);
   sim_dev (gpu);
   if (etna_init (gpu))
     return "the core didn't start";
-  *version = 4;
+  *version = 6;
   *model = gpu->identity.model;
   *revision = gpu->identity.revision;
   *hz = gpu->base_rate_core;
@@ -57,6 +57,16 @@ sys_ioctl (int file, uint32_t request, void *arg, const char **err)
 {
   *err = 0;
   return etna_ioctl (gpu, file - 1, request, arg);
+}
+
+/* (SIM_OLDMODULE: as EtnaRender 0.04, which had no Debug 3) */
+const char *
+sys_hang_next (int file)
+{
+  if (getenv ("SIM_OLDMODULE"))
+    return "Unknown EtnaRender operation";
+  gpu->hang_next = file;
+  return 0;
 }
 
 unsigned

@@ -13,7 +13,8 @@
      no semaphore sent hangs the front end, as on hardware;
    - VIVS_RS_KICKER carries out a clear by the resolve engine (what the
      kit's EtnaCheck draws), through the MMU's page table, so a wrong
-     table entry or address shows up as wrong pixels or as an error.
+     table entry or address shows up as wrong pixels or as an error;
+     (0.06) or a copy (the present's): see rs_copy.
    Any fetch outside the command memory, any command the hardware
    doesn't have, and any memory access through an unmapped page is
    counted in sim.errors.
@@ -47,10 +48,13 @@ bad (const char *what, uint32_t v)
 void
 sim_reset_machine (void)
 {
-  uint8_t *area = sim.area;
+  uint8_t *area = sim.area, *screen = sim.screen_mem;
   memset (&sim, 0, sizeof sim);
   sim.area = area ? area : malloc ((size_t) SIM_AREA_PAGES * ETNA_PAGE);
   memset (sim.area, 0xA5, (size_t) SIM_AREA_PAGES * ETNA_PAGE);
+  sim.screen_mem = screen ? screen : malloc (SIM_SCREEN_BYTES);
+  memset (sim.screen_mem, 0x5A, SIM_SCREEN_BYTES);
+  sim.screen_ret = -ETNA_ENOTTY;
   sim.now_cs = 1000;
   sim.irqs_on = 1;
   sim.model = 0x2000;
@@ -104,6 +108,8 @@ phys (uint32_t pa)
     }
   if (pa >= SIM_CMD_PA && pa < SIM_CMD_PA + SUBALLOC_SIZE)
     return (uint8_t *) sim.cmd + (pa - SIM_CMD_PA);
+  if (pa >= SIM_SCREEN_PA && pa < SIM_SCREEN_PA + SIM_SCREEN_BYTES && sim.screen_mem)
+    return sim.screen_mem + (pa - SIM_SCREEN_PA);
   return 0;
 }
 
@@ -135,12 +141,144 @@ fe_ptr (uint32_t addr)
   return sim.cmd + (pa - SIM_CMD_PA) / 4;
 }
 
+/* (0.06) Surface layouts. 4x4 tiles: Mesa's etnaviv_tiling.c formula
+   (stride: bytes a row of pixels). Supertiles: NOT the hardware's
+   (Mesa has no CPU formula for them): the model's own, 64x64 pixel
+   supertiles in rows, each 16x16 4x4 tiles in rows. Split (multi):
+   also the model's own, made to fit how Mesa programs the RS for it:
+   the top half of the padded frame from the surface's address, the
+   bottom half from stride x padded height / 2 on (Mesa's second pipe
+   address), each laid out as the frame would be. So a test of the
+   supertile and split cases checks the driver's arithmetic and register
+   programming against Mesa's, not the hardware's memory layout. */
+uint32_t
+sim_layout_offset (uint32_t layout, uint32_t stride, uint32_t padded_h,
+		   uint32_t bpp, uint32_t x, uint32_t y)
+{
+  uint32_t base = 0;
+  if (layout & DRM_RISCOS_PRESENT_SRC_MULTI_PIPE)
+    {
+      if (y >= padded_h / 2)
+	{
+	  base = stride * padded_h / 2;
+	  y -= padded_h / 2;
+	}
+    }
+  if (layout & DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64)
+    return base + (y / 64) * stride * 64 + (x / 64) * 64 * 64 * bpp
+      + (((y % 64) / 4) * 16 + (x % 64) / 4) * 16 * bpp + ((y % 4) * 4 + x % 4) * bpp;
+  if (layout & DRM_RISCOS_PRESENT_SRC_TILED_4X4)
+    return base + (y / 4) * stride * 4 + (x / 4) * 16 * bpp + ((y % 4) * 4 + x % 4) * bpp;
+  return base + y * stride + x * bpp;
+}
+
+/* (0.06) The resolve engine's copy, as Mesa programs it: a source in
+   any of the layouts above (tiled when RS_CONFIG says so; supertiled
+   with RS_SOURCE_STRIDE_TILING; split with _MULTI, its second half from
+   pipe 1's source address), to a linear destination of the same
+   format, R and B swapped for 32 bits on RS_CONFIG_SWAP_RB. Two pipes:
+   pipe 1 does the rows from its RS_PIPE_OFFSET's Y (dual mode), or
+   nothing (single mode: offset 0). What Mesa never asks of the RS is
+   counted as an error: a width not a multiple of 16, a height not of
+   4, an address off a 16-pixel boundary (a 4x4 tile's for a tiled
+   source), formats that differ, a tiled destination. */
+static void
+rs_copy (void)
+{
+  uint32_t config = sim.state[VIVS_RS_CONFIG / 4];
+  uint32_t sstride = sim.state[VIVS_RS_SOURCE_STRIDE / 4];
+  uint32_t dstride = sim.state[VIVS_RS_DEST_STRIDE / 4];
+  uint32_t window = sim.state[VIVS_RS_WINDOW_SIZE / 4];
+  uint32_t width = window & 0xffff, height = window >> 16;
+  uint32_t sfmt = config & 0x1f, dfmt = (config >> 8) & 0x1f;
+  int two = (sim.specs[0] >> 25 & 7) > 1;
+  sim.rs_copies++;
+  if (sfmt != dfmt)
+    return bad ("RS copy: formats differ (not modelled)", config);
+  uint32_t bpp = sfmt == RS_FORMAT_R5G6B5 ? 2 : sfmt == RS_FORMAT_A8R8G8B8 || sfmt == RS_FORMAT_X8R8G8B8 ? 4 : 0;
+  if (!bpp)
+    return bad ("RS copy: format not modelled", config);
+  if ((config & VIVS_RS_CONFIG_SWAP_RB) && bpp != 4)
+    return bad ("RS copy: swap on 16 bits (not modelled)", config);
+  if ((config & VIVS_RS_CONFIG_DEST_TILED) || (dstride & (VIVS_RS_DEST_STRIDE_TILING | VIVS_RS_DEST_STRIDE_MULTI)))
+    return bad ("RS copy: tiled destination (not modelled)", dstride);
+  if (config & (VIVS_RS_CONFIG_DOWNSAMPLE_X | VIVS_RS_CONFIG_DOWNSAMPLE_Y | VIVS_RS_CONFIG_FLIP))
+    return bad ("RS copy: downsample or flip (not modelled)", config);
+  if (width & 15)
+    return bad ("RS: width not a multiple of 16 (hardware hangs)", width);
+  int tiled = (config & VIVS_RS_CONFIG_SOURCE_TILED) != 0;
+  uint32_t layout = 0;
+  if (tiled)
+    layout = (sstride & VIVS_RS_SOURCE_STRIDE_TILING) ? DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64 : DRM_RISCOS_PRESENT_SRC_TILED_4X4;
+  else if (sstride & (VIVS_RS_SOURCE_STRIDE_TILING | VIVS_RS_SOURCE_STRIDE_MULTI))
+    return bad ("RS copy: supertiled or split but not tiled", sstride);
+  int multi = (sstride & VIVS_RS_SOURCE_STRIDE_MULTI) != 0;
+  /* (Mesa gives a tiled stride four times over: a row of 4x4 tiles) */
+  uint32_t ss = sstride & VIVS_RS_SOURCE_STRIDE_STRIDE__MASK, ds = dstride & VIVS_RS_DEST_STRIDE_STRIDE__MASK;
+  if (tiled)
+    {
+      if (ss & 3)
+	return bad ("RS copy: tiled stride not 4 rows", ss);
+      ss >>= 2;
+    }
+  uint32_t off1 = two ? sim.state[VIVS_RS_PIPE_OFFSET (1) / 4] : 0;
+  uint32_t y1 = off1 >> 16;
+  int pipes = two && y1 ? 2 : 1;
+  if (two && sim.state[VIVS_RS_PIPE_OFFSET (0) / 4])
+    return bad ("RS copy: pipe 0 offset not 0", sim.state[VIVS_RS_PIPE_OFFSET (0) / 4]);
+  if (pipes == 2 && (height & 3))
+    return bad ("RS copy: dual pipe mode on a height not a multiple of 8 (Mesa never asks it)", height * 2);
+  if (pipes == 2 && y1 != height)
+    return bad ("RS copy: pipe 1 doesn't start where pipe 0 ends", off1);
+  if (multi && pipes != 2)
+    return bad ("RS copy: split source in single pipe mode", sstride);
+  if ((height * pipes) & 3)
+    return bad ("RS copy: height not a multiple of 4", height);
+  uint32_t src0 = two ? sim.state[VIVS_RS_PIPE_SOURCE_ADDR (0) / 4] : sim.state[VIVS_RS_SOURCE_ADDR / 4];
+  uint32_t dst0 = two ? sim.state[VIVS_RS_PIPE_DEST_ADDR (0) / 4] : sim.state[VIVS_RS_DEST_ADDR / 4];
+  uint32_t align = 16 * bpp;	/* (a 4x4 tile is 16 pixels too) */
+  if ((src0 % align) || (dst0 % (16 * bpp)) || (!tiled && (ss % (16 * bpp))) || (ds % (16 * bpp)))
+    return bad ("RS copy: an address or stride off a 16-pixel boundary", src0 ^ dst0);
+  if (tiled)
+    sim.rs_tiled_reads++;
+  for (int pipe = 0; pipe < pipes; pipe++)
+    {
+      uint32_t ybase = pipe ? y1 : 0;
+      /* split: pipe 1 reads its half from its own address, from its
+	 top; otherwise both from pipe 0's, pipe 1 from its offset down */
+      uint32_t src = multi ? sim.state[VIVS_RS_PIPE_SOURCE_ADDR (pipe) / 4] : src0;
+      uint32_t sy0 = multi ? 0 : ybase;
+      if (src % align)
+	return bad ("RS copy: pipe 1's source off a boundary", src);
+      for (uint32_t y = 0; y < height; y++)
+	for (uint32_t x = 0; x < width; x++)
+	  {
+	    uint32_t so = sim_layout_offset (layout, ss, 0, bpp, x, sy0 + y);
+	    uint8_t *sp = sim_gpu_ptr (src + so, 0);
+	    uint8_t *dp = sim_gpu_ptr (dst0 + (ybase + y) * ds + x * bpp, 1);
+	    if (!sp)
+	      return bad ("RS copy: read through an unmapped page", src + so);
+	    if (!dp)
+	      return bad ("RS copy: write through an unmapped page", dst0 + (ybase + y) * ds + x * bpp);
+	    if (bpp == 2)
+	      dp[0] = sp[0], dp[1] = sp[1];
+	    else if (config & VIVS_RS_CONFIG_SWAP_RB)
+	      dp[0] = sp[2], dp[1] = sp[1], dp[2] = sp[0], dp[3] = sp[3];
+	    else
+	      dp[0] = sp[0], dp[1] = sp[1], dp[2] = sp[2], dp[3] = sp[3];
+	    sim.rs_pixels++;
+	  }
+    }
+}
+
 /* the resolve engine's clear (Mesa's etna_rs_gen_clear_cmd): linear
    32-bit destination only, one or two pixel pipes */
 static void
 rs_kick (void)
 {
   sim.rs_kicks++;
+  if ((sim.state[VIVS_RS_CLEAR_CONTROL / 4] & 0x30000) == VIVS_RS_CLEAR_CONTROL_MODE_DISABLED)
+    return rs_copy ();
   uint32_t config = sim.state[VIVS_RS_CONFIG / 4];
   uint32_t stride = sim.state[VIVS_RS_DEST_STRIDE / 4];
   uint32_t window = sim.state[VIVS_RS_WINDOW_SIZE / 4];
@@ -447,7 +585,7 @@ void
 plat_irq_restore (unsigned state)
 {
   sim.irqs_on = (int) state;
-  if (state && sim_gpu_dev)
+  if (state && sim_gpu_dev && !sim.run_on_wait_only)
     sim_poll (sim_gpu_dev);
 }
 
@@ -482,4 +620,17 @@ plat_log (struct etna_dev *gpu, const char *msg, uint32_t value)
   sim.logs++;
   snprintf (sim.last_log, sizeof sim.last_log, "%s", msg);
   sim.last_log_value = value;
+}
+
+/* (0.06) the screen, as the test has set it */
+int
+plat_present_screen (struct etna_dev *gpu, struct etna_screen *scr)
+{
+  (void) gpu;
+  if (sim.screen_ret)
+    return sim.screen_ret;
+  *scr = sim.screen;
+  scr->cpu = sim.screen_mem + sim.screen_offset;
+  scr->pa = sim.screen_no_pa ? 0 : SIM_SCREEN_PA + sim.screen_offset;
+  return 0;
 }

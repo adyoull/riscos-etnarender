@@ -6,10 +6,12 @@ in the DualLite and Solo), written after Linux's etnaviv driver. It is a
 GPU driver for [RISC3D](https://github.com/adyoull/riscos-risc3d), as
 V3DRender is for the Raspberry Pi 4.
 
-**Status: 0.04, 6 December 2026. It has never run on a real i.MX6.**
-It was written from Linux's driver and tested against a simulation of
-the chip (below). The first hardware run is test kit 4, on an R-Comp
-ARMX6 (kits 1 and 2 were never run; kit 3 was faulty). 0.02 is 0.01 checked against the current Linux and Mesa
+**Status: 0.06, 13 December 2026.** Kit 4 (0.04) ran on an R-Comp
+ARMX6 on 13 December 2026 and passed all 22 of its tests: the GPU runs
+jobs, takes its interrupt, and clears pictures right with both pixel
+pipes. 0.05 mends what that run found (no machine name, the free-page
+search, a hang test that didn't hang). No program has drawn through
+Mesa with it yet. 0.02 is 0.01 checked against the current Linux and Mesa
 (`docs/REVIEW-2026-11-29.md`). Until that has
 passed on a real machine, nothing here should be packaged or published.
 `docs/UNPROVEN.md` lists what only hardware can settle.

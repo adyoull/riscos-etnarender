@@ -12,7 +12,10 @@
      EtnaRender_Close r0 = file
      EtnaRender_Ioctl r0 = file, r1 = request, r2 -> its structure
 			 -> r0 = 0, or a Linux errno negated (no error is
-			 raised for those: libdrm gives them to Mesa)
+			 raised for those: libdrm gives them to Mesa).
+			 (0.06) Also V3DRender's DRM_IOCTL_RISCOS_PRESENT
+			 ('R' 4): a frame copied to the screen by the GPU
+			 (docs/INTERFACE.md)
      EtnaRender_Reset every job ended and the GPU reset; r0 bit 0:
 			 every file closed too
      EtnaRender_Debug r0 = 0: r1 = a GPU address -> r0 = its page table
@@ -57,8 +60,9 @@
 #include "etna.h"
 #include "plat_imx6.h"
 #include "risc3d/r3d_stats.h"
+#include "risc3d/r3d_present.h"
 
-#define VERSION 4		/* 0.04 */
+#define VERSION 6		/* 0.06 */
 #define SWI_BASE 0xC3D80
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -70,7 +74,7 @@
 #define RISC3D_Register		0x5AF81		/* allocated 18 Nov 2026 */
 #define OS_SWINumberFromString	0x39
 #define TaskManager_TaskNameFromHandle 0x42680
-#define R3D_FLAGS (1u | 1u << 3 | 1u << 5)	/* a DRM device; hardware; statistics */
+#define R3D_FLAGS (1u | 1u << 3 | 1u << 5 | R3D_FLAG_PRESENT)	/* a DRM device; hardware; statistics; (0.06) present */
 /* The 3D core's interrupt is SPI 9 (Linux's imx6qdl.dtsi), which is GIC
    interrupt 41. RISC OS's device number for it on the i.MX6 HAL is
    taken to be the GIC's number: NOT CONFIRMED on hardware, so it can be
@@ -420,6 +424,28 @@ driver_call (regs *r)
     case 6:
       statistics (r);
       return 0;
+    case R3D_DRIVER_PRESENT:
+      /* (0.06) RISC3D_Present, as RISC3D proposed it for its 0.16 (see
+	 include/risc3d/r3d_present.h): r1 = file, r2 -> struct
+	 r3d_present -> r0 = 0 or a negated errno (no error raised), r1 =
+	 the fence to wait on (also at offset 60 of the block: proposed) */
+      {
+	int f = (int) r->r[1] - 1;
+	uint32_t fence = 0;
+	if (!inited || !etna_file_valid (dev, f))
+	  r->r[0] = (unsigned) -ETNA_EINVAL;
+	else if (!r->r[2])
+	  r->r[0] = (unsigned) -ETNA_EFAULT;
+	else
+	  r->r[0] = (unsigned) etna_present_r3d (dev, f, (struct r3d_present *) r->r[2], &fence);
+	r->r[1] = fence;
+	irq_watch ();
+	return 0;
+      }
+    case R3D_DRIVER_RESERVE:
+    case R3D_DRIVER_IMPORT:
+      r->r[0] = (unsigned) -ETNA_ENOTTY;	/* (proposed by RISC3D: not yet) */
+      return 0;
     }
   return ERR (err_sync);
 }
@@ -479,6 +505,16 @@ mod_swi (unsigned number, regs *r)
 	  r->r[1] = dev->cmdbuf_iova;
 	  r->r[2] = dev->pt_pa;
 	  r->r[3] = dev->bad_page_pa;
+	  return 0;
+	}
+      if (r->r[0] == 3)
+	{
+	  /* (0.05) r1 = file: its next job of 8 bytes or more is made to
+	     loop for ever, for the kit's hang test (a lone STALL doesn't
+	     hang a GC2000). r1 = 0 takes it back. */
+	  if (r->r[1] && !etna_file_valid (dev, (int) r->r[1] - 1))
+	    return ERR (err_file);
+	  dev->hang_next = (int) r->r[1];
 	  return 0;
 	}
       return ERR (err_swi);
@@ -856,7 +892,13 @@ init (const char *tail)
     return ERR (err_notimx6);
   const char *name = imx6_platform_name ();
   log_words ("RISC OS calls this machine: ", name);
-  if (!forced && !imx6_name_matches (name))
+  if (forced)
+    log_text ("recognised by: Force (the name isn't asked about)");
+  else if (imx6_name_matches (name))
+    log_text ("recognised by: its name");
+  else if ((!name || !*name) && imx6_has_imxvideo ())
+    log_text ("recognised by: no name, but the IMXVideo module is there");
+  else
     return ERR (err_notimx6);
   oserror *e = imx6_map ();
   if (e)
@@ -1140,6 +1182,30 @@ mod_command (int index, const char *tail, int argc)
   line ("Waits for room:        ", s->space_waits);
   line ("MMU flushes:           ", s->mmu_flushes);
   line ("Pipe switches:         ", s->pipe_switches);
+  write0 ("Presents:              ");
+  write_dec (s->presents);
+  write0 (" (");
+  write_dec (s->present_checks);
+  write0 (" checks, ");
+  write_dec (s->present_refused);
+  write0 (" refused)");
+  newline ();
+  line ("  rectangles:          ", s->present_rects);
+  line ("  copied by the GPU:   ", s->present_gpu_rects);
+  line ("  pixels by the CPU:   ", s->present_cpu_pixels);
+  line ("  tiled, resolved:     ", s->present_resolves);
+  line ("  waits for the GPU:   ", s->present_waits);
+  write0 ("  screen mapped:       ");
+  write_dec (s->screen_maps);
+  write0 (" times; its address found ");
+  write_dec (imx6_screen_pa_looks);
+  write0 (" times");
+  if (dev->screen_mapped_pages)
+    {
+      write0 (", at &");
+      write_hex8 (dev->screen_mapped_pa);
+    }
+  newline ();
   show_hang ("First hang", &s->first_hang);
   if (s->timeouts > 1)
     show_hang ("Last hang", &s->last_hang);

@@ -17,6 +17,7 @@ struct imx6_power
 int imx6_cpu_is_a9 (void);		/* no hardware touched */
 const char *imx6_platform_name (void);	/* OS_ReadSysInfo 9,7; 0 if none */
 int imx6_name_matches (const char *name);
+int imx6_has_imxvideo (void);		/* R-Comp's i.MX6 video module is loaded */
 oserror *imx6_map (void);		/* the SoC's control registers */
 uint32_t imx6_digprog (void);
 int imx6_is_imx6 (uint32_t digprog);	/* 6Q/6D/6QP (&63) or 6DL/6S (&61) */
@@ -43,5 +44,6 @@ extern struct imx6_power imx6_power_at_load;
 struct imx6_log { const char *msg; uint32_t value; };
 extern struct imx6_log imx6_log[IMX6_LOG];
 extern unsigned imx6_log_next;
+extern uint32_t imx6_screen_pa_looks;	/* (0.06) the present found the screen's address again */
 
 #endif

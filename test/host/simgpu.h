@@ -10,6 +10,8 @@
 #define SIM_CMD_PA 0x4F3C0000u		/* where the command memory "is" */
 #define SIM_PT_PA 0x4E000000u
 #define SIM_BAD_PA 0x4E200000u
+#define SIM_SCREEN_PA 0x30000000u	/* (0.06) the screen memory */
+#define SIM_SCREEN_BYTES 0x400000u	/* 4 MB */
 
 struct simgpu
 {
@@ -39,6 +41,18 @@ struct simgpu
   int errors;				/* things a real GPU would have got wrong */
   char last_log[128];
   uint32_t last_log_value;
+  /* (0.06) the screen: plat_present_screen gives screen (cpu and pa
+     filled in from these) unless screen_ret is set (it starts as
+     -ENOTTY: no present) */
+  uint8_t *screen_mem;			/* SIM_SCREEN_BYTES at SIM_SCREEN_PA */
+  struct etna_screen screen;		/* .cpu: 0 = the start of screen_mem */
+  uint32_t screen_offset;		/* the top left pixel's offset in screen_mem */
+  int screen_ret;
+  int screen_no_pa;			/* the GPU can't reach it (pa 0) */
+  int rs_copies;			/* resolve engine copies (not clears) */
+  int rs_pixels;
+  int rs_tiled_reads;			/* of which from a tiled source */
+  int run_on_wait_only;			/* the GPU runs only in plat_wait, not when interrupts come back on */
 };
 
 extern struct simgpu sim;
@@ -48,5 +62,11 @@ void sim_step (struct etna_dev *gpu, int budget);	/* the front end runs */
 void sim_poll (struct etna_dev *gpu);	/* run, and deliver the interrupt if enabled */
 uint32_t sim_page_pa (uint32_t page);
 void *sim_gpu_ptr (uint32_t addr, int write);	/* as the GPU's engines see memory */
+/* (0.06) where pixel (x, y) is in a surface laid out as the present's
+   flags say (DRM_RISCOS_PRESENT_SRC_*), stride Mesa's: the model's
+   layouts (4x4 tiles as Mesa's etnaviv_tiling.c; the supertile and
+   split layouts are the model's own, see simgpu.c) */
+uint32_t sim_layout_offset (uint32_t layout, uint32_t stride, uint32_t padded_h,
+			    uint32_t bpp, uint32_t x, uint32_t y);
 
 #endif

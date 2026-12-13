@@ -14,6 +14,7 @@
 #define EtnaRender_Open  0xC3D81
 #define EtnaRender_Close 0xC3D82
 #define EtnaRender_Ioctl 0xC3D83
+#define EtnaRender_Debug 0xC3D85
 
 const char *
 sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
@@ -44,6 +45,13 @@ sys_ioctl (int file, uint32_t request, void *arg, const char **err)
   _kernel_oserror *e = _swix (EtnaRender_Ioctl, _INR (0, 2) | _OUT (0), file, request, arg, &r);
   *err = e ? e->errmess : 0;
   return r;
+}
+
+const char *
+sys_hang_next (int file)
+{
+  _kernel_oserror *e = _swix (EtnaRender_Debug, _INR (0, 1), 3, file);
+  return e ? e->errmess : 0;
 }
 
 unsigned

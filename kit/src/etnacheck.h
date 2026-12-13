@@ -17,5 +17,8 @@ unsigned now_cs (void);
 /* the machine's name and class as RISC OS gives them ("" if it doesn't) */
 const char *sys_platform (unsigned *class_number);
 void sys_status (void);			/* *EtnaRender and *EtnaPower, to the output */
+/* (0.05) the file's next job is made to loop for ever (EtnaRender_Debug 3):
+   0, or an error message from a module without it */
+const char *sys_hang_next (int file);
 
 #endif

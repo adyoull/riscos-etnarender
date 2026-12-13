@@ -40,6 +40,9 @@ GPC_LOG = 0x63000000
 HAL_CLEAR = RETURN + 0x100      # a HAL routine: counts, returns
 IRQ_STACK = 0x31000000
 AREA_BASE = 0x80000000          # dynamic areas are given out from here
+SCREEN_LOG = 0x38000000         # (0.06) the screen: where the CPU sees it
+SCREEN_PA = 0x4F800000          # ... and where it is
+SCREEN_BYTES = 0x200000
 NAME_AT = SCRATCH + 0x8000      # the platform name string
 
 # the registers and states used (Linux's state_hi.xml.h, state.xml.h)
@@ -52,6 +55,7 @@ MC_MMU_FE, MC_MMU_PE, MC_BASE_FE, MC_BASE_PE = 0x400, 0x408, 0x41C, 0x428
 GL_PIPE_SELECT, GL_EVENT, GL_FLUSH_MMU = 0x3800, 0x3804, 0x3810
 RS_KICKER, RS_CONFIG, RS_DEST_STRIDE, RS_WINDOW_SIZE = 0x1600, 0x1604, 0x1614, 0x1620
 RS_CLEAR_CONTROL, RS_FILL_VALUE, RS_PIPE_DEST_ADDR, RS_PIPE_OFFSET = 0x163C, 0x1640, 0x16E0, 0x1700
+RS_SOURCE_STRIDE, RS_PIPE_SOURCE_ADDR = 0x160C, 0x16C0
 
 checks = failures = 0
 
@@ -105,7 +109,14 @@ class IMX6(Machine):
         uc.mem_map(IRQ_STACK, 0x10000)
         self.areas = {}          # number -> dict(base, pages, claimed{idx: pa}, mapped{idx: idx})
         self.area_next = AREA_BASE
-        self.phys_next = 0x4F000                # OS_Memory 12 recommends from &4F000000
+        self.phys_next = 0x4F000                # OS_Memory 12 recommends from page &4F000
+        # (0.05) a page's physical address is ram_base + page * 4096: on
+        # the ARMX6, RAM starts at &10000000 and page 0 is there. RAM ends
+        # at page ram_top: OS_Memory 12 has no run past it.
+        self.ram_base = 0
+        self.ram_top = 0x100000
+        self.first_fixed = None
+        self.asked_from = []
         self.vector = None
         self.hal_calls = []
         self.time = 1000
@@ -114,6 +125,8 @@ class IMX6(Machine):
         self.task = 0
         self.swi_names = []
         self.task_names = {}
+        self.modules = set()                      # modules loaded, by name (OS_Module 18)
+        self.module_lookups = []
         self.files = {}
         self.handles = {}
         self.irq_swis = 0
@@ -122,6 +135,15 @@ class IMX6(Machine):
         self.runs_offered = []
         self.da_clamp = 128 << 20                 # RISC OS 5.30's
         self.clamp_sets = []
+        # (0.06) the screen: 640x480, 32 bpp TBGR, not cached, one
+        # physical run (scr_scatter: pages not in order)
+        uc.mem_map(SCREEN_LOG, SCREEN_BYTES)
+        uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+        self.scr = dict(flags=0, ncolour=0xFFFFFFFF, stride=2560, log2bpp=5, w=640, h=480, start=SCREEN_LOG)
+        self.scr_cached = False
+        self.scr_scatter = False
+        self.vdu_reads = 0
+        self.rs_copies = 0
 
     # -- the i.MX6's blocks
     def _blk_read(self, uc, off, size, regs):
@@ -158,6 +180,8 @@ class IMX6(Machine):
         if off in ident:
             return ident[off]
         if off == HI_INTR_ACKNOWLEDGE:
+            if getattr(self, "fe_on_poll", False) and self.fe_running:
+                self.run_fe()                   # (0.06) the front end runs while the module waits
             v = self.gpu.get(off, 0)
             self.gpu[off] = 0
             return v
@@ -202,8 +226,20 @@ class IMX6(Machine):
         a = self.area("EtnaRender page table")
         return a["claimed"][0] if a and 0 in a["claimed"] else None
 
+    def screen_pa(self, va):
+        """the screen's pages: one run, or (scr_scatter) pairs swapped"""
+        page = (va - SCREEN_LOG) >> 12
+        if self.scr_scatter:
+            page ^= 1
+        return SCREEN_PA + (page << 12) + (va & 0xFFF)
+
     def phys_to_log(self, pa):
         """a physical address in one of our areas -> where it is mapped"""
+        if SCREEN_PA <= pa < SCREEN_PA + SCREEN_BYTES:
+            page = (pa - SCREEN_PA) >> 12
+            if self.scr_scatter:
+                page ^= 1
+            return SCREEN_LOG + (page << 12) + (pa & 0xFFF)
         for a in self.areas.values():
             for idx, p in a["claimed"].items():
                 if p == pa & ~0xFFF and idx in a["mapped"]:
@@ -231,9 +267,74 @@ class IMX6(Machine):
             return None                          # the bad page
         return self.phys_to_log(pte + (addr & 0xFFF))
 
+    def gpu_bytes(self, addr, n, data=None):
+        """read (or write) n bytes at a GPU address, a page at a time"""
+        out = b""
+        while n > 0:
+            k = min(n, 4096 - (addr & 0xFFF))
+            at = self.gpu_log(addr)
+            if at is None:
+                self.gpu_errors.append("RS through an unmapped page (&%08x)" % addr)
+                raise ValueError
+            if data is None:
+                out += bytes(self.uc.mem_read(at, k))
+            else:
+                self.uc.mem_write(at, data[:k])
+                data = data[k:]
+            addr, n = addr + k, n - k
+        return out
+
+    def rs_copy(self):
+        """(0.06) the resolve engine's copy as the present programs it: a
+        linear or 4x4-tiled source (Mesa's layout) to a linear destination,
+        the same format, R and B swapped on SWAP_RB; dual pipe mode when
+        pipe 1's offset isn't 0"""
+        self.rs_copies += 1
+        st = self.state
+        config, window = st[RS_CONFIG], st[RS_WINDOW_SIZE]
+        width, height = window & 0xFFFF, window >> 16
+        fmt = config & 0x1F
+        bpp = {4: 2, 5: 4, 6: 4}.get(fmt)
+        if bpp is None or (config >> 8) & 0x1F != fmt or width & 15:
+            self.gpu_errors.append("RS copy not modelled (config &%08x, width %d)" % (config, width))
+            return
+        sstride, dstride = st[RS_SOURCE_STRIDE], st[RS_DEST_STRIDE]
+        tiled = bool(config & 0x80)
+        if sstride & 0xC0000000 or dstride & 0xC0000000 or config & 0x4000:
+            self.gpu_errors.append("RS copy: supertiled, split or tiled destination: not modelled here")
+            return
+        ss, ds = sstride & 0x3FFFF, dstride & 0x3FFFF
+        if tiled:
+            ss >>= 2
+        src, dst = st[RS_PIPE_SOURCE_ADDR], st[RS_PIPE_DEST_ADDR]
+        if src % (16 * bpp) or dst % (16 * bpp) or ds % (16 * bpp) or (not tiled and ss % (16 * bpp)):
+            self.gpu_errors.append("RS copy: off a 16-pixel boundary")
+            return
+        y1 = st.get(RS_PIPE_OFFSET + 4, 0) >> 16
+        rows = height * 2 if y1 else height
+        if y1 and y1 != height:
+            self.gpu_errors.append("RS copy: pipe 1 doesn't start where pipe 0 ends")
+            return
+        try:
+            for y in range(rows):
+                if tiled:
+                    row = bytearray(width * bpp)
+                    for x in range(0, width, 4):     # a 4x4 tile's row of 4 pixels
+                        o = (y // 4) * ss * 4 + (x // 4) * 16 * bpp + (y % 4) * 4 * bpp
+                        row[x * bpp:(x + 4) * bpp] = self.gpu_bytes(src + o, 4 * bpp)
+                else:
+                    row = bytearray(self.gpu_bytes(src + y * ss, width * bpp))
+                if config & 0x20000000:
+                    row[0::4], row[2::4] = row[2::4], row[0::4]
+                self.gpu_bytes(dst + y * ds, width * bpp, bytes(row))
+        except ValueError:
+            return
+
     def rs_kick(self):
         self.rs_kicks += 1
         st = self.state
+        if st.get(RS_CLEAR_CONTROL, 0) & 0x30000 == 0:
+            return self.rs_copy()
         width, height = st[RS_WINDOW_SIZE] & 0xFFFF, st[RS_WINDOW_SIZE] >> 16
         fill, stride = st[RS_FILL_VALUE], st[RS_DEST_STRIDE] & 0xFFFFF
         for pipe in range(2):
@@ -338,6 +439,14 @@ class IMX6(Machine):
         r = [uc.reg_read(x) for x in REGS[:13]]
         base = number & ~X_BIT
         out = lambda i, v: uc.reg_write(REGS[i], v & 0xFFFFFFFF)
+        if base == 0x1E and r[0] == 18:           # OS_Module 18: look a module up by name
+            name = self.cstr(r[1])
+            self.module_lookups.append(name)
+            if name not in self.modules:
+                return self._fail(number, 0x102, "Module '%s' not found" % name)
+            out(1, 1)
+            out(3, 0x20400000)
+            return
         if base == 0x58:                          # OS_ReadSysInfo 9,7
             check(r[0] == 9 and r[1] == 7, "OS_ReadSysInfo 9,7")
             out(0, NAME_AT if self.name is not None else 0)
@@ -354,20 +463,25 @@ class IMX6(Machine):
                 if getattr(self, "no_contiguous", False):
                     return self._fail(number, 0x1E7, "No contiguous memory")
                 start = self.phys_next
+                if self.first_fixed is not None and not r[0] & (1 << 9):
+                    start = self.first_fixed           # (always the same first offer)
                 if r[0] & (1 << 9):
+                    self.asked_from.append(r[4])
                     # from an address up, below a limit (RISC OS 5.29 on):
                     # the first run at or after it, whoever is using it
                     if not self.da25:
                         return self._fail(number, 0x1E6, "OS_Memory 12 flags")
                     check(r[5] == 0 and r[6] == 0xFFFFFFFF and r[7] == 0, "runs asked for below 4 GB")
-                    start = (r[4] + 4095) // 4096
+                    start = max(0, (r[4] - self.ram_base + 4095) // 4096)
                 # (pages locked in place, as this module's own are, aren't offered)
-                locked = {pa // 4096 for a in self.areas.values() for pa in a["claimed"].values()}
+                locked = {(pa - self.ram_base) // 4096 for a in self.areas.values() for pa in a["claimed"].values()}
                 while True:
                     hit = [p for p in range(start, start + pages) if p in locked]
                     if not hit:
                         break
                     start = max(hit) + 1
+                if start + pages > self.ram_top:
+                    return self._fail(number, 0x1E7, "No contiguous memory")
                 self.phys_next = max(self.phys_next, start + pages + 5)
                 self.runs_offered.append((start, pages))
                 out(3, start)
@@ -375,7 +489,11 @@ class IMX6(Machine):
             if reason == 64 and self.da25:
                 check(r[0] == 64 | 1 << 8 | 1 << 13 and r[2] == 1, "OS_Memory 64: page number in, physical address out")
                 page = self.word(r[1])
-                self.uc.mem_write(r[1] + 12, struct.pack("<II", (page * 4096) & 0xFFFFFFFF, 0))
+                self.uc.mem_write(r[1] + 12, struct.pack("<II", (self.ram_base + page * 4096) & 0xFFFFFFFF, 0))
+                return
+            if reason == 65 and SCREEN_LOG <= r[1] < SCREEN_LOG + SCREEN_BYTES:
+                out(0, self.screen_pa(r[1]))
+                out(1, 0)
                 return
             if reason == 65:
                 for a in self.areas.values():
@@ -426,8 +544,27 @@ class IMX6(Machine):
             self.uc.mem_write(r[1], val.encode())
             out(2, len(val))
             return
+        if base == 0x66 and r[0] == 2 and r[1] == 2:   # the screen's area: its flags
+            out(2, SCREEN_BYTES)
+            out(3, SCREEN_LOG)
+            out(4, 0 if self.scr_cached else 0x30)   # bit 5: not cacheable
+            return
         if base == 0x66:                          # OS_DynamicArea
             return self.dynamic_area(number, r, out)
+        if base == 0x31:                          # OS_ReadVduVariables
+            self.vdu_reads += 1
+            s = self.scr
+            known = {0: s["flags"], 3: s["ncolour"], 6: s["stride"], 9: s["log2bpp"],
+                     11: s["w"] - 1, 12: s["h"] - 1, 148: s["start"]}
+            i = 0
+            while True:
+                v = self.word(r[0] + 4 * i)
+                if v == 0xFFFFFFFF:
+                    break
+                check(v in known, "VDU variable %d is modelled" % v)
+                self.uc.mem_write(r[1] + 4 * i, struct.pack("<I", known.get(v, 0) & 0xFFFFFFFF))
+                i += 1
+            return
         if base == 0x42:                          # OS_ReadMonotonicTime
             self.time += 1
             out(0, self.time)
@@ -512,7 +649,7 @@ class IMX6(Machine):
             if not self.da25:
                 return self._fail(number, 0x1E6, "OS_DynamicArea 25")
             check(r[1] == 6, "the free pool is asked")
-            claimed = {pa // 4096 for a in self.areas.values() for pa in a["claimed"].values()}
+            claimed = {(pa - self.ram_base) // 4096 for a in self.areas.values() for pa in a["claimed"].values()}
             for k in range(r[3]):
                 e = r[2] + 16 * k
                 page = self.word(e + 4)
@@ -548,7 +685,7 @@ class IMX6(Machine):
                         if getattr(self, "high_memory", False):
                             pa += 0x100000000    # beyond 4 GB
                     else:
-                        pa = page * 4096
+                        pa = self.ram_base + page * 4096
                     a["claimed"][idx] = pa
             elif reason == 22:
                 addr = a["base"] + idx * 4096
@@ -667,6 +804,35 @@ def refusals():
         m, mod, err = load(name=name)
         check(err and "i.MX6" in err and not m.mem13 and m.touched == 0 and m.gpu_touched == 0,
               "refuses on a Cortex-A9 called %r, untouched" % name)
+    # (0.05) R-Comp's ROM on the ARMX6 gives no name (OS_ReadSysInfo 9,7
+    # returns 0): its IMXVideo module is taken instead, before any hardware
+    for name in (None, ""):
+        m = IMX6(name=name)
+        m.modules = {"IMXVideo"}
+        mod = Module(m, DATA, 0x20010000)
+        err = initialise(mod, "NoWFI Log L")
+        check(err is None, "starts with no name (%r) and IMXVideo loaded: %s" % (name, err))
+        check(m.module_lookups == ["IMXVideo"], "... having asked for IMXVideo by name")
+        check("recognised by: no name, but the IMXVideo module is there" in m.files["L"].decode(), "... and logged so")
+        check(mod.finalise() is None, "... and stops")
+    # a name that isn't an i.MX6's, even with IMXVideo there: refused
+    m = IMX6(name="PandaBoard ES")
+    m.modules = {"IMXVideo"}
+    mod = Module(m, DATA, 0x20010000)
+    err = initialise(mod, "NoWFI")
+    check(err and "i.MX6" in err and m.touched == 0 and not m.mem13, "a wrong name with IMXVideo: refused, untouched")
+    # IMXVideo there, but not a Cortex-A9: refused before it is asked about
+    m = IMX6(a9=False, name=None)
+    m.modules = {"IMXVideo"}
+    mod = Module(m, DATA, 0x20010000)
+    err = initialise(mod, "NoWFI")
+    check(err and not m.module_lookups and m.touched == 0, "not an A9: refused before IMXVideo is asked about")
+    # IMXVideo there, no name, but the identity register says no i.MX6 3D
+    m = IMX6(name=None, digprog=0x00600002)
+    m.modules = {"IMXVideo"}
+    mod = Module(m, DATA, 0x20010000)
+    err = initialise(mod, "NoWFI")
+    check(err and m.gpu_touched == 0, "no name, IMXVideo, but a SoloLite: refused, GPU untouched")
     # the names taken
     for name in ("ARMX6", "iMx6", "i.MX6 Quad", "Wandboard Quad", "Freescale i.MX 6"):
         m, mod, err = load(name=name)
@@ -771,12 +937,12 @@ def main():
     # the vector and RISC3D
     check(m.vector and m.vector[0] == 41 and (1, 41) in m.hal_calls, "device 41 claimed and enabled")
     d = m.risc3d
-    check(d is not None and d["flags"] == 0x29 and d["ioctl"] == 0xC3D83 and d["drm"] == "etnaviv",
+    check(d is not None and d["flags"] == 0x129 and d["ioctl"] == 0xC3D83 and d["drm"] == "etnaviv",
           "registered with RISC3D (&5AF81) as a DRM device with hardware text and statistics (%s)" % d)
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 4 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 6 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -979,6 +1145,40 @@ def main():
     check(hang_line and "&48000000 &00000701" in hang_line[0], "... with the STALL it stopped at: %s" % hang_line)
     check(not m.gpu_errors, "the GPU saw nothing wrong: %s" % m.gpu_errors[:3])
 
+    # (0.05) the kit's hang test: on the ARMX6 a lone STALL didn't hang
+    # the GC2000. EtnaRender_Debug 3 makes a file's next job loop for ever
+    # (its first two words a LINK to themselves): not a request
+    out, e = mod.swi(5, {0: 3, 1: 7})
+    check(e and "file" in e, "Debug 3 on a file that isn't open: refused (%s)" % e)
+    out, e = mod.swi(5, {0: 3, 1: f})
+    check(e is None, "Debug 3: the next job loops")
+    r, f11 = submit(mod, f, [NOP, 0])
+    r2, f12 = submit(mod, f, [NOP, 0])
+    check((r, f11, r2, f12) == (0, 11, 0, 12), "a job to loop and a good one")
+    m.run_fe()
+    check(not m.fe_freeze and m.fe_running and m.fe_word(m.pc) == 0x40000001 and m.fe_word(m.pc + 4) == m.pc,
+          "the front end goes round a LINK to itself at &%08X" % m.pc)
+    t0 = m.time
+    n = 0
+    while m.gpu_resets == 2 and n < 400:
+        wait_fence(mod, f, 12)
+        m.run_fe(50)
+        n += 1
+    check(m.gpu_resets == 3 and 80 <= m.time - t0 <= 140, "the watch resets the GPU (after %d cs)" % (m.time - t0))
+    check(stat(4) == 2 and stat(5) == 2, "2 timeouts, 2 resets in all")
+    check(wait_fence(mod, f, 11) == 0, "the looping job's fence is let go")
+    m.gpu_irq()                                 # (may have been found by looking already)
+    check(wait_fence(mod, f, 12) == 0, "the good job behind it finished")
+    r, f13 = submit(mod, f, [NOP, 0])
+    check(r == 0 and m.gpu_irq() and wait_fence(mod, f, f13) == 0 and m.gpu_resets == 3,
+          "the one after that runs as normal: only one job was made to loop")
+    out, e = mod.swi(5, {0: 3, 1: f})
+    out, e = mod.swi(5, {0: 3, 1: 0})
+    r, f14 = submit(mod, f, [NOP, 0])
+    check(e is None and r == 0 and m.gpu_irq() and wait_fence(mod, f, f14) == 0 and m.gpu_resets == 3,
+          "Debug 3 with 0 takes it back")
+    check(not m.gpu_errors, "the GPU saw nothing wrong: %s" % m.gpu_errors[:3])
+
     # the SVC stack
     print("  deepest SVC stack: %d bytes" % m.stack_used())
     check(m.stack_used() < 3000, "the SVC stack use is modest")
@@ -1077,6 +1277,7 @@ def main():
     polling()
     first_use()
     free_pages()
+    presents()
 
 
 def clocks():
@@ -1204,17 +1405,17 @@ def first_use():
     check(not m.areas and m.vector is None and not m.hal_calls, "at load: no memory areas, no interrupt")
     check(m.gpc_writes and m.ccm[0x18] == 0x0C020204, "... the power and clock are on")
     check(m.gpu_resets == 0 and not m.fe_running and not m.gpu_errors, "... the core read, not reset or started")
-    check(m.risc3d is not None and m.risc3d["flags"] == 0x29, "... registered with RISC3D")
+    check(m.risc3d is not None and m.risc3d["flags"] == 0x129, "... registered with RISC3D")
     check(m.vars.get("EtnaRender$Step") == "ready", "EtnaRender$Step says ready")
     steps = [l.split(": ", 1)[1] for l in log().splitlines()]
     check(steps[:3] == ["1 checks", "options: NoWFI Log RAM::0.$.EtnaLog", "RISC OS calls this machine: " + (m.name or "")],
           "the log begins: %s" % steps[:3])
-    check(steps[3] == "the processor's DIGPROG &630105" and "2 power and clock" in steps
+    check(steps[3] == "recognised by: its name" and steps[4] == "the processor's DIGPROG &630105" and "2 power and clock" in steps
           and "CBCMR was &C020304" in steps and "3 what the GPU is" in steps and "model &2000" in steps
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.04: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.06: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -1406,7 +1607,7 @@ def free_pages():
     under its owner"""
     def used(m):
         # (by the area's own page order: the run first, then any odd page)
-        return {a["name"]: [pa // 4096 for i, pa in sorted(a["claimed"].items())]
+        return {a["name"]: [(pa - m.ram_base) // 4096 for i, pa in sorted(a["claimed"].items())]
                 for a in m.areas.values() if a["name"] != "EtnaRender buffers"}
     # all free: the first runs offered are taken
     m, mod, err = load("NoWFI")
@@ -1446,17 +1647,49 @@ def free_pages():
     check("0 runs of free pages (0 passed over), 2 that took pages in use" in m.output, "... and counted as such")
     check("contiguous memory took pages that were in use; runs &2" in m.files["L"].decode(), "... and logged")
     mod.finalise()
-    # nothing free anywhere: gives up after 64 tries and takes the first
+    # nothing free anywhere up to the top of RAM: gives up and takes the first
     m = IMX6()
-    m.busy = set(range(first, first + 200000, 100))
+    m.ram_top = first + 200000
+    m.busy = set(range(first, m.ram_top, 100))
     mod = Module(m, DATA, 0x20010000)
     check(initialise(mod, "NoWFI") is None and used(m)["EtnaRender page table"][0] == first,
-          "no free run in 64 tries: the first one offered")
+          "no free run below the top of RAM: the first one offered")
     m.output = ""
     mod.command("EtnaRender")
+    line = [l for l in m.output.splitlines() if "Contiguous" in l][0]
     # (the 64 pages of command memory fit between pages in use 100 apart)
-    check("1 runs of free pages (64 passed over), 1 that took pages in use" in m.output,
-          "... after 64 tries: " + [l for l in m.output.splitlines() if "Contiguous" in l][0])
+    check("1 runs of free pages" in line and "1 that took pages in use" in line and "(0 passed over)" not in line,
+          "... the page table took pages in use, the command memory didn't: " + line)
+    mod.finalise()
+
+    # (0.05) the ARMX6 as kit 4 found it: RAM from &10000000 (page 0
+    # there), OS_Memory 12 first offering a run low down, at page 19456,
+    # where nearly every page is in use; free pages higher up. 0.04
+    # stepped one page past each page in use and never got out.
+    m = IMX6()
+    m.ram_base, m.ram_top, m.phys_next = 0x10000000, 0x7FB00, 19456
+    m.first_fixed = 19456                       # (it offers the same low run each time)
+    m.busy = set(range(0, 48000, 37)) | set(range(5, 48000, 211))
+    mod = Module(m, DATA, 0x20010000)
+    check(initialise(mod, "NoWFI Log L") is None, "an ARMX6 with its low memory in use: starts")
+    m.output = ""
+    mod.command("EtnaRender")
+    line = [l for l in m.output.splitlines() if "Contiguous" in l][0]
+    check(" 2 runs of free pages" in line and " 0 that took pages in use" in line, "... both runs of free pages: " + line)
+    u = used(m)
+    pt, cmd = u["EtnaRender page table"], u["EtnaRender commands"]
+    check(not (set(pt) | set(cmd)) & m.busy, "... no page in use claimed")
+    check(pt[:512] == list(range(pt[0], pt[0] + 512)) and pt[0] >= 48000, "... the page table one run, above the busy pages (%d)" % pt[0])
+    check(cmd[0] >= pt[0] + 512, "... the command memory after it (%d)" % cmd[0])
+    check(0x10000000 + (pt[0] + 512) * 4096 in m.asked_from,
+          "... its search started where the last free run ended, not low down again")
+    out, e = mod.swi(0)
+    check("pages that were in use" not in m.files["L"].decode(), "... nothing in the log about pages in use")
+    check(m.risc3d is not None, "... registered")
+    o, v, _ = m.call(m.risc3d["entry"], {0: 0, 12: m.risc3d["r12"]})
+    r, fence = submit(mod, o[0], [NOP, 0])
+    check(r == 0 and m.gpu_irq() and wait_fence(mod, o[0], fence) == 0, "... a job runs (its page table at PA &%08X)" % (0x10000000 + pt[0] * 4096))
+    m.fe_auto = True
     mod.finalise()
 
 
@@ -1547,6 +1780,190 @@ def polling():
     check("NOT ARRIVING" not in m.output, "an interrupt that works isn't called missing")
     m.fe_auto = True
     mod.finalise()
+
+def presents():
+    """(0.06) DRM_IOCTL_RISCOS_PRESENT, end to end: the module reads the
+    screen as RISC OS gives it, maps it for the GPU, and its stream, run
+    by the model's front end and resolve engine, puts the frame there"""
+    m, mod, err = load()
+    check(err is None, "loads")
+    m.fe_auto = m.fe_on_poll = True
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    sw, sh, stride = 128, 64, 512
+    r, h, cpu = new_bo(mod, f, stride * sh)
+    check(r == 0, "a frame's BO")
+    px = lambda x, y: bytes(((x * 7 + y * 3) & 0xFF, (x + y * 11) & 0xFF, (x * 5 ^ y) & 0xFF, 0x80))
+    frame = b"".join(b"".join(px(x, y) for x in range(sw)) + b"\0" * (stride - sw * 4) for y in range(sh))
+    m.uc.mem_write(cpu, frame)
+    RECT = struct.Struct("<6i")
+    RECTS = BUF + 0x6000
+    PRESENT_RW = 3 << 30 | 56 << 16 | ord("R") << 8 | 4
+
+    def present(flags=0, rects=(), handle=h, fmt=0x34324258, w=sw, hh=sh, st=stride, pad=0, request=PRESENT_RW):
+        m.uc.mem_write(RECTS, b"".join(RECT.pack(*rc) for rc in rects) or b"\0")
+        a = struct.pack("<IIIIIIIIQIIII", handle, fmt, flags, w, hh, st, len(rects), pad,
+                        RECTS if rects else 0, 0, 0, 0, 0)
+        r, d = ioctl(mod, f, request, a)
+        return r, struct.unpack_from("<I", d, 44)[0]
+
+    def screen_px(x, y):
+        return bytes(m.uc.mem_read(SCREEN_LOG + y * m.scr["stride"] + x * 4, 4))
+
+    def screen_ok(rect, gpu_box=None):
+        """every pixel of the (unclipped) rectangle is the source's, R, G, B;
+        top byte the source's inside gpu_box (screen x0, y0, x1, y1), FF
+        outside it; the pixels round it untouched"""
+        dx, dy, w, hh, sx, sy = rect
+        bad = 0
+        for y in range(dy - 1, dy + hh + 1):
+            for x in range(dx - 1, dx + w + 1):
+                if not (0 <= x < m.scr["w"] and 0 <= y < m.scr["h"]):
+                    continue
+                got = screen_px(x, y)
+                if dx <= x < dx + w and dy <= y < dy + hh:
+                    want = px(x - dx + sx, y - dy + sy)
+                    inside = gpu_box and gpu_box[0] <= x < gpu_box[2] and gpu_box[1] <= y < gpu_box[3]
+                    want = want[:3] + (b"\x80" if inside else b"\xff")
+                else:
+                    want = b"\x5a" * 4
+                if got != want:
+                    bad += 1
+        return bad == 0
+
+    # a check, then the whole frame in step with the screen: the GPU alone
+    check(present() == (0, 0), "a check (rect_count 0): taken")
+    check(m.vdu_reads >= 1, "... the screen read from the VDU variables")
+    rect = (32, 16, sw, sh, 0, 0)
+    r, sync = present(rects=[rect])
+    check(r == 0 and sync > 0, "a present: out_sync %d (%d)" % (sync, r))
+    rw = wait_fence(mod, f, sync, 50)
+    check(rw == 0, "... its fence finishes (%d; kicks %d, events %d, errors %s, frozen %s)" % (rw, m.rs_kicks, m.events, m.gpu_errors[:2], m.fe_freeze))
+    check(m.rs_copies == 1 and not m.gpu_errors, "... one RS copy, nothing wrong: %s" % m.gpu_errors[:3])
+    check(screen_ok(rect, (32, 16, 32 + sw, 16 + sh)), "... the frame on the screen, by the GPU")
+    pt = m.area("EtnaRender page table")
+    pte = m.word(pt["base"] + ((0xF0000000 - 0x80000000) >> 12) * 4)
+    check(pte == SCREEN_PA, "the screen mapped at &F0000000 (&%08x)" % pte)
+
+    # ragged: the edges by the CPU, after the GPU's job
+    m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+    rect = (35, 18, 60, 30, 3, 2)
+    r, sync = present(rects=[rect])
+    check(r == 0 and sync > 0 and m.rs_copies == 2, "ragged: a GPU part (%d)" % r)
+    check(wait_fence(mod, f, sync) == 0, "... already finished (the CPU waited for it)")
+    check(screen_ok(rect, (48, 20, 80, 48)), "... edges by the CPU (top byte FF), the middle by the GPU")
+
+    # out of step: the CPU alone
+    m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+    rect = (37, 16, 40, 20, 0, 0)
+    check(present(rects=[rect]) == (0, 0) and m.rs_copies == 2, "out of step: no job")
+    check(screen_ok(rect), "... the CPU copied it")
+
+    # a tiled source: resolved into the staging buffer, copied on
+    ts = sw * 4
+    r, th, tcpu = new_bo(mod, f, ts * sh)
+    tiled = bytearray(ts * sh)
+    for y in range(sh):
+        for x in range(sw):
+            o = (y // 4) * ts * 4 + (x // 4) * 64 + ((y % 4) * 4 + x % 4) * 4
+            tiled[o:o + 4] = px(x, y)
+    m.uc.mem_write(tcpu, bytes(tiled))
+    m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+    rect = (16, 8, sw, sh, 0, 0)
+    r, sync = present(flags=0x100, rects=[rect], handle=th, st=ts, pad=sh)
+    check(r == 0 and wait_fence(mod, f, sync, 50) == 0, "a tiled source (%d)" % r)
+    check(m.rs_copies == 4 and not m.gpu_errors, "... a resolve and a copy: %s" % m.gpu_errors[:3])
+    check(screen_ok(rect, (16, 8, 16 + sw, 8 + sh)), "... the frame untiled on the screen")
+
+    # R and B the other way (XRGB8888): swapped by the RS
+    m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+    r, sync = present(rects=[(0, 0, 16, 4, 0, 0)], fmt=0x34325258)
+    check(r == 0 and wait_fence(mod, f, sync, 50) == 0 and m.state[RS_CONFIG] & 0x20000000, "XRGB: SWAP_RB")
+    check(screen_px(0, 0) == bytes((px(0, 0)[2], px(0, 0)[1], px(0, 0)[0], 0x80)), "... swapped")
+
+    # the screen's pages not one run: the CPU, no job
+    m.scr_scatter = True
+    m.scr["start"] = SCREEN_LOG + 0x1000          # (another bank: looked up again)
+    m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+    copies = m.rs_copies
+    check(present(rects=[(0, 0, 32, 8, 0, 0)]) == (0, 0) and m.rs_copies == copies, "scattered screen: the CPU")
+    check(bytes(m.uc.mem_read(SCREEN_LOG + 0x1000, 4)) == px(0, 0)[:3] + b"\xff", "... it wrote the screen")
+    m.scr_scatter = False
+    m.scr["start"] = SCREEN_LOG
+
+    # refusals: a cached screen, 8 bpp, VSYNC, the old V3D flags
+    m.scr_cached = True
+    check(present(rects=[(0, 0, 16, 4, 0, 0)])[0] == -16, "a cached screen: -EBUSY")
+    m.scr_cached = False
+    m.scr.update(log2bpp=3, ncolour=255)
+    check(present(rects=[(0, 0, 16, 4, 0, 0)])[0] == -22, "8 bpp: -EINVAL")
+    m.scr.update(log2bpp=5, ncolour=0xFFFFFFFF)
+    check(present(flags=2, rects=[(0, 0, 16, 4, 0, 0)])[0] == -95, "VSYNC: -EOPNOTSUPP")
+    check(present(flags=1, rects=[(0, 0, 16, 4, 0, 0)])[0] == -22, "UIF: -EINVAL")
+    check(present(rects=[(0, 0, 16, 4, 0, 0)], handle=99)[0] == -2, "no such BO: -ENOENT")
+    # the write-only request (V3DRender's) and its 48-byte form
+    W56, W48 = 1 << 30 | 56 << 16 | ord("R") << 8 | 4, 1 << 30 | 48 << 16 | ord("R") << 8 | 4
+    check(present(rects=[(0, 0, 16, 4, 0, 0)], request=W56)[0] == 0, "the write-only request")
+    check(present(rects=[(0, 0, 16, 4, 0, 0)], request=W48)[0] == 0, "the 48-byte request")
+
+    # 16 bpp 5:6:5 TRGB (R at the top, as RGB565): the GPU
+    m.scr.update(log2bpp=4, ncolour=65535, flags=1 << 7 | 1 << 14, stride=1280)
+    s16 = 256
+    r, h16, c16 = new_bo(mod, f, s16 * 16)
+    m.uc.mem_write(c16, bytes(range(256)) * 16)
+    m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+    copies = m.rs_copies
+    r, sync = present(rects=[(16, 4, 128, 16, 0, 0)], handle=h16, fmt=0x36314752, st=s16, hh=16)
+    check(r == 0 and sync and wait_fence(mod, f, sync, 50) == 0 and m.rs_copies == copies + 1,
+          "565: the GPU (%d, sync %d, copies %d, errors %s)" % (r, sync, m.rs_copies - copies, m.gpu_errors[:2]))
+    check(bytes(m.uc.mem_read(SCREEN_LOG + 4 * 1280 + 32, 256)) == bytes(range(256)), "... exactly")
+    m.scr.update(log2bpp=5, ncolour=0xFFFFFFFF, flags=0, stride=2560)
+
+    # (0.06) RISC3D's route: driver reason 9 (r1 = file, r2 -> struct
+    # r3d_present, as RISC3D proposed for its 0.16), the same present
+    d = m.risc3d
+    BLOCK = BUF + 0x5000
+
+    def r3d(handle=h, fmt=0x34324258, layout=0, pitch=stride, w=sw, hh=sh, flags=0, rects=(), pitch2=0, size=64,
+            reason=9, sync=(0, 0)):
+        m.uc.mem_write(RECTS, b"".join(RECT.pack(*rc) for rc in rects) or b"\0")
+        blk = struct.pack("<16I", size, handle, fmt, layout, pitch, w, hh, flags, 0, 0, len(rects),
+                          RECTS if rects else 0, sync[0], sync[1], pitch2, 0xEEEEEEEE)
+        m.uc.mem_write(BLOCK, blk)
+        o, v, _ = m.call(d["entry"], {0: reason, 1: f, 2: BLOCK, 12: d["r12"]})
+        check(not v, "reason %d raises no error" % reason)
+        res = o[0] - (1 << 32) if o[0] & 0x80000000 else o[0]
+        return res, o[1], struct.unpack_from("<I", bytes(m.uc.mem_read(BLOCK + 60, 4)))[0]
+
+    check(d["flags"] & 0x100, "registered with the present (flags bit 8)")
+    m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+    rect = (48, 20, sw, sh, 0, 0)
+    copies = m.rs_copies
+    res, fence, at60 = r3d(rects=[rect])
+    check(res == 0 and fence > 0 and at60 == fence, "reason 9: a present, fence %d in r1 and at 60 (%d)" % (fence, res))
+    check(wait_fence(mod, f, fence, 50) == 0 and m.rs_copies == copies + 1, "... the GPU copied it")
+    check(screen_ok(rect, (48, 20, 48 + sw, 20 + sh)), "... the frame on the screen")
+    m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+    rect = (16, 8, sw, sh, 0, 0)
+    res, fence, at60 = r3d(handle=th, layout=5, pitch=ts, rects=[rect])
+    check(res == 0 and fence and wait_fence(mod, f, fence, 50) == 0, "reason 9: a 4x4-tiled source (%d)" % res)
+    check(screen_ok(rect, (16, 8, 16 + sw, 8 + sh)), "... untiled on the screen")
+    res, fence, at60 = r3d(rects=[rect], size=48)
+    check(res == 0 and fence and at60 == 0xEEEEEEEE, "a 48-byte block: the fence in r1 only")
+    check(r3d()[:2] == (0, 0), "reason 9: a probe")
+    check(r3d(layout=1, rects=[rect])[0] == -22, "a V3D layout: -EINVAL")
+    check(r3d(layout=7, pitch=ts, handle=th, rects=[rect])[0] == -22, "a split layout with pitch2 0: -EINVAL")
+    check(r3d(flags=1, rects=[rect])[0] == -95, "VSYNC: -EOPNOTSUPP")
+    check(r3d(flags=2, rects=[rect])[0] == -22, "SCALE: -EINVAL")
+    check(r3d(sync=(5, 0), rects=[rect])[0] == -22, "a sync object: -EINVAL")
+    check(r3d(reason=10)[0] == -25 and r3d(reason=11)[0] == -25, "reasons 10 and 11: -ENOTTY")
+
+    # the status
+    m.output = ""
+    mod.command("EtnaRender")
+    check("Presents:" in m.output and "copied by the GPU:" in m.output, "*EtnaRender: the presents")
+    check(not m.gpu_errors, "the GPU saw nothing wrong: %s" % m.gpu_errors[:3])
+    check(mod.finalise() is None, "goes")
 
 
 try:

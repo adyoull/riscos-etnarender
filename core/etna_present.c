@@ -1,0 +1,725 @@
+/* etna_present.c (0.06): copying a program's finished frame (a BO) to
+   the screen, as the GC2000 can do it: EGL's swap for a window on the
+   desktop. etna_present is described without any request's structure
+   (RISC3D is to pass its own GPU-agnostic call to it); today
+   DRM_IOCTL_RISCOS_PRESENT, V3DRender's request, reaches it through
+   etna_present_ioctl at the end.
+
+   The GC2000's resolve engine (RS) does the copying, in a stream the
+   driver builds and queues as a job of the calling program's file, so
+   it runs after the program's drawing (one queue). What the RS can do
+   decides the design (Mesa's etnaviv_rs.c is the reference for every
+   register written here):
+
+   - It copies whole blocks: a width that is a multiple of 16 pixels (or
+     it scribbles over memory or hangs: Mesa aborts rather than ask
+     otherwise) and a height that is a multiple of 4, from and to
+     addresses that Mesa only ever gives it on 16-pixel, 4-row
+     boundaries. It can't shift by part of a block. So the GPU copies
+     the part of each rectangle that is whole blocks on both sides: only
+     when the source and the screen are in step (dst_x - src_x a
+     multiple of 16 and dst_y - src_y a multiple of 4). The rest (the
+     ragged edges; a rectangle out of step; a pixel format the RS can't
+     write) the CPU copies, after the GPU has finished.
+   - It untiles: a tiled, supertiled or split (multi-pipe) source is
+     first resolved whole into a linear staging buffer of the driver's,
+     in one pass with Mesa's programming, and copied on from there.
+   - It writes the screen through the GPU's MMU: the screen's pages are
+     mapped at ETNA_SCREEN_IOVA (as BOs are, a way the hardware is known
+     to take), again when the screen moves.
+   - It swaps R and B between 32-bit formats (Mesa's swap_rb). It
+     doesn't convert between depths here, and it copies the top byte as
+     the source has it, so a screen with alpha, or of another depth than
+     the source, is copied by the CPU (alpha written as 1).
+
+   SPDX-License-Identifier: GPL-2.0-only
+   Copyright (c) 2026 Andrew Youll */
+#include "etna.h"
+#include "risc3d/r3d_present.h"
+#include "../kit/src/mesa/rs_states.h"
+/* Mesa's state_3d.xml.h (Linux's copy leaves the TS's states out) */
+#define VIVS_TS_MEM_CONFIG 0x00001654
+
+#define uptr(x) ((void *) (uintptr_t) (x))
+
+#define F_TILED ETNA_LAYOUT_TILED_4X4
+#define F_SUPER ETNA_LAYOUT_SUPERTILED_64X64
+#define F_MULTI ETNA_LAYOUT_MULTI_PIPE
+#define PRESENT_MAX_SIZE 8192		/* a source's width and height (the GC2000's largest surface) */
+
+/* a rectangle after clipping */
+struct prect
+{
+  int32_t dx, dy, w, h, sx, sy;
+};
+
+/* the source, once checked */
+struct psrc
+{
+  int bo;				/* the program's BO (0: a check without one) */
+  uint32_t bpp, log2bpp, rgb;		/* rgb: R, G, B from the low bits up */
+  uint32_t width, height, stride;	/* stride: of the frame as copied (staging's if tiled) */
+  uint32_t layout;			/* F_TILED, F_SUPER, F_MULTI */
+  uint32_t padded_w, padded_h;		/* tiled: the source's padded size */
+  uint32_t src_stride;			/* the program's BO's own stride */
+};
+
+/* Clip one rectangle to the screen and to the source. 0: nothing left. */
+static int
+clip (const struct etna_present_rect *r, uint32_t sw, uint32_t sh,
+      uint32_t width, uint32_t height, struct prect *o)
+{
+  int64_t dx = r->dst_x, dy = r->dst_y, w = r->width, h = r->height, sx = r->src_x, sy = r->src_y;
+  if (dx < 0)
+    {
+      sx -= dx;
+      w += dx;
+      dx = 0;
+    }
+  if (sx < 0)
+    {
+      dx -= sx;
+      w += sx;
+      sx = 0;
+    }
+  if (dy < 0)
+    {
+      sy -= dy;
+      h += dy;
+      dy = 0;
+    }
+  if (sy < 0)
+    {
+      dy -= sy;
+      h += sy;
+      sy = 0;
+    }
+  if (dx >= sw || sx >= width || dy >= sh || sy >= height)
+    return 0;
+  if (w > (int64_t) sw - dx)
+    w = (int64_t) sw - dx;
+  if (w > (int64_t) width - sx)
+    w = (int64_t) width - sx;
+  if (h > (int64_t) sh - dy)
+    h = (int64_t) sh - dy;
+  if (h > (int64_t) height - sy)
+    h = (int64_t) height - sy;
+  if (w <= 0 || h <= 0)
+    return 0;
+  o->dx = (int32_t) dx;
+  o->dy = (int32_t) dy;
+  o->w = (int32_t) w;
+  o->h = (int32_t) h;
+  o->sx = (int32_t) sx;
+  o->sy = (int32_t) sy;
+  return 1;
+}
+
+/* ---- the stream ---- */
+
+struct stream
+{
+  u32 *p, *start;
+};
+
+static void
+st (struct stream *s, u32 reg, u32 value)
+{
+  *s->p++ = VIV_FE_LOAD_STATE_HEADER_OP_LOAD_STATE | VIV_FE_LOAD_STATE_HEADER_COUNT (1)
+    | VIV_FE_LOAD_STATE_HEADER_OFFSET (reg >> VIV_FE_LOAD_STATE_HEADER_OFFSET__SHR);
+  *s->p++ = value;
+}
+
+/* Mesa's etna_stall: a semaphore and a stall, from -> to */
+static void
+stall (struct stream *s, u32 from, u32 to)
+{
+  st (s, VIVS_GL_SEMAPHORE_TOKEN, VIVS_GL_SEMAPHORE_TOKEN_FROM (from) | VIVS_GL_SEMAPHORE_TOKEN_TO (to));
+  *s->p++ = VIV_FE_STALL_HEADER_OP_STALL;
+  *s->p++ = VIV_FE_STALL_TOKEN_FROM (from) | VIV_FE_STALL_TOKEN_TO (to);
+}
+
+/* One RS copy, as Mesa's etna_compile_rs_state and etna_submit_rs_state
+   (the GC2000 has two pixel pipes) would program it: no downsampling,
+   no clear, no dithering, no in-place resolve, no TS. width a multiple
+   of 16 (checked by the caller: the RS scribbles otherwise). */
+struct rs
+{
+  u32 format, swap_rb;
+  u32 src, src_layout, src_stride, src_padded_h;	/* src_stride: Mesa's (unshifted) */
+  u32 dst, dst_stride;				/* linear */
+  u32 width, height;
+};
+
+static void
+rs_copy (struct etna_dev *gpu, struct stream *s, const struct rs *r)
+{
+  u32 tiled = r->src_layout & (F_TILED | F_SUPER);
+  u32 src1 = r->src;
+  if (r->src_layout & F_MULTI)
+    src1 = r->src + r->src_stride * r->src_padded_h / 2;
+  u32 window = VIVS_RS_WINDOW_SIZE_WIDTH (r->width) | VIVS_RS_WINDOW_SIZE_HEIGHT (r->height);
+  u32 offset1 = 0;
+  /* Mesa: dual-pipe mode when the height is a multiple of 8 */
+  if (gpu->identity.pixel_pipes > 1 && !(r->height & 7))
+    {
+      window = VIVS_RS_WINDOW_SIZE_WIDTH (r->width) | VIVS_RS_WINDOW_SIZE_HEIGHT (r->height / 2);
+      offset1 = VIVS_RS_PIPE_OFFSET_X (0) | VIVS_RS_PIPE_OFFSET_Y (r->height / 2);
+    }
+  st (s, VIVS_RS_CONFIG, VIVS_RS_CONFIG_SOURCE_FORMAT (r->format)
+      | (tiled ? VIVS_RS_CONFIG_SOURCE_TILED : 0)
+      | VIVS_RS_CONFIG_DEST_FORMAT (r->format)
+      | (r->swap_rb ? VIVS_RS_CONFIG_SWAP_RB : 0));
+  st (s, VIVS_RS_SOURCE_STRIDE, (tiled ? r->src_stride << 2 : r->src_stride)
+      | (r->src_layout & F_SUPER ? VIVS_RS_SOURCE_STRIDE_TILING : 0)
+      | (r->src_layout & F_MULTI ? VIVS_RS_SOURCE_STRIDE_MULTI : 0));
+  st (s, VIVS_RS_DEST_STRIDE, r->dst_stride);
+  /* (Mesa loads the second pipe's addresses only for a split surface,
+     having set them equal to the first's otherwise; they are loaded
+     here always, with those values) */
+  st (s, VIVS_RS_PIPE_SOURCE_ADDR (0), r->src);
+  st (s, VIVS_RS_PIPE_SOURCE_ADDR (1), src1);
+  st (s, VIVS_RS_PIPE_DEST_ADDR (0), r->dst);
+  st (s, VIVS_RS_PIPE_DEST_ADDR (1), r->dst);
+  st (s, VIVS_RS_PIPE_OFFSET (0), 0);
+  st (s, VIVS_RS_PIPE_OFFSET (1), offset1);
+  st (s, VIVS_RS_WINDOW_SIZE, window);
+  st (s, VIVS_RS_DITHER (0), 0xffffffff);
+  st (s, VIVS_RS_DITHER (1), 0xffffffff);
+  st (s, VIVS_RS_CLEAR_CONTROL, VIVS_RS_CLEAR_CONTROL_MODE_DISABLED);
+  st (s, VIVS_RS_FILL_VALUE (0), 0);
+  st (s, VIVS_RS_FILL_VALUE (1), 0);
+  st (s, VIVS_RS_FILL_VALUE (2), 0);
+  st (s, VIVS_RS_FILL_VALUE (3), 0);
+  st (s, VIVS_RS_EXTRA_CONFIG, 0);
+  st (s, VIVS_RS_KICKER, 0xbeebbeeb);
+}
+
+/* the most words one rs_copy takes */
+#define RS_WORDS (19 * 2)
+
+/* ---- the screen ---- */
+
+/* The screen's pages mapped for the GPU (again if it has moved). -> its
+   GPU address, or 0 if the GPU can't reach it. */
+static uint32_t
+map_screen (struct etna_dev *gpu, const struct etna_screen *scr)
+{
+  if (!scr->pa)
+    return 0;
+  uint64_t end = (uint64_t) scr->pa + (uint64_t) scr->stride * scr->height;
+  uint32_t first = scr->pa & ~(ETNA_PAGE - 1);
+  if (end > 0x100000000ull)
+    return 0;
+  uint64_t n = (end - first + ETNA_PAGE - 1) / ETNA_PAGE;
+  if (n > ETNA_SCREEN_MAX_PAGES
+      || GPU_MEM_START + (uint64_t) gpu->area_pages * ETNA_PAGE > ETNA_SCREEN_IOVA)
+    return 0;
+  if (first != gpu->screen_mapped_pa || n != gpu->screen_mapped_pages)
+    {
+      /* (an earlier present still writing the old screen finishes
+	 first, through the old mapping) */
+      if (gpu->last_present_seq)
+	{
+	  uint32_t t = plat_time_cs () + ETNA_HARD_TIMEOUT_CS + 100;
+	  struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
+	  etna_wait_fence (gpu, gpu->last_present_seq, &ts);
+	}
+      for (uint32_t i = 0; i < gpu->screen_mapped_pages; i++)
+	etnaviv_iommuv1_unmap (gpu, ETNA_SCREEN_IOVA + i * ETNA_PAGE);
+      for (uint32_t i = 0; i < n; i++)
+	etnaviv_iommuv1_map (gpu, ETNA_SCREEN_IOVA + i * ETNA_PAGE, first + i * ETNA_PAGE);
+      plat_barrier ();
+      gpu->mmu_flush_seq++;
+      gpu->screen_mapped_pa = first;
+      gpu->screen_mapped_pages = (uint32_t) n;
+      gpu->stats.screen_maps++;
+    }
+  return ETNA_SCREEN_IOVA + (scr->pa & (ETNA_PAGE - 1));
+}
+
+void
+etna_present_fini (struct etna_dev *gpu)
+{
+  for (uint32_t i = 0; i < gpu->screen_mapped_pages; i++)
+    etnaviv_iommuv1_unmap (gpu, ETNA_SCREEN_IOVA + i * ETNA_PAGE);
+  gpu->screen_mapped_pa = 0;
+  gpu->screen_mapped_pages = 0;
+  if (gpu->staging_bo)
+    etna_bo_put (gpu, gpu->staging_bo);
+  gpu->staging_bo = 0;
+}
+
+/* ---- the CPU's part ---- */
+
+/* a source pixel as 8-bit R, G, B */
+static inline void
+get_rgb (const uint8_t *p, const struct psrc *s, uint32_t *r, uint32_t *g, uint32_t *b)
+{
+  if (s->bpp == 4)
+    {
+      uint32_t v = (uint32_t) p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16;
+      *g = (v >> 8) & 0xff;
+      if (s->rgb)
+	*r = v & 0xff, *b = (v >> 16) & 0xff;
+      else
+	*b = v & 0xff, *r = (v >> 16) & 0xff;
+    }
+  else
+    {
+      /* RGB565: R in the top 5 bits; widened by repeating the top bits */
+      uint32_t v = (uint32_t) p[0] | (uint32_t) p[1] << 8;
+      uint32_t r5 = v >> 11, g6 = (v >> 5) & 63, b5 = v & 31;
+      *r = r5 << 3 | r5 >> 2;
+      *g = g6 << 2 | g6 >> 4;
+      *b = b5 << 3 | b5 >> 2;
+    }
+}
+
+static inline void
+put_rgb (uint8_t *p, const struct etna_screen *scr, uint32_t r, uint32_t g, uint32_t b)
+{
+  uint32_t lo = scr->rgb ? r : b, hi = scr->rgb ? b : r;
+  if (scr->bpp == 4)
+    {
+      p[0] = (uint8_t) lo;
+      p[1] = (uint8_t) g;
+      p[2] = (uint8_t) hi;
+      p[3] = 0xff;
+      return;
+    }
+  uint32_t v;
+  if (scr->is565)
+    v = lo >> 3 | (g >> 2) << 5 | (hi >> 3) << 11;
+  else
+    v = lo >> 3 | (g >> 3) << 5 | (hi >> 3) << 10 | 0x8000;
+  p[0] = (uint8_t) v;
+  p[1] = (uint8_t) (v >> 8);
+}
+
+static uint32_t
+cpu_copy (const struct etna_screen *scr, const struct psrc *s, const uint8_t *src,
+	  int32_t dx, int32_t dy, int32_t sx, int32_t sy, int32_t w, int32_t h)
+{
+  if (w <= 0 || h <= 0)
+    return 0;
+  /* the same pixels but for R and B, or the same exactly */
+  int same = s->bpp == scr->bpp && (s->bpp == 4 || (scr->is565 && s->rgb == scr->rgb));
+  for (int32_t y = 0; y < h; y++)
+    {
+      const uint8_t *sp = src + (size_t) (sy + y) * s->stride + ((size_t) sx << s->log2bpp);
+      uint8_t *dp = scr->cpu + (size_t) (dy + y) * scr->stride + (size_t) dx * scr->bpp;
+      if (same && s->bpp == 4)
+	{
+	  int swap = s->rgb != scr->rgb;
+	  for (int32_t x = 0; x < w; x++, sp += 4, dp += 4)
+	    {
+	      dp[0] = swap ? sp[2] : sp[0];
+	      dp[1] = sp[1];
+	      dp[2] = swap ? sp[0] : sp[2];
+	      dp[3] = 0xff;
+	    }
+	}
+      else if (same)
+	memcpy (dp, sp, (size_t) w * 2);
+      else
+	for (int32_t x = 0; x < w; x++, sp += s->bpp, dp += scr->bpp)
+	  {
+	    uint32_t r, g, b;
+	    get_rgb (sp, s, &r, &g, &b);
+	    put_rgb (dp, scr, r, g, b);
+	  }
+    }
+  return (uint32_t) w * (uint32_t) h;
+}
+
+/* ---- the request ---- */
+
+/* the source's format: bytes a pixel and its order, or 0 */
+static uint32_t
+format_bpp (uint32_t format, uint32_t *rgb)
+{
+  switch (format)
+    {
+    case DRM_FORMAT_ABGR8888:
+    case DRM_FORMAT_XBGR8888:
+      *rgb = 1;				/* bytes R, G, B, A */
+      return 4;
+    case DRM_FORMAT_ARGB8888:
+    case DRM_FORMAT_XRGB8888:
+      *rgb = 0;				/* bytes B, G, R, A */
+      return 4;
+    case DRM_FORMAT_RGB565:
+      *rgb = 0;				/* R in the top bits: B, G, R from the bottom */
+      return 2;
+    }
+  return 0;
+}
+
+static int
+check_source (struct etna_dev *gpu, int f, const struct etna_present_src *p, struct psrc *s)
+{
+  s->bpp = format_bpp (p->format, &s->rgb);
+  if (!s->bpp)
+    return -ETNA_EINVAL;
+  s->log2bpp = s->bpp == 4 ? 2 : 1;
+  if (p->layout & ~(F_TILED | F_SUPER | F_MULTI))
+    return -ETNA_EINVAL;
+  s->layout = p->layout;
+  if ((s->layout & F_MULTI) && !(s->layout & (F_TILED | F_SUPER)))
+    return -ETNA_EINVAL;		/* split, but not tiled */
+  if ((s->layout & F_MULTI) && gpu->identity.pixel_pipes < 2)
+    return -ETNA_EINVAL;
+  if (!p->handle)
+    {
+      s->bo = 0;
+      return 0;
+    }
+  s->bo = etna_lookup_bo (gpu, f, p->handle);
+  if (!s->bo)
+    return -ETNA_ENOENT;
+  uint64_t size = (uint64_t) gpu->bos[s->bo].npages * ETNA_PAGE;
+  s->width = p->width;
+  s->height = p->height;
+  s->src_stride = p->stride;
+  if (!s->width || !s->height || s->width > PRESENT_MAX_SIZE || s->height > PRESENT_MAX_SIZE)
+    return -ETNA_EINVAL;
+  if (!s->layout)
+    {
+      /* linear: pad 0, stride at least a row, the frame inside the BO */
+      if (p->padded_height || s->src_stride < s->width << s->log2bpp || s->src_stride > 0x3ffff)
+	return -ETNA_EINVAL;
+      if ((uint64_t) s->src_stride * (s->height - 1) + (s->width << s->log2bpp) > size)
+	return -ETNA_EINVAL;
+      s->stride = s->src_stride;
+      return 0;
+    }
+  /* tiled: the stride is Mesa's (bytes a row of pixels: padded width x
+     bytes a pixel) and pad is Mesa's padded height. The padding must be
+     Mesa's for that layout on a GC2000 (16 x 4 for tiled with the RS's
+     alignment, 64 x 64 for supertiled; split: twice the height), or
+     this isn't a layout known here. */
+  uint32_t aw = s->layout & F_SUPER ? 64 : 16;
+  uint32_t ah = (s->layout & F_SUPER ? 64 : 4) << (s->layout & F_MULTI ? 1 : 0);
+  s->padded_h = p->padded_height;
+  if (s->src_stride & (s->bpp - 1))
+    return -ETNA_EINVAL;
+  s->padded_w = s->src_stride >> s->log2bpp;
+  if (s->padded_w < s->width || (s->padded_w & (aw - 1)) || s->padded_w > PRESENT_MAX_SIZE
+      || s->padded_h < s->height || (s->padded_h & (ah - 1)) || s->padded_h > PRESENT_MAX_SIZE
+      || s->src_stride > 0xffff)
+    return -ETNA_EINVAL;
+  if ((uint64_t) s->src_stride * s->padded_h > size)
+    return -ETNA_EINVAL;
+  s->stride = s->src_stride;		/* the staging buffer's: the same */
+  return 0;
+}
+
+static int
+check_screen (struct etna_dev *gpu, struct etna_screen *scr)
+{
+  memset (scr, 0, sizeof *scr);
+  int ret = plat_present_screen (gpu, scr);
+  if (ret)
+    return ret;
+  if ((scr->bpp != 2 && scr->bpp != 4) || !scr->cpu || !scr->width || !scr->height
+      || scr->stride < scr->width * scr->bpp)
+    return -ETNA_EINVAL;
+  return 0;
+}
+
+int
+etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
+	      const struct etna_present_rect *rects, uint32_t n, uint32_t *fence)
+{
+  int ret = 0;
+  struct etna_screen scr;
+  struct psrc s;
+  uint32_t seq = 0;
+
+  gpu->stats.presents++;
+  *fence = 0;
+  if (n > ETNA_PRESENT_MAX_RECTS)
+    {
+      ret = -ETNA_EINVAL;
+      goto out;
+    }
+  if (n && !rects)
+    {
+      ret = -ETNA_EFAULT;
+      goto out;
+    }
+  ret = check_screen (gpu, &scr);
+  if (!ret)
+    ret = check_source (gpu, f, p, &s);
+  if (ret)
+    goto out;
+  if (!n || !s.bo)
+    {
+      /* a check: would a present be taken? (rects with no BO: there is
+	 nothing to copy) */
+      if (n)
+	ret = -ETNA_EINVAL;
+      else
+	gpu->stats.present_checks++;
+      goto out;
+    }
+
+  for (u32 i = 0; i < n; i++)
+    if (rects[i].width < 0 || rects[i].height < 0)
+      {
+	ret = -ETNA_EINVAL;
+	goto out;
+      }
+
+  /* Can the GPU write this screen from this source at all? Same depth;
+     32 bpp without alpha (R and B swapped if need be); 16 bpp 5:6:5 in
+     the source's order; the screen's rows and the source's on 16-pixel
+     boundaries, as Mesa only ever gives the RS. */
+  uint32_t block = 16u << s.log2bpp;	/* bytes in 16 pixels */
+  int gpu_ok = scr.bpp == s.bpp
+    && (s.bpp == 4 ? !scr.alpha : (scr.is565 && scr.rgb == s.rgb))
+    && !(scr.stride & (block - 1)) && !(scr.pa & (block - 1)) && !(s.stride & (block - 1));
+  uint32_t screen_iova = gpu_ok ? map_screen (gpu, &scr) : 0;
+  if (!screen_iova)
+    gpu_ok = 0;
+  u32 format = s.bpp == 4 ? RS_FORMAT_A8R8G8B8 : RS_FORMAT_R5G6B5;
+  u32 swap = s.bpp == 4 && scr.rgb != s.rgb;
+
+  /* a tiled source: resolved into the staging buffer first */
+  int staging = 0;
+  if (s.layout)
+    {
+      uint32_t need = s.src_stride * s.padded_h;
+      if (!gpu->staging_bo || gpu->bos[gpu->staging_bo].npages * ETNA_PAGE < need)
+	{
+	  if (gpu->staging_bo)
+	    etna_bo_put (gpu, gpu->staging_bo);	/* (jobs that use it hold it) */
+	  gpu->staging_bo = 0;
+	  ret = etna_bo_create (gpu, need, 0, &gpu->staging_bo);
+	  if (ret)
+	    {
+	      gpu->staging_bo = 0;
+	      goto out;
+	    }
+	}
+      staging = gpu->staging_bo;
+    }
+
+  /* the stream: the program's drawing flushed and finished, then the
+     resolve (if tiled), then a copy a rectangle */
+  struct stream st_ = { gpu->scratch, gpu->scratch };
+  struct stream *sm = &st_;
+  st (sm, VIVS_GL_FLUSH_CACHE, VIVS_GL_FLUSH_CACHE_COLOR | VIVS_GL_FLUSH_CACHE_DEPTH);
+  stall (sm, SYNC_RECIPIENT_RA, SYNC_RECIPIENT_PE);
+  st (sm, VIVS_TS_MEM_CONFIG, 0);
+  int njobs = 0;
+  if (staging)
+    {
+      struct rs r = {
+	.format = format, .swap_rb = 0,
+	.src = etna_bo_iova (gpu, s.bo), .src_layout = s.layout,
+	.src_stride = s.src_stride, .src_padded_h = s.padded_h,
+	.dst = etna_bo_iova (gpu, staging), .dst_stride = s.stride,
+	.width = s.padded_w, .height = s.padded_h,
+      };
+      rs_copy (gpu, sm, &r);
+      /* (the copies below read what this wrote) */
+      stall (sm, SYNC_RECIPIENT_FE, SYNC_RECIPIENT_PE);
+      gpu->stats.present_resolves++;
+      njobs++;
+    }
+  uint32_t src_iova = staging ? etna_bo_iova (gpu, staging) : etna_bo_iova (gpu, s.bo);
+  int cpu_part = 0;
+  for (u32 i = 0; i < n; i++)
+    {
+      struct prect c;
+      if (!clip (&rects[i], scr.width, scr.height, s.width, s.height, &c))
+	continue;
+      gpu->stats.present_rects++;
+      int32_t x0 = (int32_t) ALIGN ((u32) c.sx, 16), x1 = (int32_t) ALIGN_DOWN ((u32) (c.sx + c.w), 16);
+      int32_t y0 = (int32_t) ALIGN ((u32) c.sy, 4), y1 = (int32_t) ALIGN_DOWN ((u32) (c.sy + c.h), 4);
+      if (gpu_ok && !((u32) (c.dx - c.sx) & 15) && !((u32) (c.dy - c.sy) & 3) && x1 > x0 && y1 > y0)
+	{
+	  struct rs r = {
+	    .format = format, .swap_rb = swap,
+	    .src = src_iova + (u32) y0 * s.stride + ((u32) x0 << s.log2bpp), .src_layout = 0,
+	    .src_stride = s.stride,
+	    .dst = screen_iova + (u32) (c.dy + y0 - c.sy) * scr.stride + ((u32) (c.dx + x0 - c.sx) << s.log2bpp),
+	    .dst_stride = scr.stride,
+	    .width = (u32) (x1 - x0), .height = (u32) (y1 - y0),
+	  };
+	  rs_copy (gpu, sm, &r);
+	  gpu->stats.present_gpu_rects++;
+	  njobs++;
+	  if (x0 != c.sx || x1 != c.sx + c.w || y0 != c.sy || y1 != c.sy + c.h)
+	    cpu_part = 1;
+	}
+      else
+	cpu_part = 1;
+    }
+  if (njobs)
+    {
+      /* (the job's end waits for the copies to be done) */
+      stall (sm, SYNC_RECIPIENT_FE, SYNC_RECIPIENT_PE);
+      int bos[2] = { s.bo, staging };
+      ret = etna_submit_kernel (gpu, f, sm->start, (u32) (sm->p - sm->start), bos,
+				staging ? 2 : 1, staging ? 2u : 0u, &seq);
+      if (ret)
+	goto out;
+      gpu->last_present_seq = seq;
+    }
+
+  if (cpu_part)
+    {
+      /* after the GPU: this job, or the program's last that wrote the
+	 source */
+      uint32_t wait = seq ? seq : gpu->bos[s.bo].last_write_seq;
+      uint32_t t = plat_time_cs () + ETNA_HARD_TIMEOUT_CS + 100;
+      struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
+      if (etna_wait_fence (gpu, wait, 0))
+	{
+	  gpu->stats.present_waits++;
+	  ret = etna_wait_fence (gpu, wait, &ts);
+	  if (ret)
+	    goto out;
+	}
+      const uint8_t *src = etna_bo_cpu (gpu, staging ? staging : s.bo);
+      for (u32 i = 0; i < n; i++)
+	{
+	  struct prect c;
+	  if (!clip (&rects[i], scr.width, scr.height, s.width, s.height, &c))
+	    continue;
+	  int32_t x0 = (int32_t) ALIGN ((u32) c.sx, 16), x1 = (int32_t) ALIGN_DOWN ((u32) (c.sx + c.w), 16);
+	  int32_t y0 = (int32_t) ALIGN ((u32) c.sy, 4), y1 = (int32_t) ALIGN_DOWN ((u32) (c.sy + c.h), 4);
+	  int32_t ox = c.dx - c.sx, oy = c.dy - c.sy;
+	  uint32_t n = 0;
+	  if (gpu_ok && !((u32) ox & 15) && !((u32) oy & 3) && x1 > x0 && y1 > y0)
+	    {
+	      /* the edges round what the GPU copied */
+	      n += cpu_copy (&scr, &s, src, c.dx, c.dy, c.sx, c.sy, c.w, y0 - c.sy);
+	      n += cpu_copy (&scr, &s, src, c.dx, y1 + oy, c.sx, y1, c.w, c.sy + c.h - y1);
+	      n += cpu_copy (&scr, &s, src, c.dx, y0 + oy, c.sx, y0, x0 - c.sx, y1 - y0);
+	      n += cpu_copy (&scr, &s, src, x1 + ox, y0 + oy, x1, y0, c.sx + c.w - x1, y1 - y0);
+	    }
+	  else
+	    n += cpu_copy (&scr, &s, src, c.dx, c.dy, c.sx, c.sy, c.w, c.h);
+	  gpu->stats.present_cpu_pixels += n;
+	}
+      plat_barrier ();
+    }
+  *fence = seq;
+
+out:
+  if (ret)
+    gpu->stats.present_refused++;
+  return ret;
+}
+
+/* The request: V3DRender's DRM_IOCTL_RISCOS_PRESENT ('R' 4, drm_riscos.h),
+   its flags turned into the neutral description. V3D's layouts (UIF),
+   SCALE and LINEAR, and anything unknown: -EINVAL; VSYNC: -EOPNOTSUPP;
+   no sync objects here, so in_sync must be 0, and out_sync is the
+   etnaviv fence (written back only for an _IOC_READ request). */
+_Static_assert (sizeof (struct etna_present_rect) == sizeof (struct drm_riscos_present_rect)
+		&& offsetof (struct etna_present_rect, src_y) == offsetof (struct drm_riscos_present_rect, src_y),
+		"the request's rectangles are the driver's");
+
+int
+etna_present_ioctl (struct etna_dev *gpu, int f, struct drm_riscos_present *p)
+{
+  const u32 layouts = DRM_RISCOS_PRESENT_SRC_TILED_4X4 | DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64
+    | DRM_RISCOS_PRESENT_SRC_MULTI_PIPE;
+  int ret = 0;
+  p->out_sync = 0;
+  if (p->flags & DRM_RISCOS_PRESENT_VSYNC)
+    ret = -ETNA_EOPNOTSUPP;
+  else if ((p->flags & ~layouts) || p->in_sync)
+    ret = -ETNA_EINVAL;
+  if (ret)
+    {
+      gpu->stats.presents++;
+      gpu->stats.present_refused++;
+      return ret;
+    }
+  struct etna_present_src src = {
+    .handle = p->handle, .format = p->format,
+    .width = p->width, .height = p->height, .stride = p->uif_height_or_stride,
+    .layout = (p->flags & DRM_RISCOS_PRESENT_SRC_TILED_4X4 ? ETNA_LAYOUT_TILED_4X4 : 0)
+      | (p->flags & DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64 ? ETNA_LAYOUT_SUPERTILED_64X64 : 0)
+      | (p->flags & DRM_RISCOS_PRESENT_SRC_MULTI_PIPE ? ETNA_LAYOUT_MULTI_PIPE : 0),
+    .padded_height = p->pad,
+  };
+  return etna_present (gpu, f, &src, uptr (p->rects), p->rect_count, &p->out_sync);
+}
+
+/* RISC3D's proposed GPU-agnostic present (driver reason 9; include/
+   risc3d/r3d_present.h, proposed for RISC3D 0.16). Only the fields the
+   block's size covers are read. Mesa's padded height isn't in the block:
+   for the split layouts it is pitch2 x 2 / pitch (pitch2 is the second
+   half's offset, Mesa's stride x padded height / 2); otherwise Mesa's
+   padding of the height for that layout (4 tiled, 64 supertiled), as
+   Mesa makes a level 0. The fence goes back at offset 60 (EtnaRender's
+   proposal for the reserved word) when the block has it. */
+int
+etna_present_r3d (struct etna_dev *gpu, int f, struct r3d_present *p, uint32_t *fence)
+{
+  struct r3d_present b;
+  uint32_t size = p->size;
+  int ret = 0;
+  *fence = 0;
+  memset (&b, 0, sizeof b);
+  if (size < 4)
+    ret = -ETNA_EINVAL;
+  else
+    memcpy (&b, p, size < sizeof b ? size : sizeof b);
+  struct etna_present_src src = {
+    .handle = b.handle, .format = b.format, .width = b.width, .height = b.height, .stride = b.pitch,
+  };
+  if (!ret && (b.flags & R3D_PRESENT_VSYNC))
+    ret = -ETNA_EOPNOTSUPP;
+  else if (!ret && (b.flags || b.in_sync || b.out_sync))
+    ret = -ETNA_EINVAL;		/* SCALE, BILINEAR, unknown; no sync objects here */
+  if (!ret)
+    switch (b.layout)
+      {
+      case R3D_LAYOUT_LINEAR:
+	break;
+      case R3D_LAYOUT_VIV_TILED:
+	src.layout = ETNA_LAYOUT_TILED_4X4;
+	src.padded_height = ALIGN (b.height, 4);
+	break;
+      case R3D_LAYOUT_VIV_SUPERTILED:
+	src.layout = ETNA_LAYOUT_SUPERTILED_64X64;
+	src.padded_height = ALIGN (b.height, 64);
+	break;
+      case R3D_LAYOUT_VIV_SPLIT_TILED:
+      case R3D_LAYOUT_VIV_SPLIT_SUPERTILED:
+	src.layout = ETNA_LAYOUT_MULTI_PIPE
+	  | (b.layout == R3D_LAYOUT_VIV_SPLIT_TILED ? ETNA_LAYOUT_TILED_4X4 : ETNA_LAYOUT_SUPERTILED_64X64);
+	{
+	  /* padded height = pitch2 x 2 / pitch, without dividing: the
+	     padded height is at most PRESENT_MAX_SIZE, so count up */
+	  uint32_t ph = 0;
+	  uint64_t half = 0;
+	  while (b.pitch && half < b.pitch2 && ph < PRESENT_MAX_SIZE * 2)
+	    half += b.pitch, ph++;
+	  if (!b.pitch2 || half != b.pitch2)
+	    ret = -ETNA_EINVAL;	/* 0, or not a whole number of rows */
+	  src.padded_height = ph * 2;
+	}
+	break;
+      default:
+	ret = -ETNA_EINVAL;		/* V3D's UIF, VC4's, anything else */
+      }
+  if (ret)
+    {
+      gpu->stats.presents++;
+      gpu->stats.present_refused++;
+      return ret;
+    }
+  ret = etna_present (gpu, f, &src, uptr (b.rects), b.rect_count, fence);
+  if (!ret && size >= 64)
+    p->fence = *fence;
+  return ret;
+}

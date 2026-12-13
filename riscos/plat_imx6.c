@@ -115,6 +115,7 @@ struct imx6
 static struct imx6 imx6;
 struct imx6_power imx6_power_at_load;
 int imx6_keep_clocks, imx6_clocks_changed, imx6_domain_in_use;
+static uint32_t free_cursor;		/* (0.05) physical address just past the last free run */
 
 ERROR_BLOCK (err_powerup, 0x81D387, "The i.MX6's power controller didn't finish powering the GPU up");
 ERROR_BLOCK (err_contig, 0x81D388, "There isn't enough contiguous memory for the GPU's page table and command memory");
@@ -183,6 +184,17 @@ imx6_name_matches (const char *name)
   return name && (has (name, "mx6") || has (name, "i.mx") || has (name, "wandboard"));
 }
 
+/* (0.05) R-Comp's i.MX6 ROM (the ARMX6, RISC OS 5.31, 21 Jul 2024) gives
+   no platform name at all: OS_ReadSysInfo 9,7 returns 0. Its i.MX6 video
+   driver module, IMXVideo, is the next best sign, and asking for a
+   module by name touches no hardware. */
+int
+imx6_has_imxvideo (void)
+{
+  regs r = {{ 18, (unsigned) "IMXVideo" }};
+  return !swix_regs (OS_Module, &r);
+}
+
 static oserror *
 map (uint32_t pa, uint32_t bytes, volatile uint32_t **where)
 {
@@ -196,6 +208,7 @@ map (uint32_t pa, uint32_t bytes, volatile uint32_t **where)
 oserror *
 imx6_map (void)
 {
+  free_cursor = 0;
   oserror *e = map (ANATOP_BASE, 0x1000, &imx6.anatop);
   if (!e)
     e = map (CCM_BASE, 0x1000, &imx6.ccm);
@@ -553,12 +566,24 @@ plat_page_pa (struct etna_dev *gpu, uint32_t page)
    is in the free pool: OS_DynamicArea 25 (PMP_GetPages), by physical
    page, on the free pool's area 6, answers PMP index -1 for a page
    that isn't the pool's. After a run with a page in use, the question
-   is asked again from just past that page (RISC OS 5.29 on). Where
-   these calls aren't there, or no free run turns up in 64 tries, the
-   first recommendation is used, as before. */
+   is asked again from past that page (RISC OS 5.29 on). Where these
+   calls aren't there, or no free run turns up in 64 tries, the first
+   recommendation is used, as before.
+
+   (0.05) On the ARMX6 the first recommendation is low in memory, where
+   nearly every page is in use, and 0.04 asked again from one page past
+   each page in use: 64 tries moved it a few hundred KB, and no free run
+   was found (both runs took pages in use). Now each try skips further
+   past the page in use than the last, 64 KB doubling to 64 MB, so the
+   search gets out of a busy region in a few tries; and a free run, once
+   found, is where the next claim's search starts (V3DRender 0.51: from
+   the last free run). */
 #define FREE_POOL_AREA	6
 #define FREE_TRIES	64
 #define NO_PAGE		0xFFFFFFFFu
+#define SKIP_FIRST	0x10000u		/* 64 KB */
+#define SKIP_MOST	0x4000000u		/* 64 MB */
+
 
 uint32_t imx6_runs_free, imx6_runs_moved, imx6_free_skips;
 
@@ -611,32 +636,39 @@ find_run (uint32_t n)
   regs r = {{ 12, n << 12, 12, 0 }};
   if (swix_regs (OS_Memory, &r) || r.r[3] == NO_PAGE)
     return NO_PAGE;
-  uint32_t first = r.r[3], bad;
+  uint32_t first = r.r[3], bad, got = NO_PAGE;
   if (run_free (first, n, &bad))
+    got = first;
+  uint32_t from = free_cursor, skip = SKIP_FIRST;
+  for (int tries = 0; got == NO_PAGE && tries < FREE_TRIES && bad != NO_PAGE; tries++)
     {
-      imx6_runs_free++;
-      return first;
-    }
-  for (int tries = 0; tries < FREE_TRIES && bad != NO_PAGE; tries++)
-    {
-      uint32_t from = page_pa (bad);
-      if (!from || from > 0xFFFFE000u)
-	break;
-      from += 4096;
+      if (!from)
+	{
+	  uint32_t pa = page_pa (bad);
+	  if (!pa || pa > 0xFFFFFFFFu - 4096 - skip)
+	    break;
+	  from = pa + 4096 + skip;
+	  skip = skip < SKIP_MOST ? skip * 2 : SKIP_MOST;
+	}
       /* (the same question from an address up, and below 4 GB: all the
 	 GPU's page table entries and registers can hold) */
       regs q = {{ 12u | 1u << 9, n << 12, 12, 0, from, 0, 0xFFFFFFFFu, 0 }};
+      from = 0;
       if (swix_regs (OS_Memory, &q) || q.r[3] == NO_PAGE)
 	break;
       imx6_free_skips++;
       if (run_free (q.r[3], n, &bad))
-	{
-	  imx6_runs_free++;
-	  return q.r[3];
-	}
+	got = q.r[3];
     }
-  imx6_runs_moved++;
-  return first;
+  if (got == NO_PAGE)
+    {
+      imx6_runs_moved++;
+      return first;
+    }
+  imx6_runs_free++;
+  uint32_t pa = page_pa (got);
+  free_cursor = pa ? pa + (n << 12) : 0;
+  return got;
 }
 
 /* a PMP of pages + extra pages, the first "pages" of them physically
@@ -796,4 +828,85 @@ plat_log (struct etna_dev *gpu, const char *msg, uint32_t value)
   struct imx6_log *l = &imx6_log[imx6_log_next++ % IMX6_LOG];
   l->msg = msg;
   l->value = value;
+}
+
+/* ---- (0.06) the screen, for DRM_IOCTL_RISCOS_PRESENT ---- */
+
+#define OS_ReadVduVariables	0x31
+#define MODEFLAGS_NONGRAPHICS	(1u << 0)
+#define MODEFLAGS_TELETEXT	(1u << 2)
+#define MODEFLAGS_565		(1u << 7)	/* 16 bpp: 5:6:5 (else 1:5:5:5) */
+#define MODEFLAGS_FORMAT	(3u << 12)	/* the data format: 0 RGB */
+#define MODEFLAGS_RGB		(1u << 14)	/* R in the high bits (TRGB) */
+#define MODEFLAGS_ALPHA		(1u << 15)	/* the top byte (bit) is alpha */
+#define DA_FLAG_NOT_CACHEABLE	(1u << 5)
+
+/* the screen's physical address, found again only when it moves */
+static const uint8_t *screen_at;
+static uint32_t screen_bytes, screen_pa;
+uint32_t imx6_screen_pa_looks;		/* how often (for *EtnaRender) */
+
+/* As V3DRender reads it, on each present: the mode now (VDU variables),
+   where the VDU writes now (ScreenStart, so the bank OS_Byte 112 chose),
+   whether the CPU caches the screen (dynamic area 2's flags), and the
+   physical address, if the screen is one physically contiguous run (else
+   0: the CPU copies everything). */
+int
+plat_present_screen (struct etna_dev *gpu, struct etna_screen *scr)
+{
+  (void) gpu;
+  int in[8];
+  unsigned out[8];
+  in[0] = 0;				/* ModeFlags */
+  in[1] = 3;				/* NColour */
+  in[2] = 6;				/* LineLength */
+  in[3] = 9;				/* Log2BPP */
+  in[4] = 11;				/* XWindLimit */
+  in[5] = 12;				/* YWindLimit */
+  in[6] = 148;				/* ScreenStart */
+  in[7] = -1;
+  regs r = {{ (unsigned) in, (unsigned) out }};
+  if (swix_regs (OS_ReadVduVariables, &r))
+    return -ETNA_EINVAL;
+  uint32_t flags = out[0], ncolour = out[1];
+  if (flags & (MODEFLAGS_NONGRAPHICS | MODEFLAGS_TELETEXT | MODEFLAGS_FORMAT))
+    return -ETNA_EINVAL;
+  if (out[3] == 5)
+    scr->bpp = 4;
+  else if (out[3] == 4 && ncolour != 4095)
+    {
+      scr->bpp = 2;
+      scr->is565 = (flags & MODEFLAGS_565) != 0;
+    }
+  else
+    return -ETNA_EINVAL;		/* 4K colours, 8 bpp and below, 24 bpp packed */
+  scr->rgb = !(flags & MODEFLAGS_RGB);
+  scr->alpha = (flags & MODEFLAGS_ALPHA) != 0;
+  scr->width = out[4] + 1;
+  scr->height = out[5] + 1;
+  scr->stride = out[2];
+  scr->cpu = (uint8_t *) out[6];
+  if (!scr->cpu || scr->width > 16384 || scr->height > 16384)
+    return -ETNA_EINVAL;
+
+  /* the GPU's writes would be lost behind the CPU's cache */
+  regs d = {{ 2, 2 }};
+  if (!swix_regs (OS_DynamicArea, &d) && !(d.r[4] & DA_FLAG_NOT_CACHEABLE))
+    return -ETNA_EBUSY;
+
+  uint32_t bytes = scr->stride * scr->height;
+  if (scr->cpu != screen_at || bytes != screen_bytes)
+    {
+      imx6_screen_pa_looks++;
+      uint32_t pa = pa_of (scr->cpu);
+      uintptr_t first = (uintptr_t) scr->cpu & ~(uintptr_t) (ETNA_PAGE - 1);
+      for (uintptr_t va = first + ETNA_PAGE; pa && va < (uintptr_t) scr->cpu + bytes; va += ETNA_PAGE)
+	if (pa_of ((const void *) va) != (pa & ~(ETNA_PAGE - 1)) + (va - first))
+	  pa = 0;			/* not one run: the CPU copies */
+      screen_at = scr->cpu;
+      screen_bytes = bytes;
+      screen_pa = pa;
+    }
+  scr->pa = screen_pa;
+  return 0;
 }

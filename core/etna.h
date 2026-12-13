@@ -45,6 +45,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "drm/drm.h"
+#include "drm/drm_riscos.h"
 #include "drm/etnaviv_drm.h"
 
 void *memset (void *d, int c, size_t n);
@@ -197,7 +198,35 @@ struct etna_stats
   uint32_t polled_events;
   uint32_t busy_cs;			/* time with a job on the GPU, centiseconds (an estimate) */
   uint32_t pad2;
+  /* 0.06: presents (DRM_IOCTL_RISCOS_PRESENT) */
+  uint32_t presents;			/* taken (checks included) */
+  uint32_t present_checks;		/* rect_count 0 */
+  uint32_t present_refused;		/* answered with an error */
+  uint32_t present_rects;		/* rectangles left after clipping */
+  uint32_t present_gpu_rects;		/* of which the GPU copied (part of) */
+  uint32_t present_cpu_pixels;		/* pixels the CPU copied (edges, other formats) */
+  uint32_t present_resolves;		/* tiled sources resolved into the staging buffer */
+  uint32_t present_waits;		/* presents that waited for the GPU before the CPU's part */
+  uint32_t screen_maps;			/* times the screen was mapped for the GPU */
+  uint32_t pad3;
 };
+
+/* (0.06) The screen, as the platform finds it on each present. */
+struct etna_screen
+{
+  uint8_t *cpu;				/* the top left pixel, a CPU address */
+  uint32_t pa;				/* its physical address; 0: the GPU can't reach it */
+  uint32_t stride;			/* bytes a row */
+  uint32_t width, height;		/* pixels */
+  uint32_t bpp;				/* bytes a pixel: 2 or 4 */
+  uint8_t rgb;				/* R, G, B from the low bits up (RISC OS's TBGR); 0: B, G, R (TRGB) */
+  uint8_t is565;			/* 16 bpp: 5:6:5 (else 1:5:5:5) */
+  uint8_t alpha;			/* the top byte (bit) is alpha */
+  uint8_t pad;
+};
+#define ETNA_SCREEN_IOVA 0xF0000000u	/* where the screen is mapped for the GPU (256 MB) */
+#define ETNA_SCREEN_MAX_PAGES (0x10000000u / ETNA_PAGE)
+#define ETNA_PRESENT_MAX_RECTS 256
 
 struct etna_dev
 {
@@ -240,6 +269,7 @@ struct etna_dev
   volatile int fault;			/* the handler saw an MMU exception */
   uint32_t watch_seq, watch_cs, watch_first_cs;	/* the hang watch */
   int no_poll;				/* don't look at the interrupt register in the service routine */
+  int hang_next;			/* (0.05) file + 1 whose next job is made to loop: the kit's hang test */
   uint32_t busy_last_cs;		/* when the service routine last looked */
   int busy_file;			/* whose job was on the GPU then (-1: none; -2: no look yet) */
   int reset_asked;
@@ -254,6 +284,12 @@ struct etna_dev
   uint32_t pages_used;
   struct etna_file files[ETNA_MAX_FILES];
   struct etna_stats stats;
+
+  /* (0.06) presents (the screen comes from plat_present_screen) */
+  uint32_t screen_mapped_pa;		/* the pages mapped at ETNA_SCREEN_IOVA (0: none) */
+  uint32_t screen_mapped_pages;
+  int staging_bo;			/* a tiled source's frame, untiled (0: none) */
+  uint32_t last_present_seq;		/* the last present's job */
 };
 
 /* Errors are Linux's errno values, negated. */
@@ -334,8 +370,45 @@ void etna_service (struct etna_dev *gpu);	/* interrupts on, not in an interrupt 
 int etna_wait_fence (struct etna_dev *gpu, uint32_t seq,
 		     const struct drm_etnaviv_timespec *timeout);
 int etna_idle (struct etna_dev *gpu);		/* no job on the GPU */
+/* (0.06) a stream the driver built, as a job of the file's, after its
+   earlier ones. bos: the BOs it uses (each held until it ends; writes:
+   a bit each, those it writes). -> *seq, its fence. */
+int etna_submit_kernel (struct etna_dev *gpu, int file, const u32 *stream, u32 words,
+			const int *bos, u32 nbos, u32 writes, uint32_t *seq);
 void etna_pump (struct etna_dev *gpu);		/* interrupts off */
 void etna_cancel_all (struct etna_dev *gpu);	/* every job ended, the GPU reset */
+
+/* etna_present.c (0.06): a frame copied to the screen. etna_present is
+   the driver's own, described without any request's structure, so that
+   RISC3D can pass its own GPU-agnostic call to it later (no reason
+   number for that yet); today DRM_IOCTL_RISCOS_PRESENT, V3DRender's
+   'R' 4, calls it through etna_present_ioctl. */
+#define ETNA_LAYOUT_TILED_4X4 1u		/* 4x4-pixel tiles in rows (Mesa's ETNA_LAYOUT_BIT_TILE) */
+#define ETNA_LAYOUT_SUPERTILED_64X64 2u	/* 64x64 supertiles (..._BIT_SUPER) */
+#define ETNA_LAYOUT_MULTI_PIPE 4u	/* split between two pixel pipes (..._BIT_MULTI) */
+struct etna_present_src
+{
+  uint32_t handle;			/* the file's BO; 0: a check of the screen only */
+  uint32_t format;			/* DRM_FORMAT_* (drm_riscos.h) */
+  uint32_t width, height;		/* pixels */
+  uint32_t stride;			/* bytes a row of pixels (tiled: Mesa's level stride) */
+  uint32_t layout;			/* ETNA_LAYOUT_*, 0: raster */
+  uint32_t padded_height;		/* tiled: Mesa's padded height; raster: 0 */
+};
+struct etna_present_rect { int32_t dst_x, dst_y, width, height, src_x, src_y; };
+/* rects: n of them (0: only a check that a present would be taken), in
+   screen pixels, clipped to the screen and the source. -> *fence: the
+   GPU's part's etnaviv fence, 0 if none (the CPU's part, if any, is
+   done on return). 0 or -errno. */
+int etna_present (struct etna_dev *gpu, int file, const struct etna_present_src *src,
+		  const struct etna_present_rect *rects, uint32_t n, uint32_t *fence);
+int etna_present_ioctl (struct etna_dev *gpu, int file, struct drm_riscos_present *p);
+/* (0.06) RISC3D's proposed present (driver reason 9: include/risc3d/
+   r3d_present.h): the block's first size bytes (4 to 64) at p. Writes
+   the fence (offset 60) if size covers it; -> *fence too. */
+struct r3d_present;
+int etna_present_r3d (struct etna_dev *gpu, int file, struct r3d_present *p, uint32_t *fence);
+void etna_present_fini (struct etna_dev *gpu);
 
 /* etna_ioctl.c */
 int etna_ioctl (struct etna_dev *gpu, int file, uint32_t request, void *arg);

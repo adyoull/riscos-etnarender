@@ -174,6 +174,7 @@ union etna_args
   struct drm_version version;
   struct drm_gem_close gem_close;
   struct drm_get_cap get_cap;
+  struct drm_riscos_present present;
 };
 
 /* A request, as Linux's drm_ioctl takes it: the number carries the
@@ -226,6 +227,12 @@ etna_ioctl (struct etna_dev *gpu, int f, uint32_t request, void *arg)
       case 0x09: ret = gem_close (gpu, f, &a.gem_close); break;
       case 0x0c: a.get_cap.value = 0; ret = 0; break;	/* no PRIME, no sync objects */
       }
+  /* (0.06) V3DRender's present, its number and structure: 56 bytes, or
+     the 48 before SCALE; written (with _IOC_READ too, out_sync comes
+     back: see etna_present.c) */
+  else if (type == DRM_RISCOS_IOCTL_BASE && nr == 0x04)
+    ret = (dir & _IOC_WRITE) && (usize == 48 || usize == sizeof (struct drm_riscos_present))
+      ? etna_present_ioctl (gpu, f, &a.present) : -ETNA_EINVAL;
 
   if (ret == 0 && (dir & _IOC_READ) && usize)
     memcpy (arg, &a, usize);
@@ -268,5 +275,6 @@ etna_fini (struct etna_dev *gpu)
   plat_irq_restore (s);
   for (int f = 0; f < ETNA_MAX_FILES; f++)
     etna_close (gpu, f);
+  etna_present_fini (gpu);
   etna_bo_fini (gpu);
 }

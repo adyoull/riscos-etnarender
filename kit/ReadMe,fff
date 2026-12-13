@@ -1,23 +1,22 @@
-EtnaRender test kit 4 (EtnaRender 0.04, 6 December 2026)
-========================================================
+EtnaRender test kit 6 (EtnaRender 0.06, 13 December 2026)
+=========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
 (ARMX6, Wandboard): a Vivante GC2000 on the Quad and Dual, a GC880 on
 the DualLite and Solo. It is for RISC OS 5, and works with RISC3D.
 
-THIS VERSION HAS NEVER RUN ON A REAL i.MX6. It was written from Linux's
-driver for the same chip and tested against a simulation of the chip.
-This kit is the first run on hardware. Kit 3 was faulty: its Check,
-CheckForce and HangTest files were empty, so double-clicking them did
-nothing at all. If that is what you saw, this is why; use this kit. It
-may hang the computer: save your work first, and don't run it with
-anything open that matters.
+Kit 4 ran on an R-Comp ARMX6 on 13 December 2026 and every test passed.
+This version mends what that run found: the ARMX6 has no machine name
+(the driver now knows it by its IMXVideo module), memory was found in
+a slow way, and HangTest's way of stopping the processor didn't stop
+it. It may still hang the computer: save your work first, and don't
+run it with anything open that matters.
 
 It needs two modules that programs built with GCC use: SharedUnixLibrary
-and ARMEABISupport, in !System's Modules. Any machine that has run a
-recent GCC-built program has them; if Check says one is missing,
-install "SharedLibs" (and "ARMEABISupport") with PackMan and run Check
-again.
+1.16 or later and ARMEABISupport, in !System's Modules. The ARMX6 it
+was first run on had neither (SharedUnixLibrary 1.12 only); if Check
+says one is missing, install "SharedLibs" and "ARMEABISupport" with
+PackMan (or merge them into !System) and run Check again.
 
 On an ARMX6 or mini.m with R-Comp's graphics acceleration
 -------------------------------------------------------
@@ -40,9 +39,9 @@ If Check stops with an error box, note the error's words, and send
 Results and Log too (they will have at least the machine's name).
 
 - "EtnaRender needs an i.MX6 computer": the driver goes by the name
-  RISC OS gives the machine, and didn't know this one. Double-click
-  CheckForce instead, and send Results: the name will go into the next
-  version.
+  RISC OS gives the machine, or, with no name (as on the ARMX6), by
+  R-Comp's IMXVideo module being loaded, and found neither. Double-click
+  CheckForce instead, and send Results.
 - Anything else: please send the words.
 
 If the computer hangs, restart it and send Log: the driver writes each
@@ -50,8 +49,9 @@ step there before it takes it, so the last line is where it stopped.
 Results may have lines up to then too.
 
 If Check says every test passed, double-click HangTest too. It makes
-the graphics processor stop on purpose and checks that the driver gets
-it going again. Send Results again afterwards.
+the graphics processor go round the same command for ever, on purpose,
+and checks that the driver notices within a second or two, resets it
+and carries on. Send Results again afterwards.
 
 What Check tests
 ----------------
@@ -85,7 +85,7 @@ Other ways to load it, if asked to try them
   KeepClocks   leave the processor's clock settings as RISC OS had them
                (the driver otherwise sets them as Linux does)
   NoWFI        don't put the ARM to sleep while waiting
-  Force        don't go by the machine's name (CheckForce does this)
+  Force        don't go by the machine's name or IMXVideo (CheckForce does this)
 For example: *RMLoad <this folder>.EtnaRender NoIRQ KeepClocks
 
 Commands

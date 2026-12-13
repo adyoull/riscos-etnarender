@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p out/obj
-CORE="core/etna_hw.c core/etna_buffer.c core/etna_mmu.c core/etna_cmd.c core/etna_gem.c core/etna_submit.c core/etna_ioctl.c"
+CORE="core/etna_hw.c core/etna_buffer.c core/etna_mmu.c core/etna_cmd.c core/etna_gem.c core/etna_submit.c core/etna_ioctl.c core/etna_present.c"
 INC="-Iinclude -Icore"
 HOSTC="gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined $INC"
 
@@ -33,7 +33,20 @@ $HOSTC -Itest/host -Ikit/src -o out/checkhost kit/src/etnacheck.c test/host/chec
 out/checkhost > out/obj/checkhost.txt || { cat out/obj/checkhost.txt; exit 1; }
 tail -1 out/obj/checkhost.txt
 out/checkhost hang > out/obj/checkhost-hang.txt || { cat out/obj/checkhost-hang.txt; exit 1; }
+grep -q "makes the first job loop for ever" out/obj/checkhost-hang.txt \
+  && grep -q "passed: one timeout, one reset" out/obj/checkhost-hang.txt \
+  || { cat out/obj/checkhost-hang.txt; echo "the hang test didn't use the looping job"; exit 1; }
 tail -1 out/obj/checkhost-hang.txt
+# (0.05) the hang test against an older EtnaRender (no Debug 3): the
+# STALL, which the simulated GPU hangs on, and which the real GC2000
+# goes past (SIM_STALLPASSES): no failure either way
+SIM_OLDMODULE=1 out/checkhost hang > out/obj/checkhost-hang-old.txt \
+  && grep -q "passed: one timeout, one reset" out/obj/checkhost-hang-old.txt \
+  || { cat out/obj/checkhost-hang-old.txt; echo "the hang test with an older module: not as expected"; exit 1; }
+SIM_OLDMODULE=1 SIM_STALLPASSES=1 out/checkhost hang > out/obj/checkhost-hang-old2.txt \
+  && grep -q "the STALL didn't hang the GPU" out/obj/checkhost-hang-old2.txt \
+  || { cat out/obj/checkhost-hang-old2.txt; echo "the hang test, STALL not hanging: not as expected"; exit 1; }
+echo "EtnaCheck hang with an older module: as expected (STALL hangs: reset; STALL passes: said so)"
 # ... and with the GPU's interrupt never arriving: everything passes but
 # "its interrupt arrived", and the kit says why
 SIM_NOIRQ=1 out/checkhost > out/obj/checkhost-noirq.txt || true

@@ -234,8 +234,19 @@ hang_test (void)
   uint32_t stall[2] = { OP_STALL, 1 | 7 << 8 }, fence = 0, f2 = 0;
   uint32_t nop[2] = { OP_NOP, 0 };
   unsigned timeouts = stats[ST_TIMEOUTS], resets = stats[ST_RESETS];
-  say ("Hang test: a stream that stops the front end, then a good one\n");
-  int r = submit (stall, 2, 0, 0, 0, 0, &fence);
+  /* (0.05) Kit 4 sent a lone STALL, thinking nothing would release it;
+     on the ARMX6 the GC2000 went straight past it. Now the driver is
+     asked (EtnaRender_Debug 3, not something a program can ask for) to
+     make the first job loop for ever. With an older EtnaRender, the
+     STALL as before. */
+  const char *e = sys_hang_next (file);
+  say ("Hang test: a job that never ends, then a good one\n");
+  if (e)
+    say ("  this EtnaRender can't make a job loop (%s):\n"
+	 "  a lone STALL instead, which a GC2000 isn't known to hang on\n", e);
+  else
+    say ("  the driver makes the first job loop for ever (EtnaRender_Debug 3)\n");
+  int r = submit (e ? stall : nop, 2, 0, 0, 0, 0, &fence);
   int r2 = submit (nop, 2, 0, 0, 0, 0, &f2);
   if (!result (r == 0 && r2 == 0, "both streams taken"))
     return 0;
@@ -244,10 +255,13 @@ hang_test (void)
   say ("  the wait ended after %u cs with %d\n", now_cs () - t0, r);
   counters ("after");
   result (r == 0, "the good job finished (after the reset)");
-  result (stats[ST_TIMEOUTS] == timeouts + 1 && stats[ST_RESETS] == resets + 1,
-	  "one timeout, one reset");
-  /* (on hardware a STALL the GPU answers by itself wouldn't hang: then
-     there is no timeout, which is worth knowing too) */
+  if (!e || stats[ST_TIMEOUTS] != timeouts)
+    result (stats[ST_TIMEOUTS] == timeouts + 1 && stats[ST_RESETS] == resets + 1,
+	    "one timeout, one reset");
+  else
+    say ("  the STALL didn't hang the GPU (as on the ARMX6): no reset to test\n");
+  r = wait_fence (fence, 10);
+  result (r == 0, "the job that never ended has its fence let go");
   uint32_t *cpu, h = new_bo (128 * 128 * 4, &cpu);
   r = h ? clear (h, 0, 128, 128, 0x00ff00ff, &fence) : -1;
   r = r ? r : wait_fence (fence, 300);
@@ -279,7 +293,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 4)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 6)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");

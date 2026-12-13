@@ -474,6 +474,19 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
   for (u32 w = args->stream_size / 4; w < (job->cmdbuf.size - 8) / 4; w++)
     job->cmdbuf.vaddr[w] = 0;
 
+  /* (0.05, not Linux) The kit's hang test: asked for through the
+     module's Debug SWI, never through a request a program can make. The
+     job's first two words, already checked, become a LINK to themselves,
+     so the front end goes round them for ever and its address stops
+     moving: the hang watch's case. On the ARMX6 a lone STALL, which
+     kit 4 used, didn't hang the GC2000. */
+  if (gpu->hang_next == f + 1 && args->stream_size >= 8)
+    {
+      job->cmdbuf.vaddr[0] = VIV_FE_LINK_HEADER_OP_LINK | VIV_FE_LINK_HEADER_PREFETCH (1);
+      job->cmdbuf.vaddr[1] = etnaviv_cmdbuf_get_va (gpu, &job->cmdbuf);
+      gpu->hang_next = 0;
+    }
+
   /* Linux's etnaviv_sched_push_job and submit_attach_object_fences */
   unsigned s = plat_irq_off ();
   job->seq = ++gpu->next_fence;
@@ -500,4 +513,87 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
 fail:
   job_free (gpu, job);
   return ret;
+}
+
+/* (0.06, not Linux) A stream the driver built itself (the present's: see
+   etna_present.c), queued as a job of file f's, after its earlier jobs:
+   the one queue keeps it behind the program's drawing. It isn't checked
+   by the validator: nothing in it came from a program but checked
+   numbers. bos[]: the BOs it uses, held until it is reaped; bit i of
+   writes: it writes bos[i] (their last_write_seq). */
+int
+etna_submit_kernel (struct etna_dev *gpu, int f, const u32 *stream, u32 words,
+		    const int *bos, u32 nbos, u32 writes, uint32_t *seq)
+{
+  int ret;
+  if (words == 0 || words > ETNA_MAX_STREAM / 4 || nbos > 32)
+    return -ETNA_EINVAL;
+  struct etna_job *job = 0;
+  uint32_t t0 = plat_time_cs ();
+  int waited = 0;
+  for (;;)
+    {
+      etna_service (gpu);
+      if (!job)
+	job = job_alloc (gpu);
+      if (job)
+	{
+	  ret = etnaviv_cmdbuf_init (gpu, &job->cmdbuf, ALIGN (words * 4, 8) + 8);
+	  if (ret != -ETNA_ENOSPC)
+	    break;
+	}
+      if (!waited++)
+	gpu->stats.space_waits++;
+      if (plat_time_cs () - t0 >= ETNA_SPACE_TIMEOUT_CS)
+	{
+	  ret = -ETNA_ETIMEDOUT;
+	  break;
+	}
+      plat_wait ();
+    }
+  if (ret)
+    {
+      if (job)
+	job_free (gpu, job);
+      return ret;
+    }
+  job->file = (int16_t) f;
+  job->exec_state = ETNA_PIPE_3D;
+  if (nbos)
+    {
+      job->bos = plat_alloc (nbos * sizeof (uint16_t));
+      if (!job->bos)
+	{
+	  job_free (gpu, job);
+	  return -ETNA_ENOMEM;
+	}
+    }
+  for (u32 i = 0; i < nbos; i++)
+    {
+      etna_bo_get (gpu, bos[i]);
+      job->bos[job->nbos++] = (uint16_t) bos[i];
+    }
+  memcpy (job->cmdbuf.vaddr, stream, words * 4);
+  for (u32 w = words; w < (job->cmdbuf.size - 8) / 4; w++)
+    job->cmdbuf.vaddr[w] = 0;
+
+  unsigned s = plat_irq_off ();
+  job->seq = ++gpu->next_fence;
+  for (u32 i = 0; i < job->nbos; i++)
+    {
+      struct etna_bo *b = &gpu->bos[job->bos[i]];
+      b->last_seq = job->seq;
+      if (writes & (1u << i))
+	b->last_write_seq = job->seq;
+    }
+  job->next = 0;
+  if (gpu->tail)
+    gpu->tail->next = job;
+  else
+    gpu->head = job;
+  gpu->tail = job;
+  etna_pump (gpu);
+  plat_irq_restore (s);
+  *seq = job->seq;
+  return 0;
 }

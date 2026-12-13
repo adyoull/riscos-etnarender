@@ -1,19 +1,24 @@
 # What only an i.MX6 can settle
 
-EtnaRender (0.04 now) was written without the hardware. The GPU core's own
+EtnaRender was written without the hardware. The GPU core's own
 behaviour is taken from Linux's driver, which runs on these machines
-every day; what follows is everything that rests on something else.
-Test kit 4 is ordered so that each test settles some of these.
+every day; what follows is everything that rested on something else.
+
+**Kit 4 ran on an R-Comp ARMX6 on 13 December 2026** (i.MX6 Quad,
+DIGPROG &00630005, RISC OS 5.31 of 21 Jul 2024; EtnaRender 0.04, loaded
+with Force): all 22 tests passed. What it settled is marked SETTLED
+below; 0.05 acts on it. Kit 5 is ordered as kit 4.
 
 ## About RISC OS on the i.MX6
 
-1. **The machine's name.** The module starts only if OS_ReadSysInfo 9,7
-   gives a name with "mx6", "i.mx" or "wandboard" in it (any case). What
-   the i.MX6 ROM really answers isn't known. If it is something else,
-   the module refuses (safely); `Force` skips the test. The kit's Check
-   writes the name to Results before anything else. *Settled by: Check's
-   first line.*
-2. **The interrupt's device number.** The 3D core's interrupt is the
+1. **The machine's name. SETTLED: there is none.** R-Comp's ROM on the
+   ARMX6 answers OS_ReadSysInfo 9,7 (and 9,1 to 9,9 but 0 and 6) with
+   0, so 0.04 refused the machine without `Force`. From 0.05 a machine
+   with no name is taken if the IMXVideo module (R-Comp's i.MX6 video
+   driver) is loaded: asked for by name, before any hardware is
+   touched; the processor and DIGPROG checks stay either side. Other
+   i.MX6 ROMs (Wandboard) may give a name; that still works.
+2. **The interrupt's device number. SETTLED: 41.** The 3D core's interrupt is the
    GIC's number 41 (SPI 9). The module takes RISC OS's device number on
    this HAL to be the same. `IRQ <n>` and `EtnaRender$IRQ` set it.
    From 0.02 a wrong number no longer stops anything: the driver finds
@@ -21,9 +26,9 @@ Test kit 4 is ordered so that each test settles some of these.
    test 4 fails on "its interrupt arrived" alone. (Still a risk: the
    vector for device 41 is claimed and enabled whatever it really is.
    `NoIRQ` claims nothing.) *Settled by: test 4.*
-3. **HAL_IRQClear** is called from the handler, as on the Pi's GIC.
-   Assumed right for the i.MX6's HAL too. *Test 4, and no "interrupts
-   with nothing to do" piling up.*
+3. **HAL_IRQClear. SETTLED.** Called from the handler, as on the Pi's
+   GIC: on the ARMX6, 133 interrupts for 222 jobs, none with nothing to
+   do.
 4. **What the HAL has done to the GPU's power and clock.** Unknown.
    The module does what Linux does at every start (supply on if off,
    power-up request, clock on), which is safe after U-Boot whatever
@@ -40,11 +45,19 @@ Test kit 4 is ordered so that each test settles some of these.
 7. **The delay loop** (`plat_udelay`): 500 turns a microsecond, meant
    to be longer than asked on any Cortex-A9. Only "at least" matters.
 8. **Wait-for-interrupt** in waits. `NoWFI` avoids it.
-9. **Memory**: physical memory pools, contiguous memory from OS_Memory
-   12, pages not cached but bufferable: the same RISC OS calls as
-   V3DRender uses on the Pi 4, not yet used on an i.MX6.
+9. **Memory. SETTLED, with one fault found.** Physical memory pools,
+   contiguous runs, pages not cached but bufferable all work on the
+   ARMX6 (RAM from &10000000; RISC OS's page numbers count from
+   there). The fault: 0.04's search for free pages stepped one page past
+   each page in use, the ARMX6's first recommended runs are low down in
+   busy memory, and it never got out (both runs took pages in use).
+   0.05 skips further each try and starts the next search where the
+   last free run was.
 
-15. **The clock sources** (0.02). Set as Linux sets them, by CBCMR's
+15. **The clock sources** (0.02). SETTLED as far as the ARMX6 goes: its
+    HAL leaves CBCMR &00021324 (core pll2_pfd1, shaders pll3_pfd0 at
+    720 MHz, as the chip's reset does), and with Linux's sources set
+    every test ran clean. Set as Linux sets them, by CBCMR's
     bits as Linux's clock driver has them. Not known: what the HAL
     leaves in CBCMR; whether the HAL has the 3D clock on and minds it
     being gated off for some 20 us; and the rates shown (528, 594 MHz)
@@ -67,7 +80,9 @@ Test kit 4 is ordered so that each test settles some of these.
     3D core for anything. *Settled by: Check run once with the add-on
     loaded and once without, and the desktop still drawing after.*
 
-18. **Free pages and the area limit** (0.04). OS_DynamicArea 25 on the
+18. **Free pages and the area limit** (0.04). SETTLED: R-Comp's 5.31
+    has all four calls; its area limit is 128 MB and lifting it gave the
+    full 256 MB. OS_DynamicArea 25 on the
     free pool, OS_Memory 12 from an address up, OS_Memory 64 and
     OS_DynamicArea 8 are used as V3DRender uses them on the Pi 4's
     RISC OS 5.31. R-Comp's RISC OS for the ARMX6 may be older; each
@@ -75,9 +90,9 @@ Test kit 4 is ordered so that each test settles some of these.
     did), but which it has isn't known. *Settled by: `*EtnaRender`'s
     "Contiguous memory" and "Buffer memory" lines in Results.*
 19. **The kit's own needs.** EtnaCheck is a GCC-built program: it needs
-    SharedUnixLibrary and ARMEABISupport in !System, and a RISC OS and
-    !System new enough for them. *Settled by: Check getting as far as
-    the machine's name in Results.*
+    SharedUnixLibrary and ARMEABISupport in !System. SETTLED as a real
+    hurdle: the ARMX6 had SharedUnixLibrary 1.12 and no ARMEABISupport;
+    1.16 and 1.08 had to be put in its !System first.
 
 ## About the GPU
 
@@ -85,16 +100,21 @@ Test kit 4 is ordered so that each test settles some of these.
     on) are the etnaviv project's records for a GC2000 revision 5108,
     from memory, not read from a chip. The driver doesn't depend on
     them: it reads the real ones. Check prints them. *Test 2.*
-11. **A bare clear.** Test 6 sends exactly the states Mesa sends for a
+11. **A bare clear. SETTLED: it works.** On the ARMX6 the 128 x 128
+    clear was right in every pixel with both pixel pipes, guards
+    untouched, and 1920 x 1088 clears ran at 76 a second. Test 6 sends exactly the states Mesa sends for a
     clear by the resolve engine, but on a GPU nothing else has set up,
     where Mesa would have loaded its whole starting state first.
     Whether the engine needs any of that isn't known. If test 4 passes
     and test 6 hangs or draws wrongly, that is the first suspect, not
     the driver's MMU. *Test 6; Results shows which rows changed.*
-12. **A stall that hangs.** HangTest's stream is a STALL with no
-    semaphore sent. On the simulated GPU that stops the front end for
-    ever. If the real one carries on, HangTest reports "no timeout",
-    and another way to hang it is needed.
+12. **A stall that hangs. SETTLED: it doesn't.** Kit 4's HangTest sent a
+    STALL with no semaphore; the ARMX6's GC2000 went straight past it
+    (the wait ended at once; no timeout, no reset). From 0.05 the kit
+    asks the driver (EtnaRender_Debug 3) to make its job a LINK to
+    itself, which keeps the front end going round for ever. Whether the
+    real hang watch and reset then work is still to be seen: kit 5's
+    HangTest.
 13. **The i.MX6 QuadPlus** (GC3000 by another name). The model is
     recognised as Linux does; if its MMU is version 2 the module says
     so and refuses. Not known which it is.
@@ -105,3 +125,44 @@ Test kit 4 is ordered so that each test settles some of these.
     buffers on arm64 only: on 32-bit ARM it finds the cache work
     costs more than reading uncached memory. So this may never be
     worth doing here.)
+
+## About the present (0.06)
+
+Nothing of the present has run on hardware. The register programming
+follows Mesa's `etnaviv_rs.c` exactly but for the second pipe's
+addresses (always loaded here, with the values Mesa computes and skips
+loading). The host model checks the driver's arithmetic and states
+against Mesa's rules, not the hardware's behaviour.
+
+15. **The RS writing the screen through the MMU.** RS writes through the
+    page table are settled (test 6 clears a BO); the screen's pages are
+    mapped the same way. Untested: that its physical address is in the
+    GPU's reach, and that the ARMX6's screen is one physical run
+    (`*EtnaRender`: "screen mapped ... at").
+16. **The screen not cached.** If R-Comp's ROM maps the screen cached,
+    every present answers `-EBUSY` (EGL then plots with the CPU). Not
+    known.
+17. **The RS copy from one raster buffer to another, at an offset into
+    each.** Mesa only ever gives the RS 16-pixel, 4-row aligned
+    addresses and strides that are multiples of 16 pixels; the present
+    keeps to that. Whether the RS takes finer alignment (so that more of
+    a window could go by the GPU) isn't known, and isn't tried.
+18. **Single pipe mode.** A copy whose height isn't a multiple of 8 is
+    sent as Mesa sends it: both pipes' offsets 0, the full height. Mesa
+    does the same; nothing here has seen the result.
+19. **The tiled resolve.** 4x4 tiles are Mesa's layout, modelled exactly.
+    Supertiled and split layouts are modelled with the model's own
+    arrangement (Mesa has no CPU formula): the host test checks the
+    states and addresses, not the pixels' order on a real GC2000.
+20. **SWAP_RB** between 32-bit formats is Mesa's; the GPU's top byte is
+    the source's (X8R8G8B8 to A8R8G8B8 might set it to FF, but Mesa never
+    asks the RS to convert, so it isn't relied on: alpha screens go by
+    the CPU).
+21. **16 bpp R/B order.** The present takes ModeFlags bit 14 (TRGB) to
+    put R at the top at 16 bpp as at 32, and bit 7 to mean 5:6:5. A
+    C64K screen showing red and blue swapped would mean the opposite
+    (V3DRender met this once).
+22. **A mode change while a present is on the GPU.** The present
+    finishes its last job before mapping a moved screen, but a mode
+    change itself doesn't wait for it: a job queued just before could
+    write the old screen's memory. The window is one present's GPU time.

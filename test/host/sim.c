@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "simgpu.h"
+#include "risc3d/r3d_present.h"
 #include "../../kit/src/mesa/rs_states.h"
 
 static int checks, failures;
@@ -855,6 +856,579 @@ test_poll (void)
   etna_fini (gpu);
 }
 
+
+/* ---- (0.06) the present: DRM_IOCTL_RISCOS_PRESENT ---- */
+
+#define PRESENT_RW _IOC (_IOC_READ | _IOC_WRITE, 'R', 0x04, sizeof (struct drm_riscos_present))
+
+static int
+present (int f, struct drm_riscos_present *p, uint32_t request)
+{
+  return etna_ioctl (gpu, f, request ? request : PRESENT_RW, p);
+}
+
+/* a screen of the model's: 32 or 16 bpp */
+static void
+screen (uint32_t w, uint32_t h, uint32_t stride, uint32_t bpp, int rgb, int is565, int alpha)
+{
+  sim.screen_ret = 0;
+  sim.screen = (struct etna_screen) { 0, 0, stride, w, h, bpp, (uint8_t) rgb, (uint8_t) is565, (uint8_t) alpha, 0 };
+  memset (sim.screen_mem, 0x5A, SIM_SCREEN_BYTES);
+}
+
+/* the test's own reading of a source pixel (independent of the driver's) */
+static void
+src_rgb (const uint8_t *p, uint32_t format, uint32_t *r, uint32_t *g, uint32_t *b)
+{
+  if (format == DRM_FORMAT_RGB565)
+    {
+      uint32_t v = p[0] | p[1] << 8;
+      *r = ((v >> 11) * 255 + 15) / 31;
+      *g = (((v >> 5) & 63) * 255 + 31) / 63;
+      *b = ((v & 31) * 255 + 15) / 31;
+      return;
+    }
+  int rgb = format == DRM_FORMAT_ABGR8888 || format == DRM_FORMAT_XBGR8888;
+  *r = rgb ? p[0] : p[2];
+  *g = p[1];
+  *b = rgb ? p[2] : p[0];
+}
+
+/* the screen's pixel (x, y) as 8-bit R, G, B, A, from the test's own
+   reading of RISC OS's formats */
+static void
+scr_rgba (uint32_t x, uint32_t y, uint32_t *r, uint32_t *g, uint32_t *b, uint32_t *a)
+{
+  const struct etna_screen *s = &sim.screen;
+  const uint8_t *p = sim.screen_mem + sim.screen_offset + y * s->stride + x * s->bpp;
+  if (s->bpp == 4)
+    {
+      *r = s->rgb ? p[0] : p[2];
+      *g = p[1];
+      *b = s->rgb ? p[2] : p[0];
+      *a = p[3];
+      return;
+    }
+  uint32_t v = p[0] | p[1] << 8, lo, mid, hi;
+  if (s->is565)
+    lo = v & 31, mid = ((v >> 5) & 63) * 255 / 63, hi = v >> 11, *a = 255;
+  else
+    lo = v & 31, mid = ((v >> 5) & 31) * 255 / 31, hi = (v >> 10) & 31, *a = v >> 15 ? 255 : 0;
+  lo = lo * 255 / 31;
+  hi = hi * 255 / 31;
+  *r = s->rgb ? lo : hi;
+  *g = mid;
+  *b = s->rgb ? hi : lo;
+}
+
+/* Is the screen what the present of these rectangles should leave?
+   Each screen pixel in a clipped rectangle is its source pixel (within
+   the screen format's precision); every other pixel is as before
+   (0x5A). Pixels where the top byte must be FF (the CPU's) are checked
+   when alpha_ff is set; gpu_alpha: the source's top byte, where the GPU
+   copied. */
+static int
+screen_ok (const uint8_t *src, uint32_t format, uint32_t layout, uint32_t stride, uint32_t padded_h,
+	   uint32_t sw, uint32_t sh, const struct drm_riscos_present_rect *rects, uint32_t n,
+	   int check_alpha)
+{
+  const struct etna_screen *s = &sim.screen;
+  uint32_t sbpp = format == DRM_FORMAT_RGB565 ? 2 : 4;
+  int bad = 0;
+  uint8_t *want = calloc (s->width * s->height, 1);	/* 1: in a rectangle */
+  uint32_t *from = calloc (s->width * s->height, 4);	/* the source pixel's offset */
+  for (uint32_t i = 0; i < n; i++)
+    for (int64_t y = 0; y < rects[i].height; y++)
+      {
+	/* (only the rows and columns that can land: rectangles may be huge) */
+	if (rects[i].dst_y + y >= (int64_t) s->height || rects[i].src_y + y >= (int64_t) sh)
+	  break;
+	if (rects[i].dst_y + y < 0 || rects[i].src_y + y < 0)
+	  continue;
+	int64_t x = 0;
+	if (rects[i].dst_x + x < 0)
+	  x = -(int64_t) rects[i].dst_x;
+	if (rects[i].src_x + x < 0)
+	  x = -(int64_t) rects[i].src_x;
+	for (; x < rects[i].width; x++)
+	{
+	  if (rects[i].dst_x + x >= (int64_t) s->width || rects[i].src_x + x >= (int64_t) sw)
+	    break;
+	  int64_t dx = rects[i].dst_x + x, dy = rects[i].dst_y + y;
+	  int64_t sx = rects[i].src_x + x, sy = rects[i].src_y + y;
+	  if (dx < 0 || dy < 0 || dx >= s->width || dy >= s->height || sx < 0 || sy < 0 || sx >= sw || sy >= sh)
+	    continue;
+	  want[dy * s->width + dx] = 1;
+	  from[dy * s->width + dx] = sim_layout_offset (layout, stride, padded_h, sbpp, (uint32_t) sx, (uint32_t) sy);
+	}
+      }
+  uint32_t tol = s->bpp == 4 && sbpp == 4 ? 0 : 9;
+  for (uint32_t y = 0; y < s->height && bad < 5; y++)
+    for (uint32_t x = 0; x < s->width && bad < 5; x++)
+      {
+	const uint8_t *p = sim.screen_mem + sim.screen_offset + y * s->stride + x * s->bpp;
+	if (!want[y * s->width + x])
+	  {
+	    for (uint32_t k = 0; k < s->bpp; k++)
+	      if (p[k] != 0x5A)
+		{
+		  printf ("  screen (%u,%u) written, outside every rectangle\n", x, y);
+		  bad++;
+		  break;
+		}
+	    continue;
+	  }
+	uint32_t r, g, b, a, R, G, B;
+	scr_rgba (x, y, &r, &g, &b, &a);
+	src_rgb (src + from[y * s->width + x], format, &R, &G, &B);
+	int d = abs ((int) r - (int) R) > (int) tol || abs ((int) g - (int) G) > (int) tol
+	  || abs ((int) b - (int) B) > (int) tol;
+	if (check_alpha && s->bpp == 4 && a != 0xff && a != src[from[y * s->width + x] + 3])
+	  d = 1;
+	if (d)
+	  {
+	    printf ("  screen (%u,%u): %02x %02x %02x %02x, source %02x %02x %02x\n", x, y, r, g, b, a, R, G, B);
+	    bad++;
+	  }
+      }
+  free (want);
+  free (from);
+  return !bad;
+}
+
+/* a source frame of distinct pixels (top byte 0x80), in a layout */
+static void
+fill_source (uint8_t *cpu, uint32_t format, uint32_t layout, uint32_t stride, uint32_t padded_h,
+	     uint32_t w, uint32_t h)
+{
+  uint32_t bpp = format == DRM_FORMAT_RGB565 ? 2 : 4;
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++)
+      {
+	uint8_t *p = cpu + sim_layout_offset (layout, stride, padded_h, bpp, x, y);
+	uint32_t v = (x * 7 + y * 131) * 2654435761u;
+	p[0] = (uint8_t) (v >> 8);
+	p[1] = (uint8_t) (v >> 16);
+	if (bpp == 4)
+	  p[2] = (uint8_t) (v >> 24), p[3] = 0x80;
+      }
+}
+
+/* the pixel's top byte on a 32 bpp screen */
+static uint32_t
+top (uint32_t x, uint32_t y)
+{
+  return sim.screen_mem[sim.screen_offset + y * sim.screen.stride + x * 4 + 3];
+}
+
+static void
+test_present (void)
+{
+  start ();
+  CHECK (etna_init (gpu) == 0);
+  int f = etna_open (gpu, 0);
+  struct drm_riscos_present p;
+  struct drm_riscos_present_rect r[4];
+
+  /* not offered by the platform: -ENOTTY (a probe's answer too) */
+  memset (&p, 0, sizeof p);
+  CHECK (present (f, &p, 0) == -ETNA_ENOTTY);
+
+  /* 320x240 TBGR (bytes R, G, B, T), as RISC OS's default 32 bpp */
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  uint32_t *cpu;
+  uint32_t sw = 128, sh = 64, stride = 512;
+  uint32_t h = new_bo (f, stride * sh, &cpu);
+  fill_source ((uint8_t *) cpu, DRM_FORMAT_XBGR8888, 0, stride, 0, sw, sh);
+
+  /* a check: 0, nothing drawn */
+  memset (&p, 0, sizeof p);
+  p.handle = h, p.format = DRM_FORMAT_XBGR8888, p.width = sw, p.height = sh, p.uif_height_or_stride = stride;
+  CHECK (present (f, &p, 0) == 0 && p.out_sync == 0);
+  CHECK (gpu->stats.present_checks == 1 && sim.rs_copies == 0);
+  struct drm_riscos_present base = p;
+
+  /* the whole frame, in step with the screen: the GPU alone, one copy
+     (dual-pipe: 64 rows), and the source's top byte as it was */
+  r[0] = (struct drm_riscos_present_rect) { 16, 8, (int32_t) sw, (int32_t) sh, 0, 0 };
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1;
+  uint32_t jobs0 = gpu->stats.jobs;
+  CHECK (present (f, &p, 0) == 0);
+  CHECK (p.out_sync > 0 && gpu->bos[etna_lookup_bo (gpu, f, h)].last_seq == p.out_sync);
+  CHECK (gpu->stats.present_cpu_pixels == 0 && gpu->stats.present_gpu_rects == 1);
+  CHECK (wait_fence (f, p.out_sync, 10) == 0);
+  CHECK (gpu->stats.jobs == jobs0 + 1 && sim.rs_copies == 1 && sim.rs_pixels == (int) (sw * sh));
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 1, 1));
+  CHECK (top (16, 8) == 0x80 && top (16 + sw - 1, 8 + sh - 1) == 0x80);
+  CHECK (gpu->stats.screen_maps == 1);
+  /* the screen's pages mapped for the GPU at ETNA_SCREEN_IOVA */
+  CHECK (gpu->pt[(ETNA_SCREEN_IOVA - GPU_MEM_START) / ETNA_PAGE] == SIM_SCREEN_PA);
+  CHECK (sim.errors == 0);
+
+  /* ragged: the GPU does the 16x4 blocks inside, the CPU the edges
+     (written with the top byte FF), after the GPU's job */
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  r[0] = (struct drm_riscos_present_rect) { 19, 5, 50, 30, 3, 1 };
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1;
+  int copies = sim.rs_copies;
+  CHECK (present (f, &p, 0) == 0 && p.out_sync > 0);
+  CHECK (sim.rs_copies == copies + 1);
+  CHECK (etna_fence_done (gpu, p.out_sync));	/* (the CPU's part waited for it) */
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 1, 1));
+  /* source x 16..47, y 4..27 by the GPU: screen x 32..63, y 8..31 */
+  CHECK (top (32, 8) == 0x80 && top (63, 31) == 0x80);
+  CHECK (top (31, 8) == 0xff && top (64, 8) == 0xff && top (32, 7) == 0xff && top (32, 32) == 0xff);
+  CHECK (top (19, 5) == 0xff && top (68, 34) == 0xff);
+  CHECK (gpu->stats.present_cpu_pixels == 50 * 30 - 32 * 24);
+
+  /* out of step (dst_x - src_x not a multiple of 16): the CPU alone, no job */
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  r[0] = (struct drm_riscos_present_rect) { 20, 8, 64, 32, 0, 0 };
+  r[1] = (struct drm_riscos_present_rect) { 100, 102, 32, 16, 0, 0 };	/* rows out of step */
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 2;
+  copies = sim.rs_copies;
+  jobs0 = gpu->stats.jobs;
+  CHECK (present (f, &p, 0) == 0 && p.out_sync == 0);
+  CHECK (sim.rs_copies == copies && gpu->stats.jobs == jobs0);
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 2, 1));
+  CHECK (top (20, 8) == 0xff);
+
+  /* clipped at every side, several rectangles; one wholly off */
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  r[0] = (struct drm_riscos_present_rect) { -20, -9, 100, 40, 4, 3 };	/* off the top left */
+  r[1] = (struct drm_riscos_present_rect) { 280, 220, 100, 100, 0, 0 };	/* off the bottom right */
+  r[2] = (struct drm_riscos_present_rect) { 160, 100, 64, 64, 96, -6 };	/* above and past the source */
+  r[3] = (struct drm_riscos_present_rect) { 400, 10, 16, 16, 0, 0 };	/* off the screen */
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 4;
+  uint32_t rects0 = gpu->stats.present_rects;
+  CHECK (present (f, &p, 0) == 0);
+  CHECK (gpu->stats.present_rects == rects0 + 3);
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 4, 1));
+  /* source x-overflow: src_x past the source in a rectangle and huge sizes */
+  r[0] = (struct drm_riscos_present_rect) { 0, 0, 0x7fffffff, 0x7fffffff, 0, 0 };
+  r[1] = (struct drm_riscos_present_rect) { -0x7fffffff, -0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0 };
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 2;
+  CHECK (present (f, &p, 0) == 0);
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 2, 1));
+  CHECK (sim.errors == 0);
+
+  /* R and B the other way round (bytes B, G, R): the RS swaps them */
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  uint32_t *cpu2;
+  uint32_t h2 = new_bo (f, stride * sh, &cpu2);
+  fill_source ((uint8_t *) cpu2, DRM_FORMAT_XRGB8888, 0, stride, 0, sw, sh);
+  r[0] = (struct drm_riscos_present_rect) { 0, 0, (int32_t) sw, (int32_t) sh, 0, 0 };
+  p = base, p.handle = h2, p.format = DRM_FORMAT_XRGB8888, p.rects = (uintptr_t) r, p.rect_count = 1;
+  copies = sim.rs_copies;
+  CHECK (present (f, &p, 0) == 0 && wait_fence (f, p.out_sync, 10) == 0);
+  CHECK (sim.rs_copies == copies + 1 && (sim.state[VIVS_RS_CONFIG / 4] & VIVS_RS_CONFIG_SWAP_RB));
+  CHECK (screen_ok ((uint8_t *) cpu2, p.format, 0, stride, 0, sw, sh, r, 1, 1));
+  /* ... and onto a TRGB screen: no swap */
+  screen (320, 240, 1280, 4, 0, 0, 0);
+  CHECK (present (f, &p, 0) == 0 && wait_fence (f, p.out_sync, 10) == 0);
+  CHECK (!(sim.state[VIVS_RS_CONFIG / 4] & VIVS_RS_CONFIG_SWAP_RB));
+  CHECK (screen_ok ((uint8_t *) cpu2, p.format, 0, stride, 0, sw, sh, r, 1, 1));
+
+  /* a screen with alpha: the CPU, top byte FF */
+  screen (320, 240, 1280, 4, 1, 0, 1);
+  copies = sim.rs_copies;
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1;
+  CHECK (present (f, &p, 0) == 0 && p.out_sync == 0 && sim.rs_copies == copies);
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 1, 1));
+  CHECK (top (0, 0) == 0xff && top (sw - 1, sh - 1) == 0xff);
+
+  /* a screen the GPU can't reach, and one whose rows aren't on 16-pixel
+     boundaries: the CPU */
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  sim.screen_no_pa = 1;
+  CHECK (present (f, &p, 0) == 0 && p.out_sync == 0 && sim.rs_copies == copies);
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 1, 1));
+  sim.screen_no_pa = 0;
+  screen (300, 240, 1200, 4, 1, 0, 0);
+  CHECK (present (f, &p, 0) == 0 && p.out_sync == 0 && sim.rs_copies == copies);
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 1, 1));
+
+  /* the screen moved (another bank): mapped again; the GPU writes the new place */
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  sim.screen_offset = 320 * 240 * 4 + 4096 + 64;
+  uint32_t maps = gpu->stats.screen_maps;
+  CHECK (present (f, &p, 0) == 0 && wait_fence (f, p.out_sync, 10) == 0);
+  CHECK (gpu->stats.screen_maps == maps + 1 && sim.rs_copies == copies + 1);
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 1, 1));
+  CHECK (sim.screen_mem[0] == 0x5A && sim.screen_mem[320 * 240 * 4 - 1] == 0x5A);
+  sim.screen_offset = 0;
+  CHECK (sim.errors == 0);
+
+  /* 16 bpp: RGB565 onto a 5:6:5 TRGB screen (R at the top, as the
+     source): the GPU; onto TBGR 5:6:5 and 1:5:5:5: the CPU */
+  uint32_t *cpu3;
+  uint32_t s16 = 256;
+  uint32_t h3 = new_bo (f, s16 * sh, &cpu3);
+  fill_source ((uint8_t *) cpu3, DRM_FORMAT_RGB565, 0, s16, 0, sw, sh);
+  screen (320, 240, 640, 2, 0, 1, 0);
+  r[0] = (struct drm_riscos_present_rect) { 32, 4, (int32_t) sw, (int32_t) sh, 0, 0 };
+  p = base, p.handle = h3, p.format = DRM_FORMAT_RGB565, p.uif_height_or_stride = s16;
+  p.rects = (uintptr_t) r, p.rect_count = 1;
+  copies = sim.rs_copies;
+  CHECK (present (f, &p, 0) == 0 && p.out_sync && wait_fence (f, p.out_sync, 10) == 0);
+  CHECK (sim.rs_copies == copies + 1 && (sim.state[VIVS_RS_CONFIG / 4] & 0x1f) == RS_FORMAT_R5G6B5);
+  CHECK (screen_ok ((uint8_t *) cpu3, p.format, 0, s16, 0, sw, sh, r, 1, 0));
+  CHECK (memcmp (sim.screen_mem + 4 * 640 + 64, cpu3, 256) == 0);	/* exactly */
+  screen (320, 240, 640, 2, 1, 1, 0);
+  CHECK (present (f, &p, 0) == 0 && p.out_sync == 0 && sim.rs_copies == copies + 1);
+  CHECK (screen_ok ((uint8_t *) cpu3, p.format, 0, s16, 0, sw, sh, r, 1, 0));
+  screen (320, 240, 640, 2, 0, 0, 0);
+  CHECK (present (f, &p, 0) == 0 && p.out_sync == 0);
+  CHECK (screen_ok ((uint8_t *) cpu3, p.format, 0, s16, 0, sw, sh, r, 1, 0));
+  /* 32 bpp source onto 16 bpp, 16 onto 32: the CPU converts */
+  screen (320, 240, 640, 2, 0, 1, 0);
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1;
+  CHECK (present (f, &p, 0) == 0 && p.out_sync == 0);
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 1, 0));
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  p = base, p.handle = h3, p.format = DRM_FORMAT_RGB565, p.uif_height_or_stride = s16;
+  p.rects = (uintptr_t) r, p.rect_count = 1;
+  CHECK (present (f, &p, 0) == 0 && p.out_sync == 0);
+  CHECK (screen_ok ((uint8_t *) cpu3, p.format, 0, s16, 0, sw, sh, r, 1, 0));
+  CHECK (top (32, 4) == 0xff);
+  CHECK (sim.errors == 0);
+
+  /* tiled sources, resolved into the staging buffer by the RS and copied
+     on: 4x4 tiles (Mesa's layout), supertiles and split supertiles (the
+     model's own layouts: see simgpu.c) */
+  static const struct { uint32_t layout, pw, ph; } lay[] = {
+    { DRM_RISCOS_PRESENT_SRC_TILED_4X4, 128, 64 },
+    { DRM_RISCOS_PRESENT_SRC_TILED_4X4, 144, 68 },	/* single-pipe resolve (68 rows) */
+    { DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64, 128, 64 },
+    { DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64 | DRM_RISCOS_PRESENT_SRC_TILED_4X4, 192, 128 },
+    { DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64 | DRM_RISCOS_PRESENT_SRC_MULTI_PIPE, 128, 128 },
+    { DRM_RISCOS_PRESENT_SRC_TILED_4X4 | DRM_RISCOS_PRESENT_SRC_MULTI_PIPE, 128, 72 },
+  };
+  for (unsigned i = 0; i < sizeof lay / sizeof lay[0]; i++)
+    {
+      uint32_t ts = lay[i].pw * 4, *tc;
+      uint32_t th = new_bo (f, ts * lay[i].ph, &tc);
+      fill_source ((uint8_t *) tc, DRM_FORMAT_XBGR8888, lay[i].layout, ts, lay[i].ph, sw, sh);
+      screen (320, 240, 1280, 4, 1, 0, 0);
+      r[0] = (struct drm_riscos_present_rect) { 16, 4, (int32_t) sw, (int32_t) sh, 0, 0 };
+      r[1] = (struct drm_riscos_present_rect) { 200, 150, 40, 20, 5, 7 };	/* the CPU, from staging */
+      p = base, p.handle = th, p.flags = lay[i].layout, p.uif_height_or_stride = ts, p.pad = lay[i].ph;
+      p.rects = (uintptr_t) r, p.rect_count = 2;
+      copies = sim.rs_copies;
+      int tiled = sim.rs_tiled_reads;
+      uint32_t waits = gpu->stats.present_waits;
+      sim.run_on_wait_only = 1;				/* (so the CPU's part must wait) */
+      uint32_t res = gpu->stats.present_resolves;
+      CHECK (present (f, &p, 0) == 0 && p.out_sync && wait_fence (f, p.out_sync, 10) == 0);
+      CHECK (sim.rs_copies == copies + 2 && sim.rs_tiled_reads == tiled + 1);
+      sim.run_on_wait_only = 0;
+      CHECK (gpu->stats.present_resolves == res + 1 && gpu->staging_bo);
+      CHECK (gpu->stats.present_waits == waits + 1);
+      CHECK (screen_ok ((uint8_t *) tc, p.format, lay[i].layout, ts, lay[i].ph, sw, sh, r, 2, 1));
+      CHECK (gpu->bos[gpu->staging_bo].last_write_seq == p.out_sync);
+      CHECK (sim.errors == 0);
+      if (failures)
+	printf ("  (layout %x %ux%u)\n", lay[i].layout, lay[i].pw, lay[i].ph);
+      close_bo (f, th);
+    }
+
+  /* order: the present runs after the program's drawing (one queue),
+     and CPU_PREP to write the source waits for it */
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  sim.freeze = 1;
+  uint32_t ns[4] = { NOP, 0, NOP, 0 };
+  struct drm_etnaviv_gem_submit_bo sb = { ETNA_SUBMIT_BO_WRITE, h, 0 };
+  int drawn = submit (f, ns, 4, &sb, 1, 0, 0, ETNA_PIPE_3D);
+  r[0] = (struct drm_riscos_present_rect) { 0, 0, (int32_t) sw, (int32_t) sh, 0, 0 };
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1;
+  copies = sim.rs_copies;
+  CHECK (drawn > 0 && present (f, &p, 0) == 0 && p.out_sync == (uint32_t) drawn + 1);
+  CHECK (sim.rs_copies == copies);		/* not yet: behind the drawing */
+  struct drm_etnaviv_gem_cpu_prep cp = { h, ETNA_PREP_WRITE | ETNA_PREP_NOSYNC, { 0, 0 } };
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, cp), &cp) == -ETNA_EBUSY);
+  sim.freeze = 0;
+  CHECK (wait_fence (f, p.out_sync, 10) == 0 && sim.rs_copies == copies + 1);
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, cp), &cp) == 0);
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 1, 1));
+
+  /* the driver's own call, as RISC3D would make it: no request structure */
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  {
+    struct etna_present_src src = { h, DRM_FORMAT_XBGR8888, sw, sh, stride, 0, 0 };
+    struct etna_present_rect er = { 16, 8, (int32_t) sw, (int32_t) sh, 0, 0 };
+    uint32_t fence = 99;
+    CHECK (etna_present (gpu, f, &src, &er, 1, &fence) == 0 && fence > 0);
+    CHECK (wait_fence (f, fence, 10) == 0);
+    r[0] = (struct drm_riscos_present_rect) { 16, 8, (int32_t) sw, (int32_t) sh, 0, 0 };
+    CHECK (screen_ok ((uint8_t *) cpu, src.format, 0, stride, 0, sw, sh, r, 1, 1));
+    src.layout = 8;					/* a layout it doesn't know */
+    CHECK (etna_present (gpu, f, &src, &er, 1, &fence) == -ETNA_EINVAL && fence == 0);
+    CHECK (etna_present (gpu, f, &src, &er, 0, &fence) == -ETNA_EINVAL);
+    src.layout = 0;
+    CHECK (etna_present (gpu, f, &src, 0, 0, &fence) == 0 && fence == 0);	/* a check */
+  }
+
+  /* RISC3D's block (reason 9, proposed): the same present; split
+     layouts' padded height from pitch2 */
+  {
+    uint32_t ts = 128 * 4, ph = 128, *tc;
+    uint32_t th = new_bo (f, ts * ph, &tc);
+    fill_source ((uint8_t *) tc, DRM_FORMAT_XBGR8888, DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64 | DRM_RISCOS_PRESENT_SRC_MULTI_PIPE,
+		 ts, ph, sw, sh);
+    screen (320, 240, 1280, 4, 1, 0, 0);
+    r[0] = (struct drm_riscos_present_rect) { 16, 4, (int32_t) sw, (int32_t) sh, 0, 0 };
+    struct r3d_present b = { 64, th, DRM_FORMAT_XBGR8888, R3D_LAYOUT_VIV_SPLIT_SUPERTILED, ts, sw, sh, 0, 0, 0,
+			     1, (uint32_t) (uintptr_t) r, 0, 0, ts * ph / 2, 0 };
+    uint32_t fence;
+    if (sizeof (void *) == 4)
+      {
+	CHECK (etna_present_r3d (gpu, f, &b, &fence) == 0 && fence && b.fence == fence);
+	CHECK (wait_fence (f, fence, 10) == 0);
+	CHECK (screen_ok ((uint8_t *) tc, DRM_FORMAT_XBGR8888,
+			  DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64 | DRM_RISCOS_PRESENT_SRC_MULTI_PIPE, ts, ph, sw, sh, r, 1, 1));
+      }
+    /* (the block's rects pointer is 32 bits: on the host only the
+       refusals and the probe are tried) */
+    b.rect_count = 0, b.rects = 0, b.handle = 0;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == 0 && fence == 0);		/* a probe */
+    b.handle = th;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == 0);	/* the source checks out: padded height 128 */
+    b.pitch2 = ts * ph / 2 + 4;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == -ETNA_EINVAL);	/* not whole rows */
+    b.pitch2 = ts * ph / 2 - 4;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == -ETNA_EINVAL);	/* (nor short of them) */
+    b.pitch2 = 0;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == -ETNA_EINVAL);
+    b.pitch2 = ts * 32;					/* padded height 64: not 128-aligned split supertiles */
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == -ETNA_EINVAL);
+    b.pitch2 = ts * ph / 2;
+    for (uint32_t l = 1; l <= 4; l++)
+      {
+	b.layout = l;					/* V3D's and VC4's */
+	CHECK (etna_present_r3d (gpu, f, &b, &fence) == -ETNA_EINVAL);
+      }
+    b.layout = 9;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == -ETNA_EINVAL);
+    b.layout = R3D_LAYOUT_VIV_TILED, b.height = 61;	/* padded to 64: fits */
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == 0);
+    b.layout = R3D_LAYOUT_VIV_SUPERTILED, b.height = 61;	/* padded to 64 */
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == 0);
+    b.pitch = 144 * 4;					/* tiled's padding, not supertiled's */
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == -ETNA_EINVAL);
+    b.layout = R3D_LAYOUT_VIV_TILED;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == 0);
+    b.pitch = ts, b.height = sh;
+    {
+      /* tiled heights padded to 4 rows, as Mesa: 130 rows take 132, which
+	 is all this BO has */
+      uint32_t th2 = new_bo (f, 4096 * 132, 0);
+      struct r3d_present b2 = { 64, th2, DRM_FORMAT_XBGR8888, R3D_LAYOUT_VIV_TILED, 4096, 128, 130, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+      CHECK (etna_present_r3d (gpu, f, &b2, &fence) == 0);
+      b2.height = 133;
+      CHECK (etna_present_r3d (gpu, f, &b2, &fence) == -ETNA_EINVAL);
+      close_bo (f, th2);
+    }
+    b.flags = R3D_PRESENT_VSYNC;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == -ETNA_EOPNOTSUPP);
+    b.flags = R3D_PRESENT_SCALE;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == -ETNA_EINVAL);
+    b.flags = 0, b.out_sync = 3;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == -ETNA_EINVAL);
+    b.out_sync = 0, b.size = 2;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == -ETNA_EINVAL);
+    b.size = 28, b.layout = 0;				/* up to height: what follows isn't read */
+    b.flags = R3D_PRESENT_VSYNC, b.rect_count = 300, b.out_sync = 1;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == 0);
+    close_bo (f, th);
+  }
+
+  /* the write-only request (V3DRender's number), and its 48-byte form */
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1, p.out_sync = 77;
+  CHECK (present (f, &p, DRM_IOCTL_RISCOS_PRESENT) == 0 && p.out_sync == 77);	/* not written back */
+  CHECK (DRM_IOCTL_RISCOS_PRESENT == _IOC (_IOC_WRITE, 'R', 0x04, 56));
+  CHECK (present (f, &p, _IOC (_IOC_WRITE, 'R', 0x04, 48)) == 0);
+  CHECK (etna_wait_fence (gpu, gpu->last_present_seq, 0) == -ETNA_EBUSY
+	 || etna_fence_done (gpu, gpu->last_present_seq));
+  CHECK (wait_fence (f, gpu->last_present_seq, 10) == 0);
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 1, 1));
+
+  /* refusals */
+  uint32_t refused = gpu->stats.present_refused;
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1;
+  p.flags = DRM_RISCOS_PRESENT_VSYNC;
+  CHECK (present (f, &p, 0) == -ETNA_EOPNOTSUPP);
+  static const uint32_t badflags[] = { DRM_RISCOS_PRESENT_SRC_UIF, DRM_RISCOS_PRESENT_SRC_UIF_XOR,
+    DRM_RISCOS_PRESENT_SCALE, DRM_RISCOS_PRESENT_LINEAR, 0x800, DRM_RISCOS_PRESENT_SRC_MULTI_PIPE };
+  for (unsigned i = 0; i < sizeof badflags / sizeof badflags[0]; i++)
+    {
+      p = base, p.rects = (uintptr_t) r, p.rect_count = 1, p.flags = badflags[i];
+      CHECK (present (f, &p, 0) == -ETNA_EINVAL);
+    }
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1, p.in_sync = 1;
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 257;
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);
+  p = base, p.rect_count = 1;
+  CHECK (present (f, &p, 0) == -ETNA_EFAULT);
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1, p.handle = 999;
+  CHECK (present (f, &p, 0) == -ETNA_ENOENT);
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1, p.handle = 0;
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);		/* rectangles, no frame */
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1, p.format = 0x12345678;
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1, p.uif_height_or_stride = sw * 4 - 4;
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);		/* a row longer than the stride */
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1, p.height = sh + 9;
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);		/* past the BO */
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1, p.width = 0;
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1, p.pad = 1;
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);		/* linear: pad 0 */
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1;
+  p.flags = DRM_RISCOS_PRESENT_SRC_TILED_4X4, p.pad = 62;	/* padded height not 4 rows */
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);
+  p.pad = 64, p.uif_height_or_stride = 120 * 4;		/* padded width short of the frame */
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);
+  p.flags = DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64, p.uif_height_or_stride = 144 * 4;	/* not 64 wide */
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);
+  struct drm_riscos_present_rect neg = { 0, 0, -1, 4, 0, 0 };
+  p = base, p.rects = (uintptr_t) &neg, p.rect_count = 1;
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1;
+  CHECK (present (f, &p, _IOC (_IOC_WRITE, 'R', 0x04, 40)) == -ETNA_EINVAL);
+  CHECK (present (f, &p, _IOC (_IOC_READ, 'R', 0x04, 56)) == -ETNA_EINVAL);
+  CHECK (present (f, &p, _IOC (_IOC_WRITE, 'R', 0x05, 56)) == -ETNA_ENOTTY);
+  sim.screen_ret = -ETNA_EBUSY;				/* a cached screen */
+  CHECK (present (f, &p, 0) == -ETNA_EBUSY);
+  sim.screen_ret = -ETNA_EINVAL;			/* 8 bpp, say */
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);
+  CHECK (gpu->stats.present_refused == refused + 23);
+  sim.screen_ret = 0;
+  /* a narrow rectangle (under 16 pixels) and every rectangle clipped away */
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  r[0] = (struct drm_riscos_present_rect) { 16, 4, 15, 40, 0, 0 };
+  r[1] = (struct drm_riscos_present_rect) { 16, 4, 0, 40, 0, 0 };
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 2;
+  copies = sim.rs_copies;
+  CHECK (present (f, &p, 0) == 0 && p.out_sync == 0 && sim.rs_copies == copies);
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 2, 1));
+  r[0] = (struct drm_riscos_present_rect) { 330, 4, 15, 40, 0, 0 };
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  p = base, p.rects = (uintptr_t) r, p.rect_count = 1;
+  CHECK (present (f, &p, 0) == 0 && p.out_sync == 0);
+  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 0, 1));
+  CHECK (sim.errors == 0);
+
+  /* the staging buffer and the screen's mapping go at the end */
+  etna_close (gpu, f);
+  etna_fini (gpu);
+  CHECK (gpu->staging_bo == 0 && gpu->screen_mapped_pages == 0);
+  CHECK (gpu->pt[(ETNA_SCREEN_IOVA - GPU_MEM_START) / ETNA_PAGE] == SIM_BAD_PA);
+  CHECK (gpu->pages_used == 0);
+}
+
 int
 main (void)
 {
@@ -865,6 +1439,7 @@ main (void)
   test_hang ();
   test_clear ();
   test_poll ();
+  test_present ();
   printf ("sim: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }
