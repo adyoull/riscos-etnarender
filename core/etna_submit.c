@@ -152,6 +152,7 @@ recover (struct etna_dev *gpu, struct etna_job *guilty, int all)
   unsigned s = plat_irq_off ();
   if (guilty)
     etna_record_hang (gpu, guilty);
+  etna_pctr_sample (gpu);		/* (0.07) what the counters held */
   etnaviv_gpu_recover_hang (gpu);
   for (struct etna_job *job = gpu->head; job; job = job->next)
     {
@@ -174,6 +175,7 @@ recover (struct etna_dev *gpu, struct etna_job *guilty, int all)
 	  gpu->stats.requeued++;
 	}
     }
+  etna_pctr_program (gpu);		/* (0.07) the reset set the counters back */
   etna_pump (gpu);
   plat_irq_restore (s);
 }
@@ -193,6 +195,10 @@ etna_service (struct etna_dev *gpu)
       etna_poll (gpu);
       plat_irq_restore (s);
     }
+
+  /* (0.07) the performance counters' totals */
+  if (gpu->pctr.n)
+    etna_pctr_sample (gpu);
 
   /* GPU time, for the statistics: the time since the last look counts
      as busy, to the file whose job was on the GPU then, if one was. An

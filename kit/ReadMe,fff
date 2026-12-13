@@ -1,4 +1,4 @@
-EtnaRender test kit 6 (EtnaRender 0.06, 13 December 2026)
+EtnaRender test kit 7 (EtnaRender 0.07, 13 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -109,6 +109,11 @@ For example: *RMLoad <this folder>.EtnaRender NoIRQ KeepClocks
 Commands
 --------
 *EtnaRender   what the driver knows and has done
+*EtnaRender counters <event> ...   (0.07) counts up to 32 of the GPU's
+              performance counter events, by number or name, for every
+              program; *EtnaRender counters shows the totals, ... list
+              the 47 events, ... off stops them. Check counts six through
+              its tests and adds their totals to Results.
 *EtnaPower    the computer's power and clock settings for the processor
 *EtnaReset    gets the processor going again after a program failed
 

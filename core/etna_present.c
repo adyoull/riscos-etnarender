@@ -568,6 +568,7 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
       if (ret)
 	goto out;
       gpu->last_present_seq = seq;
+      gpu->stats.present_frames_gpu++;	/* (0.07) */
     }
 
   if (cpu_part)

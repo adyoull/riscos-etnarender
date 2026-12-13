@@ -1429,6 +1429,146 @@ test_present (void)
   CHECK (gpu->pages_used == 0);
 }
 
+/* ---- (0.07) the performance counters ---- */
+
+static uint32_t
+event_named (const char *name)
+{
+  for (uint32_t e = 0; e < etna_pctr_count (); e++)
+    if (!strcmp (etna_pctr_name (e, 0), name))
+      return e;
+  CHECK (!"an event by that name");
+  return 0;
+}
+
+static uint64_t
+total_of (uint32_t event)
+{
+  for (uint32_t i = 0; i < gpu->pctr.n; i++)
+    if (gpu->pctr.events[i] == event)
+      return gpu->pctr.total[i];
+  return ~0ull;
+}
+
+static void
+test_counters (void)
+{
+  start ();
+  CHECK (etna_init (gpu) == 0);
+  int f = etna_open (gpu, 0);
+  const char *desc = 0;
+  CHECK (etna_pctr_count () == 47);
+  CHECK (!strcmp (etna_pctr_name (0, &desc), "HI-TOTAL_READ_BYTES8") && strstr (desc, "hi-total-read-bytes"));
+  CHECK (!strcmp (etna_pctr_name (46, 0), "MC-TOTAL_WRITE_REQ_8B_FROM_PIPELINE"));
+  CHECK (etna_pctr_name (47, &desc) == 0);
+  uint32_t cyc = event_named ("HI-TOTAL_CYCLES"), idle = event_named ("HI-IDLE_CYCLES");
+  uint32_t drawn = event_named ("PE-PIXEL_COUNT_DRAWN_BY_COLOR_PIPE");
+  uint32_t bytes = event_named ("HI-TOTAL_READ_BYTES8");
+  uint32_t shc = event_named ("SH-SHADER_CYCLES"), txm = event_named ("TX-CACHE_MISS_COUNT");
+  uint32_t vsi = event_named ("SH-VS_INST_COUNTER");
+
+  /* refused: an event past the last, more than 32 */
+  uint32_t bad[33] = { 47 };
+  CHECK (etna_pctr_select (gpu, bad, 1, 7) == -ETNA_EINVAL && gpu->pctr.n == 0);
+  memset (bad, 0, sizeof bad);
+  CHECK (etna_pctr_select (gpu, bad, 33, 7) == -ETNA_EINVAL && gpu->pctr.n == 0);
+  CHECK (sim.regs[VIVS_PM_POWER_CONTROLS / 4] & VIVS_PM_POWER_CONTROLS_ENABLE_MODULE_CLOCK_GATING);
+
+  /* counting: module clock gating off while it does */
+  uint32_t ev[7] = { cyc, drawn, bytes, shc, txm, idle, vsi };
+  CHECK (nop_job (f) == 1 && wait_fence (f, 1, 10) == 0);
+  uint32_t t0 = sim.now_cs;
+  CHECK (etna_pctr_select (gpu, ev, 7, 7) == 0 && gpu->pctr.n == 7 && gpu->pctr.owner == 7);
+  CHECK (!(sim.regs[VIVS_PM_POWER_CONTROLS / 4] & VIVS_PM_POWER_CONTROLS_ENABLE_MODULE_CLOCK_GATING));
+  CHECK (gpu->pctr.gating_off && gpu->pctr.have == 0x7f);
+  for (int i = 0; i < 5; i++)
+    {
+      int fence = nop_job (f);
+      CHECK (fence > 0 && wait_fence (f, (uint32_t) fence, 10) == 0);
+    }
+  sim.now_cs += 3;			/* (the model's jobs take no time) */
+  etna_pctr_sample (gpu);
+#define STEP(r, fld, p) ((uint64_t) sim_pctr_step (r, fld, p))
+  CHECK (total_of (drawn) == 5 * (STEP (VIVS_MC_PROFILE_PE_READ, 2, 0) + STEP (VIVS_MC_PROFILE_PE_READ, 2, 1)));
+  CHECK (total_of (bytes) == 5 * (STEP (VIVS_HI_PROFILE_READ_BYTES8, 0, 0) + STEP (VIVS_HI_PROFILE_READ_BYTES8, 0, 1)));
+  CHECK (total_of (shc) == 5 * STEP (VIVS_MC_PROFILE_SH_READ, 4, 0));
+  CHECK (total_of (vsi) == 5 * (STEP (VIVS_MC_PROFILE_SH_READ, 9, 0) + STEP (VIVS_MC_PROFILE_SH_READ, 9, 1)));
+  CHECK (total_of (txm) == 5 * STEP (VIVS_MC_PROFILE_TX_READ, 7, 0));
+  CHECK (total_of (cyc) == (uint64_t) (sim.now_cs - t0) * 5280000u && sim.now_cs > t0);
+  CHECK (total_of (idle) == total_of (cyc));	/* (the GC2000: the same register) */
+  CHECK (sim.pctr_gated_reads == 0 && sim.pctr_busy_pipe_selects == 0 && sim.errors == 0);
+  /* each pixel pipe read, and pipe 0 chosen again */
+  CHECK ((sim.regs[VIVS_HI_CLOCK_CONTROL / 4] & VIVS_HI_CLOCK_CONTROL_DEBUG_PIXEL_PIPE__MASK) == 0);
+
+  /* 64-bit totals across the counters' wrapping: each job adds more
+     than a quarter of 2^32 */
+  sim.pctr_scale = 0x40000001;
+  CHECK (etna_pctr_select (gpu, ev, 7, 0) == 0);
+  for (int i = 0; i < 9; i++)
+    {
+      int fence = nop_job (f);
+      CHECK (fence > 0 && wait_fence (f, (uint32_t) fence, 10) == 0);
+    }
+  etna_pctr_sample (gpu);
+  uint64_t d0 = (uint32_t) (STEP (VIVS_MC_PROFILE_PE_READ, 2, 0) * 0x40000001u);
+  uint64_t d1 = (uint32_t) (STEP (VIVS_MC_PROFILE_PE_READ, 2, 1) * 0x40000001u);
+  uint64_t dsum = (uint32_t) (d0 + d1);
+  CHECK (total_of (drawn) == 9 * dsum && total_of (drawn) > 0xFFFFFFFFull);
+  CHECK (total_of (shc) == 9 * (uint64_t) (uint32_t) (STEP (VIVS_MC_PROFILE_SH_READ, 4, 0) * 0x40000001u));
+  sim.pctr_scale = 0;
+  /* the cycle counter goes round in 813 cs at 528 MHz: looks 700 cs apart keep up */
+  CHECK (etna_pctr_select (gpu, &cyc, 1, 0) == 0);
+  t0 = sim.now_cs;
+  for (int i = 0; i < 10; i++)
+    {
+      sim.now_cs += 700;
+      etna_service (gpu);
+    }
+  CHECK (gpu->pctr.total[0] == 7000ull * 5280000u && gpu->pctr.total[0] > 0xFFFFFFFFull);
+
+  /* a job on the GPU: the per-pipe counters wait for an idle moment
+     (no pixel pipe chosen while it runs), the others are read */
+  CHECK (etna_pctr_select (gpu, ev, 7, 0) == 0);
+  sim.freeze = 1;
+  int fence = nop_job (f);
+  CHECK (fence > 0);
+  uint32_t waits = gpu->pctr.pipe_waits;
+  etna_pctr_sample (gpu);
+  CHECK (gpu->pctr.pipe_waits == waits + 3);	/* drawn, bytes, vsi */
+  CHECK (sim.pctr_busy_pipe_selects == 0);
+  sim.freeze = 0;
+  CHECK (wait_fence (f, (uint32_t) fence, 10) == 0);
+  etna_pctr_sample (gpu);
+  CHECK (total_of (drawn) == STEP (VIVS_MC_PROFILE_PE_READ, 2, 0) + STEP (VIVS_MC_PROFILE_PE_READ, 2, 1));
+  CHECK (total_of (txm) == STEP (VIVS_MC_PROFILE_TX_READ, 7, 0));
+
+  /* a hang and its reset: what was counted is kept, counting goes on,
+     gating off again after the reset turned it on */
+  sim.freeze_at_stall = 1;
+  uint32_t stall[2] = { VIV_FE_STALL_HEADER_OP_STALL,
+			VIV_FE_STALL_TOKEN_FROM (SYNC_RECIPIENT_FE) | VIV_FE_STALL_TOKEN_TO (SYNC_RECIPIENT_PE) };
+  uint64_t before = total_of (txm), drawn_before = total_of (drawn);
+  fence = submit (f, stall, 2, 0, 0, 0, 0, 0);
+  CHECK (fence > 0 && wait_fence (f, (uint32_t) fence, 400) == 0);
+  CHECK (gpu->stats.resets == 1 && sim.resets == 2);
+  sim.freeze_at_stall = 0;
+  CHECK (!(sim.regs[VIVS_PM_POWER_CONTROLS / 4] & VIVS_PM_POWER_CONTROLS_ENABLE_MODULE_CLOCK_GATING));
+  CHECK (total_of (txm) == before && total_of (drawn) == drawn_before);
+  fence = nop_job (f);
+  CHECK (fence > 0 && wait_fence (f, (uint32_t) fence, 10) == 0);
+  etna_pctr_sample (gpu);
+  CHECK (total_of (txm) == before + STEP (VIVS_MC_PROFILE_TX_READ, 7, 0));
+  CHECK (total_of (drawn) == drawn_before + STEP (VIVS_MC_PROFILE_PE_READ, 2, 0) + STEP (VIVS_MC_PROFILE_PE_READ, 2, 1));
+
+  /* stopped: gating on again */
+  CHECK (etna_pctr_select (gpu, 0, 0, 0) == 0 && gpu->pctr.n == 0);
+  CHECK (sim.regs[VIVS_PM_POWER_CONTROLS / 4] & VIVS_PM_POWER_CONTROLS_ENABLE_MODULE_CLOCK_GATING);
+  CHECK (!gpu->pctr.gating_off && gpu->pctr.selects == 5);
+  CHECK (sim.pctr_gated_reads == 0 && sim.pctr_busy_pipe_selects == 0 && sim.errors == 0);
+#undef STEP
+  etna_fini (gpu);
+}
+
 int
 main (void)
 {
@@ -1440,6 +1580,7 @@ main (void)
   test_clear ();
   test_poll ();
   test_present ();
+  test_counters ();
   printf ("sim: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

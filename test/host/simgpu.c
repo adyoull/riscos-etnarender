@@ -314,6 +314,103 @@ rs_kick (void)
     }
 }
 
+/* ---- (0.07) the performance counters ---- */
+
+/* which configuration register and field drives each domain's read
+   register (state_hi.xml.h), and whether it is kept per pixel pipe */
+static int
+pctr_domain (uint32_t read, uint32_t *config, uint32_t *shift)
+{
+  switch (read)
+    {
+    case VIVS_MC_PROFILE_FE_READ: *config = VIVS_MC_PROFILE_CONFIG0; *shift = 0; return 1;
+    case VIVS_MC_PROFILE_PE_READ: *config = VIVS_MC_PROFILE_CONFIG0; *shift = 16; return 1;
+    case VIVS_MC_PROFILE_SH_READ: *config = VIVS_MC_PROFILE_CONFIG0; *shift = 24; return 1;
+    case VIVS_MC_PROFILE_PA_READ: *config = VIVS_MC_PROFILE_CONFIG1; *shift = 0; return 1;
+    case VIVS_MC_PROFILE_SE_READ: *config = VIVS_MC_PROFILE_CONFIG1; *shift = 8; return 1;
+    case VIVS_MC_PROFILE_RA_READ: *config = VIVS_MC_PROFILE_CONFIG1; *shift = 16; return 1;
+    case VIVS_MC_PROFILE_TX_READ: *config = VIVS_MC_PROFILE_CONFIG1; *shift = 24; return 1;
+    case VIVS_MC_PROFILE_MC_READ: *config = VIVS_MC_PROFILE_CONFIG2; *shift = 0; return 1;
+    case VIVS_MC_PROFILE_HI_READ: *config = VIVS_MC_PROFILE_CONFIG2; *shift = 8; return 1;
+    }
+  return 0;
+}
+
+uint32_t
+sim_pctr_step (uint32_t read_reg, uint32_t field, uint32_t pipe)
+{
+  return 1000u + read_reg * 3u + field * 37u + pipe * 501u;
+}
+
+uint32_t
+sim_pctr_cycles (void)
+{
+  return sim.pctr_cycles_base + sim.now_cs * 10000u * (sim.pctr_mhz ? sim.pctr_mhz : 528u);
+}
+
+static unsigned
+pctr_pipe (void)
+{
+  return (sim.regs[VIVS_HI_CLOCK_CONTROL / 4] & VIVS_HI_CLOCK_CONTROL_DEBUG_PIXEL_PIPE__MASK)
+    >> VIVS_HI_CLOCK_CONTROL_DEBUG_PIXEL_PIPE__SHIFT;
+}
+
+/* a job on the GPU: the front end isn't parked in its wait loop */
+static int
+fe_busy (void)
+{
+  if (!sim.running)
+    return 0;
+  uint32_t *p = fe_ptr (sim.pc), *l = fe_ptr (sim.pc + 8);
+  return !(p && (p[0] >> 27) == FE_OPCODE_WAIT && l && (l[0] >> 27) == FE_OPCODE_LINK && l[1] == sim.pc);
+}
+
+static void
+pctr_job (void)
+{
+  uint32_t k = sim.pctr_scale ? sim.pctr_scale : 1;
+  for (uint32_t r = 0; r < 0x80; r++)
+    for (uint32_t f = 0; f < 32; f++)
+      for (uint32_t pp = 0; pp < 2; pp++)
+	sim.pctr[r][f][pp] += k * sim_pctr_step (0x400 + r * 4, f, pp);
+  for (uint32_t b = 0; b < 2; b++)
+    for (uint32_t pp = 0; pp < 2; pp++)
+      sim.pctr_bytes[b][pp] += k * sim_pctr_step (b ? VIVS_HI_PROFILE_WRITE_BYTES8 : VIVS_HI_PROFILE_READ_BYTES8, 0, pp);
+}
+
+/* a read of a counter register, or -1 if reg isn't one */
+static int64_t
+pctr_read (uint32_t reg)
+{
+  uint32_t config, shift;
+  unsigned pipe = pctr_pipe () & 1;
+  if (reg == VIVS_MC_PROFILE_CYCLE_COUNTER || reg == VIVS_HI_PROFILE_TOTAL_CYCLES)
+    return sim_pctr_cycles ();
+  int gated = (sim.regs[VIVS_PM_POWER_CONTROLS / 4] & VIVS_PM_POWER_CONTROLS_ENABLE_MODULE_CLOCK_GATING) != 0;
+  if (reg == VIVS_HI_PROFILE_READ_BYTES8 || reg == VIVS_HI_PROFILE_WRITE_BYTES8)
+    {
+      if (gated)
+	{
+	  sim.pctr_gated_reads++;
+	  return 0;
+	}
+      return sim.pctr_bytes[reg == VIVS_HI_PROFILE_WRITE_BYTES8][pipe];
+    }
+  if (!pctr_domain (reg, &config, &shift))
+    return -1;
+  if (reg == VIVS_MC_PROFILE_FE_READ)
+    return 0;				/* (the hang check's current primitive: not modelled) */
+  if (gated)
+    {
+      sim.pctr_gated_reads++;
+      return 0;
+    }
+  uint32_t field = (sim.regs[config / 4] >> shift) & 0xff;
+  if (field >= 32)
+    return 0;
+  return sim.pctr[(reg - 0x400) / 4][field][pipe];
+}
+
 static void
 load_state (uint32_t st, uint32_t value)
 {
@@ -326,6 +423,7 @@ load_state (uint32_t st, uint32_t value)
       if (!(value & VIVS_GL_EVENT_FROM_PE))
 	bad ("event not from the PE", value);
       sim.regs[VIVS_HI_INTR_ACKNOWLEDGE / 4] |= 1u << (value & 0x1f);
+      pctr_job ();			/* (0.07) */
       if (sim.mmu_exception_at && sim.events == sim.mmu_exception_at)
 	sim.regs[VIVS_HI_INTR_ACKNOWLEDGE / 4] |= VIVS_HI_INTR_ACKNOWLEDGE_MMU_EXCEPTION;
       break;
@@ -476,6 +574,9 @@ etna_rd (struct etna_dev *gpu, uint32_t reg)
     case VIVS_FE_DMA_ADDRESS:
       return sim.pc;
     }
+  int64_t c = pctr_read (reg);		/* (0.07) */
+  if (c >= 0)
+    return (uint32_t) c;
   return sim.regs[reg / 4];
 }
 
@@ -498,10 +599,19 @@ etna_wr (struct etna_dev *gpu, uint32_t reg, uint32_t val)
       sim.freeze = 0;
       sim.semaphore = 0;
       memset (sim.state, 0, sizeof sim.state);
+      memset (sim.pctr, 0, sizeof sim.pctr);	/* (0.07) */
+      memset (sim.pctr_bytes, 0, sizeof sim.pctr_bytes);
+      sim.pctr_cycles_base = 0u - sim.now_cs * 10000u * (sim.pctr_mhz ? sim.pctr_mhz : 528u);
       uint32_t keep = val;
       memset (sim.regs, 0, sizeof sim.regs);
       sim.regs[reg / 4] = keep;
       return;
+    }
+  if (reg == VIVS_HI_CLOCK_CONTROL
+      && (val & VIVS_HI_CLOCK_CONTROL_DEBUG_PIXEL_PIPE__MASK) && fe_busy ())
+    {
+      sim.pctr_busy_pipe_selects++;	/* (0.07) Linux: "to prevent GPU hang" */
+      bad ("pixel pipe chosen while a job was on the GPU", val);
     }
   if (reg == VIVS_FE_COMMAND_CONTROL && (val & VIVS_FE_COMMAND_CONTROL_ENABLE))
     {

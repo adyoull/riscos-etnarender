@@ -61,8 +61,9 @@
 #include "plat_imx6.h"
 #include "risc3d/r3d_stats.h"
 #include "risc3d/r3d_present.h"
+#include "imx6_sensors.h"
 
-#define VERSION 6		/* 0.06 */
+#define VERSION 7		/* 0.07 */
 #define SWI_BASE 0xC3D80
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -74,7 +75,9 @@
 #define RISC3D_Register		0x5AF81		/* allocated 18 Nov 2026 */
 #define OS_SWINumberFromString	0x39
 #define TaskManager_TaskNameFromHandle 0x42680
-#define R3D_FLAGS (1u | 1u << 3 | 1u << 5 | R3D_FLAG_PRESENT)	/* a DRM device; hardware; statistics; (0.06) present */
+#define R3D_FLAGS (1u | 1u << 3 | 1u << 5 | 1u << 6 | R3D_FLAG_PRESENT)	/* a DRM device; hardware; statistics; (0.07) counters; (0.06) present */
+#define OS_CallEvery		0x3C
+#define OS_RemoveTickerEvent	0x3D
 /* The 3D core's interrupt is SPI 9 (Linux's imx6qdl.dtsi), which is GIC
    interrupt 41. RISC OS's device number for it on the i.MX6 HAL is
    taken to be the GIC's number: NOT CONFIRMED on hardware, so it can be
@@ -85,6 +88,7 @@
 #define HAL_IRQClear 3
 
 void irq_entry (void);
+void ticker_entry (void);
 void driver_entry (void);
 void call_hal (unsigned arg, void *routine, unsigned sb);
 
@@ -103,6 +107,7 @@ static oserror *up_failed;		/* the GPU wouldn't start: not tried again */
 static char log_path[128];
 static uint32_t logged_once;
 static int failure_logged;
+static int ticking;			/* (0.07) the counters' ticker is on */
 
 ERROR_BLOCK (err_swi, 0x1E6, "SWI value out of range for module EtnaRender");
 ERROR_BLOCK (err_file, 0x81D380, "Not an EtnaRender file");
@@ -112,6 +117,11 @@ ERROR_BLOCK (err_mmu2, 0x81D383, "This GPU core has the newer MMU (version 2), w
 ERROR_BLOCK (err_files, 0x81D384, "Too many EtnaRender files are open");
 ERROR_BLOCK (err_mem, 0x81D385, "Not enough memory for EtnaRender");
 ERROR_BLOCK (err_sync, 0x81D386, "EtnaRender takes its work through EtnaRender_Ioctl, not RISC3D_Sync");
+/* (0.07) the performance counters */
+ERROR_BLOCK (err_event, 0x81D38C, "There is no such EtnaRender counter event");
+ERROR_BLOCK (err_select, 0x81D38D, "EtnaRender counts up to 32 events, chosen from those *EtnaRender counters list shows");
+ERROR_BLOCK (err_reason, 0x81D38E, "RISC3D asked EtnaRender's counters for something it doesn't know");
+ERROR_BLOCK (err_syntax, 0x81D38F, "Syntax: *EtnaRender [counters [list | off | <event> ...]]");
 
 static unsigned
 this_task (void)
@@ -276,6 +286,19 @@ statistics (regs *r)
   s->clock_mhz = s->clock_max_mhz = dev->base_rate_core / 1000000;
   s->resets = dev->stats.resets;
   s->timeouts = dev->stats.timeouts;
+  /* (0.07) frames the GPU copied to the screen; the chip's temperature
+     and the ARM's clock when they can be read */
+  s->flags |= R3D_STATS_PRESENTS;
+  s->presents = dev->stats.present_frames_gpu;
+  int32_t mc;
+  if (imx6_temperature_mc (&mc))
+    {
+      s->flags |= R3D_STATS_TEMPERATURE;
+      s->temp_mc = mc;
+    }
+  s->arm_mhz = imx6_arm_mhz ();
+  if (s->arm_mhz)
+    s->flags |= R3D_STATS_ARM_CLOCK;
   memcpy (s->engine[0].name, "3D", 3);
   s->engine[0].jobs = dev->stats.jobs;
   s->engine[0].busy_ns = (uint64_t) dev->stats.busy_cs * 10000000u;
@@ -392,6 +415,110 @@ recover (int all, int report)
   return 0;
 }
 
+/* ---- (0.07) the GPU's performance counters (reason 7) ---- */
+
+/* what a read gives: V3DRender 0.45's layout (RISC3D's struct
+   r3d_counters, 400 bytes) */
+struct counters_block
+{
+  uint32_t count;
+  uint32_t events[32];
+  uint32_t task;
+  uint64_t now_ns;
+  uint64_t values[32];
+};
+
+/* While a selection counts, a look once a second (the ticker), so that
+   no counter goes round 2^32 between looks: the core clock's does in
+   about 7 s. In the ticker (interrupts off, no SWI). */
+void
+ticker_c (void)
+{
+  if (dev && inited && dev->pctr.n)
+    etna_pctr_sample (dev);
+}
+
+static void
+ticker (int on)
+{
+  if (on && !ticking)
+    {
+      regs r = {{ 99, (unsigned) ticker_entry, (unsigned) private_word }};
+      ticking = !swix_regs (OS_CallEvery, &r);
+    }
+  else if (!on && ticking)
+    {
+      regs r = {{ (unsigned) ticker_entry, (unsigned) private_word }};
+      swix_regs (OS_RemoveTickerEvent, &r);
+      ticking = 0;
+    }
+}
+
+static oserror *gpu_up (void);
+
+static oserror *
+counters_select (const uint32_t *events, uint32_t n, unsigned owner)
+{
+  if (n)
+    {
+      oserror *e = gpu_up ();		/* (they are the hardware's) */
+      if (e)
+	return e;
+    }
+  else if (!inited)
+    return 0;
+  if (etna_pctr_select (dev, events, n, owner))
+    return ERR (err_select);
+  ticker (dev->pctr.n != 0);
+  return 0;
+}
+
+static oserror *
+counters (regs *r)
+{
+  switch (r->r[1])
+    {
+    case 0:				/* list: r2 = an event -> r0 -> name, r1 -> description */
+      {
+	const char *desc = 0, *name = etna_pctr_name (r->r[2], &desc);
+	if (!name)
+	  return ERR (err_event);
+	r->r[0] = (unsigned) name;
+	r->r[1] = (unsigned) desc;
+	return 0;
+      }
+    case 1:				/* select: r2 -> r3 event numbers; none stops */
+      if (r->r[3] && !r->r[2])
+	return ERR (err_select);
+      return counters_select ((const uint32_t *) r->r[2], r->r[3], this_task ());
+    case 2:				/* read: r2 -> buffer, r3 = its size -> r3 = the size written */
+      {
+	struct counters_block b;
+	memset (&b, 0, sizeof b);
+	if (inited)
+	  {
+	    etna_pctr_sample (dev);
+	    unsigned irqflags = plat_irq_off ();
+	    b.count = dev->pctr.n;
+	    b.task = dev->pctr.owner;
+	    for (uint32_t i = 0; i < dev->pctr.n; i++)
+	      {
+		b.events[i] = dev->pctr.events[i];
+		b.values[i] = dev->pctr.total[i];
+	      }
+	    plat_irq_restore (irqflags);
+	  }
+	b.now_ns = (uint64_t) plat_time_cs () * 10000000u;
+	uint32_t n = r->r[3] < sizeof b ? r->r[3] : sizeof b;
+	if (r->r[2])
+	  memcpy ((void *) r->r[2], &b, n);
+	r->r[3] = r->r[2] ? n : sizeof b;
+	return 0;
+      }
+    }
+  return ERR (err_reason);
+}
+
 /* RISC3D's calls: r0 = 0 open -> r0 = our file; 1 close r1 = file;
    2 sync: not for this kind of driver; 3 describe: r0 = 0, on a GPU;
    4 hardware; 6 statistics */
@@ -424,6 +551,8 @@ driver_call (regs *r)
     case 6:
       statistics (r);
       return 0;
+    case 7:				/* (0.07) counters (RISC3D 0.13) */
+      return counters (r);
     case R3D_DRIVER_PRESENT:
       /* (0.06) RISC3D_Present, as RISC3D proposed it for its 0.16 (see
 	 include/risc3d/r3d_present.h): r1 = file, r2 -> struct
@@ -535,6 +664,10 @@ mod_service (regs *r)
 	 (V3DRender 0.36) */
       if (r->r[0] != 0 || !inited)
 	break;
+      /* (0.07) a task that chose the counters and has gone: they stop
+	 (not ones chosen from the command line, which have no task) */
+      if (dev->pctr.n && dev->pctr.owner && dev->pctr.owner == r->r[2])
+	counters_select (0, 0, 0);
       for (int f = 0; f < ETNA_MAX_FILES; f++)
 	if (dev->files[f].used && dev->files[f].owner && dev->files[f].owner == r->r[2])
 	  etna_close (dev, f);
@@ -563,6 +696,7 @@ oserror *
 mod_final (int fatal)
 {
   log_text (fatal ? "final (fatal)" : "final");
+  ticker (0);				/* (0.07) */
   deregister_risc3d ();
   if (dev && inited)
     etna_fini (dev);
@@ -1039,6 +1173,108 @@ show_hang (const char *what, const struct etna_hang *h)
     }
 }
 
+/* (0.07) an event by number or by name (any case) -> 1 */
+static int
+parse_event (const char *t, uint32_t *ev)
+{
+  if (*t >= '0' && *t <= '9')
+    {
+      *ev = parse_dec (t);
+      return 1;
+    }
+  for (uint32_t e = 0; e < etna_pctr_count (); e++)
+    {
+      const char *name = etna_pctr_name (e, 0);
+      int i = 0;
+      for (; name[i]; i++)
+	{
+	  char a = t[i], b = name[i];
+	  if (a >= 'a' && a <= 'z')
+	    a = (char) (a - 32);
+	  if (a != b)
+	    break;
+	}
+      if (!name[i] && t[i] <= ' ')
+	{
+	  *ev = e;
+	  return 1;
+	}
+    }
+  return 0;
+}
+
+static void
+write_u64 (uint64_t v)
+{
+  /* (the low 32 bits in full, and how many times 2^32 above) */
+  if (v >> 32)
+    {
+      write_dec ((uint32_t) (v >> 32));
+      write0 (" x 2^32 + ");
+    }
+  write_dec ((uint32_t) v);
+}
+
+/* *EtnaRender counters [list | off | <event> ...] */
+static oserror *
+counters_command (const char *tail)
+{
+  uint32_t ev[ETNA_PCTR_MAX + 1], n = 0;
+  while (*tail == ' ')
+    tail++;
+  if (*tail < ' ')
+    {
+      if (!inited || !dev->pctr.n)
+	{
+	  write0 ("No counters are counting (*EtnaRender counters <event> ... starts them; *EtnaRender counters list shows the events)");
+	  newline ();
+	  return 0;
+	}
+      etna_pctr_sample (dev);
+      for (uint32_t i = 0; i < dev->pctr.n; i++)
+	{
+	  write_dec (dev->pctr.events[i]);
+	  write0 (" ");
+	  write0 (etna_pctr_name (dev->pctr.events[i], 0));
+	  write0 (": ");
+	  write_u64 (dev->pctr.total[i]);
+	  newline ();
+	}
+      return 0;
+    }
+  if (word_is (tail, "list"))
+    {
+      for (uint32_t e = 0; e < etna_pctr_count (); e++)
+	{
+	  const char *desc;
+	  write_dec (e);
+	  write0 (" ");
+	  write0 (etna_pctr_name (e, &desc));
+	  write0 (": ");
+	  write0 (desc);
+	  newline ();
+	}
+      return 0;
+    }
+  if (word_is (tail, "off"))
+    return counters_select (0, 0, 0);
+  while (*tail >= ' ')
+    {
+      if (n >= ETNA_PCTR_MAX)
+	return ERR (err_select);
+      if (!parse_event (tail, &ev[n]))
+	return ERR (err_event);
+      if (ev[n] >= etna_pctr_count ())
+	return ERR (err_event);
+      n++;
+      while (*tail > ' ')
+	tail++;
+      while (*tail == ' ')
+	tail++;
+    }
+  return counters_select (ev, n, 0);
+}
+
 oserror *
 mod_command (int index, const char *tail, int argc)
 {
@@ -1078,6 +1314,15 @@ mod_command (int index, const char *tail, int argc)
 	      : "They were as Linux sets them already.");
       newline ();
       return 0;
+    }
+
+  while (*tail == ' ')
+    tail++;
+  if (argc > 0 && *tail >= ' ')
+    {
+      if (!word_is (tail, "counters"))
+	return ERR (err_syntax);
+      return counters_command (tail + 8);
     }
 
   if (inited)
@@ -1205,6 +1450,19 @@ mod_command (int index, const char *tail, int argc)
       write0 (", at &");
       write_hex8 (dev->screen_mapped_pa);
     }
+  newline ();
+  write0 ("Counters:              ");
+  if (dev->pctr.n)
+    {
+      write_dec (dev->pctr.n);
+      write0 (" events counting (*EtnaRender counters shows them); ");
+      write_dec (dev->pctr.samples);
+      write0 (" looks, ");
+      write_dec (dev->pctr.pipe_waits);
+      write0 (" per-pipe reads left for an idle moment");
+    }
+  else
+    write0 ("not counting (*EtnaRender counters list shows the events)");
   newline ();
   show_hang ("First hang", &s->first_hang);
   if (s->timeouts > 1)

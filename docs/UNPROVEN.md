@@ -166,3 +166,19 @@ against Mesa's rules, not the hardware's behaviour.
     finishes its last job before mapping a moved screen, but a mode
     change itself doesn't wait for it: a job queued just before could
     write the old screen's memory. The window is one present's GPU time.
+23. **(0.07) The performance counters.** Linux reads them only at a sync
+    point, with the front end stopped between two jobs. EtnaRender reads
+    the per-pipe ones (choosing pixel pipe 1 in VIVS_HI_CLOCK_CONTROL,
+    then 0 again) while the front end loops in its WAIT/LINK with no
+    job, and the others (a profile-configuration write, then a read)
+    at any time, as Linux's own hang check does with the FE domain. That
+    neither disturbs a running GC2000 is the kit's to show: Check counts
+    six events through EtnaCheck. Also unproven: that the counters are
+    free running and not cleared by choosing them (Linux and Mesa assume
+    so), that they keep counting with module clock gating off and the
+    debug registers on, and what HI-IDLE_CYCLES counts on the GC2000.
+24. **(0.07) The temperature.** The fuse's 25 C count and Linux's
+    i.MX6Q constants; that RISC OS doesn't use TEMPMON itself (the first
+    look sets it measuring once a second if it was off or idle); and
+    the ARM clock read from PLL1, CCSR and CACRR. The ARMX6's own
+    figures (792 or 996 MHz; a sensible temperature) will say.

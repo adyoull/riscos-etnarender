@@ -37,6 +37,7 @@ GPU_LOG = 0x60000000            # where OS_Memory 13 maps things
 ANATOP_LOG = 0x61000000
 CCM_LOG = 0x62000000
 GPC_LOG = 0x63000000
+OCOTP_LOG = 0x64000000          # (0.07) the fuses (temperature calibration)
 HAL_CLEAR = RETURN + 0x100      # a HAL routine: counts, returns
 IRQ_STACK = 0x31000000
 AREA_BASE = 0x80000000          # dynamic areas are given out from here
@@ -56,6 +57,18 @@ GL_PIPE_SELECT, GL_EVENT, GL_FLUSH_MMU = 0x3800, 0x3804, 0x3810
 RS_KICKER, RS_CONFIG, RS_DEST_STRIDE, RS_WINDOW_SIZE = 0x1600, 0x1604, 0x1614, 0x1620
 RS_CLEAR_CONTROL, RS_FILL_VALUE, RS_PIPE_DEST_ADDR, RS_PIPE_OFFSET = 0x163C, 0x1640, 0x16E0, 0x1700
 RS_SOURCE_STRIDE, RS_PIPE_SOURCE_ADDR = 0x160C, 0x16C0
+# (0.07) the performance counters' registers
+PM_POWER_CONTROLS = 0x100
+MC_PROFILE_CYCLE_COUNTER, HI_PROFILE_TOTAL_CYCLES = 0x438, 0x078
+HI_PROFILE_READ_BYTES8, HI_PROFILE_WRITE_BYTES8 = 0x040, 0x044
+PCTR_DOMAINS = {0x450: (0x470, 0), 0x454: (0x470, 16), 0x45C: (0x470, 24), 0x460: (0x474, 0),
+                0x464: (0x474, 8), 0x448: (0x474, 16), 0x44C: (0x474, 24), 0x468: (0x478, 0),
+                0x46C: (0x478, 8)}
+
+
+def pctr_step(read, field, pipe):
+    """what each job adds to a counter (the model's own)"""
+    return 1000 + read * 3 + field * 37 + pipe * 501
 
 checks = failures = 0
 
@@ -78,13 +91,29 @@ class IMX6(Machine):
         self.name = name
         uc.mem_write(NAME_AT, (name or "").encode() + b"\0")
         # anatop: PMU_REG_CORE: ARM target 16, PU target, SoC target 16
-        self.anatop = {0x140: 16 | pu_target << 9 | 16 << 18, 0x170: 0, 0x260: digprog}
+        self.anatop = {0x140: 16 | pu_target << 9 | 16 << 18, 0x170: 0, 0x260: digprog,
+                       # (0.07) PLL1 at 792 MHz (24 x 66 / 2), PLL2 528, its PFD2 at 396
+                       # (fraction 24); the temperature sensor powered down
+                       0x000: 0x80002042, 0x030: 0x80002001, 0x100: 0x1018101B, 0x180: 1, 0x190: 0}
+        self.ocotp = {0x4E0: 1372 << 20 | 0x5D6 << 8 | 0x69}  # count 1372 at 25 C
+        self.temp_count = 1340                  # what the sensor measures
         # CCM: GPU clocks gated off, everything else as a running machine
         # (CBCMR: gpu3d core from source 0, mmdc_ch0_axi, divided by 4)
-        self.ccm = {0x18: 0x0C020304, 0x6C: 0x00F00000, 0x74: 0x0F000300, 0x80: 0x00000003}
+        self.ccm = {0x18: 0x0C020304, 0x6C: 0x00F00000, 0x74: 0x0F000300, 0x80: 0x00000003,
+                    0x00C: 0x100, 0x010: 0}     # (0.07) CCSR: ARM from PLL1; CACRR: divided by 1
         self.gpc = {0x000: 0x00100000, 0x260: 0, 0x26C: 0}
         self.pup_reads = 0
         self.ccm_writes, self.anatop_writes, self.gpc_writes = [], [], []
+        self.tempmon_writes = []
+        # (0.07) the performance counters: the model's counters run from
+        # the last reset (events since it x pctr_step x pctr_scale); the
+        # cycle counter with the clock (5,280,000 a cs)
+        self.pctr_events0 = 0
+        self.pctr_time0 = 0
+        self.pctr_scale = 1
+        self.pctr_gated_reads = 0
+        self.pctr_busy_pipe_selects = 0
+        self.tickers = []
         self.gpu = {}
         self.model, self.revision = 0x2000, 0x5108
         self.features, self.minor0, self.minor1 = 0xe0296cad, 0xc9799eff, 0x2efbf2d9
@@ -103,6 +132,7 @@ class IMX6(Machine):
         uc.mmio_map(ANATOP_LOG, 0x1000, self._blk_read, self.anatop, self._blk_write, "anatop")
         uc.mmio_map(CCM_LOG, 0x1000, self._blk_read, self.ccm, self._blk_write, "ccm")
         uc.mmio_map(GPC_LOG, 0x1000, self._gpc_read, None, self._blk_write, "gpc")
+        uc.mmio_map(OCOTP_LOG, 0x1000, self._blk_read, self.ocotp, self._ro_write, "ocotp")
         uc.mem_write(HAL_CLEAR, struct.pack("<I", 0xE12FFF1E))     # BX lr
         self.hal_clears = 0
         uc.hook_add(1 << 2, self._code, begin=HAL_CLEAR, end=HAL_CLEAR)  # UC_HOOK_CODE
@@ -148,10 +178,29 @@ class IMX6(Machine):
     # -- the i.MX6's blocks
     def _blk_read(self, uc, off, size, regs):
         self.touched += 1
+        if regs is self.anatop and off == 0x180:
+            v = regs.get(off, 0)
+            if v & 2 and not v & 1:             # measuring: a count, finished
+                v = (v & ~0xFFF04) | 4 | (self.temp_count & 0xFFF) << 8
+            return v
         return regs.get(off, 0)
+
+    def _ro_write(self, uc, off, size, value, which):
+        self.gpu_errors.append("%s register &%x written" % (which, off))
 
     def _blk_write(self, uc, off, size, value, which):
         self.touched += 1
+        if which == "anatop" and 0x180 <= off < 0x1A0:
+            # (0.07) the temperature sensor: SET (+4) and CLR (+8) registers
+            self.tempmon_writes.append((off, value))
+            base = off & ~0xF
+            if off & 0xF == 4:
+                self.anatop[base] = self.anatop.get(base, 0) | value
+            elif off & 0xF == 8:
+                self.anatop[base] = self.anatop.get(base, 0) & ~value
+            else:
+                self.anatop[base] = value
+            return
         getattr(self, which + "_writes").append((off, value))
         getattr(self, which)[off] = value
         if which == "gpc" and off == 0 and value & 2:
@@ -193,7 +242,41 @@ class IMX6(Machine):
             return self.gpu.get(off, 0) | 0x30000
         if off == FE_DMA_ADDRESS:
             return self.pc
+        c = self.pctr_read(off)
+        if c is not None:
+            return c
         return self.gpu.get(off, 0)
+
+    # -- (0.07) the performance counters
+    def pctr_pipe(self):
+        return (self.gpu.get(HI_CLOCK_CONTROL, 0) >> 20) & 1
+
+    def fe_busy(self):
+        """a job on the GPU: the front end isn't parked in its wait loop"""
+        if not self.fe_running:
+            return False
+        w, nxt, target = self.fe_word(self.pc), self.fe_word(self.pc + 8), self.fe_word(self.pc + 12)
+        return not (w is not None and w >> 27 == 7 and nxt is not None and nxt >> 27 == 8 and target == self.pc)
+
+    def pctr_value(self, read, field, pipe):
+        return ((self.events - self.pctr_events0) * pctr_step(read, field, pipe) * self.pctr_scale) & 0xFFFFFFFF
+
+    def pctr_read(self, off):
+        if off in (MC_PROFILE_CYCLE_COUNTER, HI_PROFILE_TOTAL_CYCLES):
+            return ((self.time - self.pctr_time0) * 5_280_000) & 0xFFFFFFFF
+        gated = self.gpu.get(PM_POWER_CONTROLS, 0) & 1
+        if off in (HI_PROFILE_READ_BYTES8, HI_PROFILE_WRITE_BYTES8):
+            if gated:
+                self.pctr_gated_reads += 1
+                return 0
+            return self.pctr_value(off, 0, self.pctr_pipe())
+        if off not in PCTR_DOMAINS or off == 0x450:
+            return None
+        if gated:
+            self.pctr_gated_reads += 1
+            return 0
+        config, shift = PCTR_DOMAINS[off]
+        return self.pctr_value(off, (self.gpu.get(config, 0) >> shift) & 0xFF, self.pctr_pipe())
 
     def _gpu_write(self, uc, off, size, value, ud):
         self.gpu_touched += 1
@@ -202,10 +285,14 @@ class IMX6(Machine):
             return
         if off == HI_CLOCK_CONTROL and value & 0x1000:      # soft reset
             self.gpu_resets += 1
+            self.pctr_events0, self.pctr_time0 = self.events, self.time   # (0.07) counters back to 0
             self.gpu = {off: value}
             self.state = {}
             self.fe_running = self.fe_freeze = self.semaphore = False
             return
+        if off == HI_CLOCK_CONTROL and value & 0xF00000 and self.fe_busy():
+            self.pctr_busy_pipe_selects += 1      # (0.07) Linux: "to prevent GPU hang"
+            self.gpu_errors.append("pixel pipe chosen while a job was on the GPU")
         if off == FE_COMMAND_CONTROL and value & 0x10000:
             if self.fe_running:
                 self.gpu_errors.append("front end started while running")
@@ -433,6 +520,29 @@ class IMX6(Machine):
         check(uc.reg_read(UC_ARM_REG_SP) == saved_svc_sp, "SVC's stack balanced")
         uc.reg_write(UC_ARM_REG_SP, saved_svc_sp)
 
+    def ticker(self):
+        """(0.07) the OS_CallEvery events come due: each is called in IRQ mode"""
+        uc = self.uc
+        for every, entry, r12 in list(self.tickers):
+            saved_svc_sp = uc.reg_read(UC_ARM_REG_SP)
+            uc.reg_write(UC_ARM_REG_CPSR, 0x93)
+            uc.reg_write(UC_ARM_REG_LR, 0xDEADBEE0)
+            uc.reg_write(UC_ARM_REG_SPSR, 0x60000010)
+            uc.reg_write(UC_ARM_REG_CPSR, 0x92)
+            uc.reg_write(UC_ARM_REG_SP, IRQ_STACK + 0xFFF4)
+            uc.reg_write(UC_ARM_REG_LR, RETURN)
+            uc.reg_write(REGS[12], r12)
+            self.fault = None
+            uc.emu_start(entry, RETURN, count=2_000_000)
+            if self.fault:
+                raise EmuError(self.fault)
+            check(uc.reg_read(UC_ARM_REG_PC) == RETURN and uc.reg_read(UC_ARM_REG_SP) == IRQ_STACK + 0xFFF4
+                  and uc.reg_read(UC_ARM_REG_CPSR) & 0x1F == 0x12, "the ticker returned, in IRQ mode, stack balanced")
+            uc.reg_write(UC_ARM_REG_CPSR, 0x93)
+            check(uc.reg_read(UC_ARM_REG_LR) == 0xDEADBEE0 and uc.reg_read(UC_ARM_REG_SPSR) == 0x60000010,
+                  "SVC's r14 and SPSR kept through the ticker")
+            uc.reg_write(UC_ARM_REG_SP, saved_svc_sp)
+
     # -- the OS
     def swi(self, number):
         uc = self.uc
@@ -456,7 +566,7 @@ class IMX6(Machine):
             if reason == 13:
                 self.mem13.append(r[1])
                 out(3, {0x00130000: GPU_LOG, 0x020C8000: ANATOP_LOG, 0x020C4000: CCM_LOG,
-                        0x020DC000: GPC_LOG}[r[1]])
+                        0x020DC000: GPC_LOG, 0x021BC000: OCOTP_LOG}[r[1]])
                 return
             if reason == 12:
                 pages = (r[1] + 4095) // 4096
@@ -507,6 +617,14 @@ class IMX6(Machine):
         if uc.reg_read(UC_ARM_REG_CPSR) & 0x1F == 0x12:
             self.irq_swis += 1
             check(False, "no SWI is made in IRQ mode (&%X)" % base)
+        if base == 0x3C:                          # (0.07) OS_CallEvery
+            self.tickers.append((r[0], r[1], r[2]))
+            return
+        if base == 0x3D:                          # OS_RemoveTickerEvent
+            before = len(self.tickers)
+            self.tickers = [t for t in self.tickers if (t[1], t[2]) != (r[0], r[1])]
+            check(len(self.tickers) == before - 1, "a ticker event that was there is removed")
+            return
         if base == 0x24:                          # OS_SetVarVal
             self.vars[self.cstr(r[0])] = bytes(self.uc.mem_read(r[1], r[2])).decode("latin-1")
             return
@@ -883,6 +1001,122 @@ def refusals():
     check(err and "4 GB" in err and not m.areas and not m.heap, "bad page beyond 4 GB: %s" % err)
 
 
+def counters(m, mod, d):
+    """(0.07) RISC3D's reason 7: the GPU's performance counters"""
+    out, e = mod.swi(1, {0: 0})
+    fd = out[0]
+    # the GPU idle first (what earlier tests left finished)
+    r, fence = submit(mod, fd, [NOP, 0])
+    for i in range(20):
+        m.gpu_irq()
+        if wait_fence(mod, fd, fence) == 0:
+            break
+    check(wait_fence(mod, fd, fence) == 0, "counters: the GPU idle to start with")
+    def r7(r1, r2=0, r3=0):
+        o, v, _ = m.call(d["entry"], {0: 7, 1: r1, 2: r2, 3: r3, 12: d["r12"]})
+        return o, (m.word(o[0]) if v else None)
+    o, e = r7(0, 0)
+    check(e is None and m.cstr(o[0]) == "HI-TOTAL_READ_BYTES8" and "(Mesa: hi-total-read-bytes)" in m.cstr(o[1]),
+          "reason 7 list: event 0 (%s / %s)" % (m.cstr(o[0]), m.cstr(o[1]) if e is None else ""))
+    o, e = r7(0, 46)
+    check(e is None and m.cstr(o[0]) == "MC-TOTAL_WRITE_REQ_8B_FROM_PIPELINE", "... event 46")
+    o, e = r7(0, 47)
+    check(e == 0x81D38C, "... past the last (47): an error (&%X)" % (e or 0))
+    names = {}
+    for ev in range(47):
+        o, e = r7(0, ev)
+        names[m.cstr(o[0])] = ev
+    cyc, drawn, shc = names["HI-TOTAL_CYCLES"], names["PE-PIXEL_COUNT_DRAWN_BY_COLOR_PIPE"], names["SH-SHADER_CYCLES"]
+    check(len(names) == 47 and (cyc, drawn, shc) == (2, 9, 11), "47 events, all named differently")
+    buf = SCRATCH + 0x7800
+    m.uc.mem_write(buf, b"\xEE" * 400)
+    o, e = r7(2, buf, 400)
+    check(e is None and o[3] == 400 and struct.unpack_from("<I", bytes(m.uc.mem_read(buf, 4)))[0] == 0,
+          "read, nothing chosen: count 0, 400 bytes")
+    o, e = r7(3)
+    check(e == 0x81D38E, "an unknown reason 7 call: an error")
+
+    # chosen by a task
+    task_before = m.task
+    m.task = 0x5555                     # (not the files' owner)
+    sel = SCRATCH + 0x7C00
+    m.uc.mem_write(sel, struct.pack("<3I", cyc, drawn, shc))
+    o, e = r7(1, sel, 3)
+    check(e is None and len(m.tickers) == 1 and m.tickers[0][0] == 99, "select 3: a ticker every second (%s)" % m.tickers)
+    check(not m.gpu.get(PM_POWER_CONTROLS, 0) & 1, "... module clock gating off while counting")
+    t0 = m.time
+    for i in range(3):
+        r, fence = submit(mod, fd, [NOP, 0])
+        m.gpu_irq()
+        check(r == 0 and wait_fence(mod, fd, fence, 10) == 0, "a job while counting")
+    o, e = r7(2, buf, 400)
+    blk = bytes(m.uc.mem_read(buf, 400))
+    count, = struct.unpack_from("<I", blk)
+    events = struct.unpack_from("<3I", blk, 4)
+    task, now = struct.unpack_from("<IQ", blk, 132)
+    vals = struct.unpack_from("<3Q", blk, 144)
+    check(o[3] == 400 and count == 3 and events == (cyc, drawn, shc) and task == 0x5555,
+          "read: 3 events, the task (%d %s &%X)" % (count, events, task))
+    check(vals[1] == 3 * (pctr_step(0x454, 2, 0) + pctr_step(0x454, 2, 1)), "... pixels drawn, both pipes (%d)" % vals[1])
+    check(vals[2] == 3 * pctr_step(0x45C, 4, 0), "... shader cycles (%d)" % vals[2])
+    check(0 < vals[0] <= (m.time - t0) * 5_280_000 and now == (m.time) * 10_000_000,
+          "... core cycles, and the clock (%d, %d)" % (vals[0], now))
+    m.ticker()
+    o, e = r7(2, buf, 400)
+    check(struct.unpack_from("<Q", bytes(m.uc.mem_read(buf + 152, 8)))[0] == vals[1], "the ticker looked; the totals still right")
+    m.uc.mem_write(sel, struct.pack("<I", 47))
+    check(r7(1, sel, 1)[1] == 0x81D38D, "select an event past the last: an error")
+    check(r7(1, sel, 33)[1] == 0x81D38D, "select 33: an error")
+    check(r7(1, 0, 2)[1] == 0x81D38D, "select from nowhere: an error")
+    m.uc.mem_write(sel, struct.pack("<3I", cyc, drawn, shc))
+    # another task ending leaves them; the selecting task's end stops them
+    m.call(mod.base + mod.service, {0: 0, 1: 0x53, 2: 0x1234, 12: m.pw})
+    check(len(m.tickers) == 1, "another task's end: still counting")
+    m.call(mod.base + mod.service, {0: 1, 1: 0x53, 2: 0x5555, 12: m.pw})
+    check(len(m.tickers) == 1, "the task starting a program within itself: still counting")
+    m.call(mod.base + mod.service, {0: 0, 1: 0x53, 2: 0x5555, 12: m.pw})
+    o, e = r7(2, buf, 400)
+    check(not m.tickers and struct.unpack_from("<I", bytes(m.uc.mem_read(buf, 4)))[0] == 0,
+          "the task's end: stopped, the ticker gone")
+    check(m.gpu.get(PM_POWER_CONTROLS, 0) & 1, "... clock gating on again")
+
+    # from the command line: by name or number, kept through closedowns
+    m.task = task_before
+    check(mod.command("EtnaRender", "counters 2 pe-pixel_count_drawn_by_color_pipe", 3) is None, "*EtnaRender counters <events>")
+    check(len(m.tickers) == 1, "... counting")
+    r, fence = submit(mod, fd, [NOP, 0])
+    m.gpu_irq()
+    wait_fence(mod, fd, fence, 10)
+    m.call(mod.base + mod.service, {0: 0, 1: 0x53, 2: 0x5555, 12: m.pw})
+    m.output = ""
+    check(mod.command("EtnaRender", "counters", 1) is None
+          and "2 HI-TOTAL_CYCLES: " in m.output
+          and "9 PE-PIXEL_COUNT_DRAWN_BY_COLOR_PIPE: %d\n" % (pctr_step(0x454, 2, 0) + pctr_step(0x454, 2, 1)) in m.output,
+          "*EtnaRender counters: the totals\n" + m.output)
+    m.output = ""
+    mod.command("EtnaRender")
+    check("Counters:              2 events counting" in m.output, "*EtnaRender: the counters")
+    m.output = ""
+    check(mod.command("EtnaRender", "counters list", 2) is None
+          and "46 MC-TOTAL_WRITE_REQ_8B_FROM_PIPELINE: [MC]" in m.output and m.output.count("\n") == 47,
+          "*EtnaRender counters list")
+    check(mod.command("EtnaRender", "counters NOSUCH", 2) == "There is no such EtnaRender counter event", "a name that isn't one")
+    check(mod.command("EtnaRender", "counters 47", 2) == "There is no such EtnaRender counter event", "a number past the last")
+    check((mod.command("EtnaRender", "frogs", 1) or "").startswith("Syntax: *EtnaRender"), "*EtnaRender frogs: syntax")
+    check(mod.command("EtnaRender", "counters " + " ".join(["1"] * 33), 34) is not None, "33 events: refused")
+    check(mod.command("EtnaRender", "counters off", 2) is None and not m.tickers, "*EtnaRender counters off")
+    m.output = ""
+    mod.command("EtnaRender", "counters", 1)
+    check("No counters are counting" in m.output, "... nothing counting")
+    check(m.pctr_gated_reads == 0 and m.pctr_busy_pipe_selects == 0, "no counter read gated, no pipe chosen while busy")
+    check(not m.gpu_errors, "the GPU saw nothing wrong: %s" % m.gpu_errors[:3])
+    # leaving it counting: the module's end takes the ticker away
+    mod.command("EtnaRender", "counters 2", 2)
+    check(len(m.tickers) == 1, "counting again (for the module's end)")
+    check(mod.swi(2, {0: fd})[1] is None, "the file closed")
+    m.fe_auto = True                    # (the front end runs by itself when the module goes)
+
+
 def main():
     global DATA
     DATA = open(sys.argv[1], "rb").read()
@@ -937,12 +1171,12 @@ def main():
     # the vector and RISC3D
     check(m.vector and m.vector[0] == 41 and (1, 41) in m.hal_calls, "device 41 claimed and enabled")
     d = m.risc3d
-    check(d is not None and d["flags"] == 0x129 and d["ioctl"] == 0xC3D83 and d["drm"] == "etnaviv",
-          "registered with RISC3D (&5AF81) as a DRM device with hardware text and statistics (%s)" % d)
+    check(d is not None and d["flags"] == 0x169 and d["ioctl"] == 0xC3D83 and d["drm"] == "etnaviv",
+          "registered with RISC3D (&5AF81) as a DRM device with hardware text, statistics, counters (%s)" % d)
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 6 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 7 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1088,7 +1322,24 @@ def main():
     ver, size, flags, neng, now, used, limit, mhz, maxmhz, temp, arm, resets, timeouts = \
         struct.unpack_from("<IIIIQQQIIiIII", blk)
     check(not v and o[2] == 288 + 2 * 56 and (ver, size) == (1, 400), "statistics: version 1, 400 bytes for two programs")
-    check(flags == 0x4B, "... memory, clock, clients, resets (&%X)" % flags)
+    # (0.07) presents and the ARM's clock too; the temperature once the
+    # sensor, started by this first look, has measured
+    check(flags == 0xDB, "... memory, clock, clients, resets, presents, ARM clock (&%X)" % flags)
+    n_presents, = struct.unpack_from("<I", blk, 64)
+    check(arm == 792 and n_presents == 0 and temp == 0, "... ARM 792 MHz, no presents, no temperature yet (%d, %d, %d)" % (arm, n_presents, temp))
+    check((0x188, 1) in m.tempmon_writes and (0x184, 2) in m.tempmon_writes and m.anatop[0x190] == 0x8000,
+          "... the sensor powered up, measuring once a second (%s)" % m.tempmon_writes)
+    m.uc.mem_write(st, bytes(1024))
+    o2, v2, _ = m.call(d["entry"], {0: 6, 1: st, 2: 1024, 12: d["r12"]})
+    blk2 = bytes(m.uc.mem_read(st, 1024))
+    flags2, = struct.unpack_from("<I", blk2, 8)
+    temp2, = struct.unpack_from("<i", blk2, 48)
+    c1 = 10 ** 10 // (15423 * 1372 - 4148468)
+    want_mc = 1372 * c1 + 25000 + 3580 - 1340 * c1
+    check(flags2 == 0xDF and temp2 == want_mc, "... then the temperature: %d mC (want %d, flags &%X)" % (temp2, want_mc, flags2))
+    nw = len(m.tempmon_writes)
+    m.call(d["entry"], {0: 6, 1: st, 2: 1024, 12: d["r12"]})
+    check(len(m.tempmon_writes) == nw, "... the sensor left alone after that")
     check(now == (t_before + 1) * 10_000_000, "... its clock in ns")
     check((used, limit, mhz, maxmhz) == (8 * 4096, 256 << 20, 132, 132), "... memory and clock")
     name, jobs, busy = struct.unpack_from("<12sIQ", blk, 88)
@@ -1233,7 +1484,8 @@ def main():
     # going: a job in flight is given a second, then everything is released
     out, e = mod.swi(1, {0: 0})
     r, fence = submit(mod, out[0], [NOP, 0])
-    check(mod.finalise() is None, "finalises")
+    counters(m, mod, d)
+    check(mod.finalise() is None and not m.tickers, "finalises (the counters' ticker taken away)")
     check(m.risc3d is None and m.vector is None and (2, 41) in m.hal_calls, "deregistered, vector released, IRQ disabled")
     check(not m.areas and not m.heap, "no areas or RMA left (%s, %d)" % (list(m.areas), len(m.heap)))
     check(not m.fe_running or m.fe_ends, "the front end stopped")
@@ -1405,7 +1657,7 @@ def first_use():
     check(not m.areas and m.vector is None and not m.hal_calls, "at load: no memory areas, no interrupt")
     check(m.gpc_writes and m.ccm[0x18] == 0x0C020204, "... the power and clock are on")
     check(m.gpu_resets == 0 and not m.fe_running and not m.gpu_errors, "... the core read, not reset or started")
-    check(m.risc3d is not None and m.risc3d["flags"] == 0x129, "... registered with RISC3D")
+    check(m.risc3d is not None and m.risc3d["flags"] == 0x169, "... registered with RISC3D")
     check(m.vars.get("EtnaRender$Step") == "ready", "EtnaRender$Step says ready")
     steps = [l.split(": ", 1)[1] for l in log().splitlines()]
     check(steps[:3] == ["1 checks", "options: NoWFI Log RAM::0.$.EtnaLog", "RISC OS calls this machine: " + (m.name or "")],
@@ -1415,7 +1667,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.06: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.07: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")

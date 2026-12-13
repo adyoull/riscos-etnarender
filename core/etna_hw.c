@@ -1007,9 +1007,13 @@ etna_job_progressing (struct etna_dev *gpu, struct etna_job *job)
   change = (int) (dma_addr - gpu->hangcheck_dma_addr);
   if (job->exec_state == ETNA_PIPE_3D)
     {
+      /* (0.07) interrupts off: the performance counters' look, from the
+	 ticker, writes this register too */
+      unsigned s = plat_irq_off ();
       gpu_write (gpu, VIVS_MC_PROFILE_CONFIG0,
 		 VIVS_MC_PROFILE_CONFIG0_FE_CURRENT_PRIM << VIVS_MC_PROFILE_CONFIG0_FE__SHIFT);
       primid = gpu_read (gpu, VIVS_MC_PROFILE_FE_READ);
+      plat_irq_restore (s);
     }
   if (gpu->state == ETNA_GPU_STATE_RUNNING
       && (gpu->completed_fence != gpu->hangcheck_fence
