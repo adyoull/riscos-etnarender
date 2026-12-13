@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 10		/* 0.10 */
+#define VERSION 11		/* 0.11 */
 #define SWI_BASE 0xC3D80
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -122,7 +122,7 @@ ERROR_BLOCK (err_sync, 0x81D386, "EtnaRender takes its work through EtnaRender_I
 ERROR_BLOCK (err_event, 0x81D38C, "There is no such EtnaRender counter event");
 ERROR_BLOCK (err_select, 0x81D38D, "EtnaRender counts up to 32 events, chosen from those *EtnaRender counters list shows");
 ERROR_BLOCK (err_reason, 0x81D38E, "RISC3D asked EtnaRender's counters for something it doesn't know");
-ERROR_BLOCK (err_syntax, 0x81D38F, "Syntax: *EtnaRender [counters [list | off | <event> ...]]");
+ERROR_BLOCK (err_syntax, 0x81D38F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>]]");
 
 static unsigned
 this_task (void)
@@ -1334,6 +1334,29 @@ mod_command (int index, const char *tail, int argc)
     tail++;
   if (argc > 0 && *tail >= ' ')
     {
+      if (word_is (tail, "cache"))
+	{
+	  /* (0.11) *EtnaRender cache [<KB>]: the whole-cache threshold */
+	  const char *t = tail + 5;
+	  while (*t == ' ')
+	    t++;
+	  if (*t >= '0' && *t <= '9')
+	    {
+	      uint32_t kb = 0;
+	      while (*t >= '0' && *t <= '9')
+		kb = kb * 10 + (uint32_t) (*t++ - '0');
+	      imx6_cache_threshold (1, kb << 10);
+	    }
+	  else if (*t >= ' ')
+	    return ERR (err_syntax);
+	  write0 ("Cached buffers: the whole cache is cleaned from ");
+	  write_dec (imx6_cache_threshold (0, 0) >> 10);
+	  write0 (" KB (the kernel's threshold: ");
+	  write_dec (imx6_cache_kernel_threshold >> 10);
+	  write0 (" KB)");
+	  newline ();
+	  return 0;
+	}
       if (!word_is (tail, "counters"))
 	return ERR (err_syntax);
       return counters_command (tail + 8);
@@ -1476,7 +1499,9 @@ mod_command (int index, const char *tail, int argc)
   write_dec (s->cache_preps);
   write0 (" CPU_PREPs and ");
   write_dec (s->cache_finis);
-  write0 (" CPU_FINIs cleaned (");
+  write0 (" CPU_FINIs cleaned, ");
+  write_dec (s->cache_skips);
+  write0 (" CPU_FINIs after reading skipped (");
   write_dec (imx6_cache_ranges);
   write0 (" by range, ");
   write_dec (imx6_cache_wholes);

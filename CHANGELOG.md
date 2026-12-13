@@ -1,5 +1,32 @@
 # Changes
 
+## 0.11 (13 December 2026) - cheaper cached read-back
+
+Owner, with riscos-mesa's 29test7 (which reads back through cached
+buffers): ClassiCube 23 fps, YSFlight 8-9. *EtnaRender over about 12 s
+of ClassiCube: about 172 frames, each a CPU_PREP and a CPU_FINI on a
+cached frame-sized BO, each a whole-cache clean (over the 1 MB
+threshold): 344 cleans, 113 cs, about 3.3 ms each, 6.6 ms a frame; the
+GPU 15% busy; no presents taken (EGL still plots: riscos-mesa's).
+
+- **CPU_FINI after a read-only CPU_PREP cleans nothing** (stat
+  cache_skips): the CPU wrote nothing, so no line is dirty, and the next
+  CPU_PREP after a GPU write invalidates anyway. Linux invalidates here
+  too (DMA_FROM_DEVICE); speculative fills it guards against are dropped
+  by our next CPU_PREP. Halves the cost of EGL's read-back.
+- `*EtnaRender cache [<KB>]`: from what size the whole cache is cleaned
+  instead of the range (0: the kernel's threshold), to measure which is
+  cheaper for a frame on the ARMX6.
+- BO field cpu_prep_op (Linux's last_cpu_prep_op).
+
+- On the ARMX6 (13 Dec, 29test7): egltest window 38.8 fps with
+  whole-cache cleaning (2.35 ms a clean), 29.7 with range cleaning
+  (`cache 8192`: 1.8 ms a clean, but the frame slower; PackMan was
+  installing TORCS at the time, so noisy): the default stays the
+  kernel's threshold. FINI skips: 607 of 607. 29test7's white fix
+  confirmed (ES 1.1 pixmap colours red/blue/cyan). EGL still plots
+  every frame (2 probes, no presents, no reason in V3DM$Trace).
+
 ## 0.10 (13 December 2026) - barriers that drain the PL310
 
 Owner: ClassiCube "stalling every now and then" on the ARMX6, "look online

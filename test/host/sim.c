@@ -1603,8 +1603,16 @@ test_cached (void)
   CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, prep), &prep) == 0);
   CHECK (sim.cache_ops == ops + 2);
   struct drm_etnaviv_gem_cpu_fini fini = { n.handle, 0 };
+  /* (0.11) after a read-only CPU_PREP: nothing to clean */
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_FINI, fini), &fini) == 0);
+  CHECK (sim.cache_ops == ops + 2 && gpu->stats.cache_finis == 0 && gpu->stats.cache_skips == 1);
+  /* after a CPU_PREP to write: the CPU's writes cleaned to memory */
+  prep.op = ETNA_PREP_WRITE;
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, prep), &prep) == 0);
+  CHECK (sim.cache_ops == ops + 2);
   CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_FINI, fini), &fini) == 0);
   CHECK (sim.cache_ops == ops + 3 && gpu->stats.cache_finis == 1);
+  prep.op = ETNA_PREP_READ;
   CHECK (close_bo (f, n.handle) == 0);
   etna_service (gpu);
   CHECK (sim.cache_ops == ops + 4);		/* before the pages went */

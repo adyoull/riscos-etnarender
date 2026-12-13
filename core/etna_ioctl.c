@@ -77,6 +77,8 @@ gem_cpu_prep (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_cpu_prep *args
   struct etna_bo *b = &gpu->bos[bo];
   uint32_t seq = (args->op & ETNA_PREP_WRITE) ? b->last_seq : b->last_write_seq;
   int r = seq ? etna_wait_fence (gpu, seq, (args->op & ETNA_PREP_NOSYNC) ? 0 : &args->timeout) : 0;
+  if (r == 0)
+    b->cpu_prep_op = args->op;
   /* (0.09) a cached BO: Linux's dma_sync_sgtable_for_cpu. Only once
      the GPU is done with it, and only when the GPU may have written it
      since the CPU last looked (else the CPU's copy is still right) */
@@ -98,8 +100,14 @@ gem_cpu_fini (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_cpu_fini *args
   if (!bo)
     return -ETNA_ENOENT;
   /* (0.09) a cached BO: Linux's dma_sync_sgtable_for_device, the CPU's
-     writes to memory before the GPU reads them */
-  if (gpu->bos[bo].cached)
+     writes to memory before the GPU reads them. (0.11) Not after a
+     read-only CPU_PREP: the CPU wrote nothing, so no line is dirty, and
+     the next CPU_PREP after a GPU write invalidates anyway (Linux
+     invalidates here too, for DMA_FROM_DEVICE; on the ARMX6 that was a
+     whole-cache clean of about 3 ms a frame for EGL's read-back) */
+  if (gpu->bos[bo].cached && !(gpu->bos[bo].cpu_prep_op & ETNA_PREP_WRITE))
+    gpu->stats.cache_skips++;
+  else if (gpu->bos[bo].cached)
     {
       plat_cache_clean_inval (gpu, etna_bo_cpu (gpu, bo), gpu->bos[bo].npages * ETNA_PAGE);
       gpu->stats.cache_finis++;

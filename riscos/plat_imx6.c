@@ -560,6 +560,7 @@ uint32_t imx6_barrier_armop;		/* (for *EtnaRender) */
 static armop_all_fn *armop_clean_inval_all;
 static uint32_t cache_threshold;
 uint32_t imx6_cache_ranges, imx6_cache_wholes, imx6_cache_cs;
+uint32_t imx6_cache_kernel_threshold;	/* (0.11) the kernel's Cache_RangeThreshold */
 int imx6_no_cached;			/* NoCached option */
 
 static void *
@@ -580,8 +581,19 @@ imx6_cache_init (void)
   armop_clean_inval_all = (armop_all_fn *) armop (0);
   armop_threshold_fn *threshold = (armop_threshold_fn *) armop (3);
   cache_threshold = threshold ? threshold () : 0;
+  imx6_cache_kernel_threshold = cache_threshold;
   if (!cache_threshold || cache_threshold > (16u << 20))
     cache_threshold = 1u << 20;
+}
+
+/* (0.11) *EtnaRender cache <KB>: from what size the whole cache is
+   cleaned instead of the range (0: the kernel's threshold again) */
+uint32_t
+imx6_cache_threshold (int set, uint32_t bytes)
+{
+  if (set)
+    cache_threshold = bytes ? bytes : imx6_cache_kernel_threshold ? imx6_cache_kernel_threshold : 1u << 20;
+  return cache_threshold;
 }
 
 int

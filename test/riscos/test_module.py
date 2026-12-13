@@ -1203,7 +1203,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 10 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 11 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1695,7 +1695,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.10: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.11: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2091,11 +2091,19 @@ def cached():
           "CPU_PREP after the GPU wrote it cleans and invalidates it")
     check(prep(1) == 0 and len(m.cache_ranges) == 2, "again: nothing (the CPU's copy is right)")
     FINI = ioc(1, 5, 8)
+    check(ioctl(mod, f, FINI, struct.pack("<II", h, 0))[0] == 0 and len(m.cache_ranges) == 2,
+          "(0.11) CPU_FINI after a read-only CPU_PREP: nothing cleaned")
+    check(prep(2) == 0 and len(m.cache_ranges) == 2, "CPU_PREP to write, the CPU's copy right: nothing")
     check(ioctl(mod, f, FINI, struct.pack("<II", h, 0))[0] == 0 and len(m.cache_ranges) == 3,
-          "CPU_FINI cleans and invalidates it")
+          "CPU_FINI after a CPU_PREP to write cleans and invalidates it")
     m.output = ""
     mod.command("EtnaRender")
-    check("Cached buffers:        offered; 1 CPU_PREPs and 1 CPU_FINIs" in m.output, "*EtnaRender says so\n" + m.output)
+    check("Cached buffers:        offered; 1 CPU_PREPs and 1 CPU_FINIs cleaned, 1 CPU_FINIs after reading skipped" in m.output,
+          "*EtnaRender says so\n" + m.output)
+    m.output = ""
+    check(mod.command("EtnaRender", "cache 4096", 2) is None and "cleaned from 4096 KB (the kernel's threshold: 1024 KB)" in m.output,
+          "*EtnaRender cache <KB>\n" + m.output)
+    mod.command("EtnaRender", "cache 0", 2)
     check(ioctl(mod, f, 0x40086409, struct.pack("<II", h, 0))[0] == 0, "closed")   # DRM_IOCTL_GEM_CLOSE
     check(len(m.cache_ranges) == 4, "cleaned before its pages went")
     # 2 MB: the whole cache

@@ -159,6 +159,7 @@ struct etna_bo
   uint8_t cached;			/* (0.09) mapped cached for the CPU (ETNA_BO_CACHED honoured) */
   int16_t file;
   uint32_t cpu_stale_seq;		/* (0.09) last_write_seq when the CPU's copy was last made right */
+  uint32_t cpu_prep_op;			/* (0.11) the last CPU_PREP's op (Linux's last_cpu_prep_op) */
 };
 
 struct etna_file
@@ -214,6 +215,7 @@ struct etna_stats
   /* 0.09: cached BOs */
   uint32_t cache_preps;			/* GEM_CPU_PREPs that cleaned and invalidated a cached BO */
   uint32_t cache_finis;			/* GEM_CPU_FINIs that did */
+  uint32_t cache_skips;			/* (0.11) CPU_FINIs after a read-only CPU_PREP: nothing to clean */
 };
 
 /* (0.06) The screen, as the platform finds it on each present. */

@@ -29,7 +29,7 @@ module_start:
 	.word	flags - module_start
 
 title:	.asciz	"EtnaRender"
-help:	.asciz	"EtnaRender\t0.10 (13 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
+help:	.asciz	"EtnaRender\t0.11 (13 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
 swi_names:
 	.asciz	"EtnaRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
 	.align	2
@@ -54,7 +54,7 @@ commands:
 	.word	reset_help - module_start
 	.word	0
 cmd_help:
-	.asciz	"*EtnaRender shows the GPU, its memory and what it has done. *EtnaRender counters <event> ... counts up to 32 of the GPU's performance counter events (by number or name), for every program; *EtnaRender counters shows the totals, *EtnaRender counters list the events, *EtnaRender counters off stops them.\rSyntax: *EtnaRender [counters [list | off | <event> ...]]"
+	.asciz	"*EtnaRender shows the GPU, its memory and what it has done. *EtnaRender counters <event> ... counts up to 32 of the GPU's performance counter events (by number or name), for every program; *EtnaRender counters shows the totals, *EtnaRender counters list the events, *EtnaRender counters off stops them. *EtnaRender cache <KB> sets from what size a cached buffer's cleaning does the whole cache.\rSyntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>]]"
 power_help:
 	.asciz	"*EtnaPower shows the i.MX6's power and clock registers for the GPU, as they are now and as they were when EtnaRender started.\rSyntax: *EtnaPower"
 reset_help:
