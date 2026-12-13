@@ -126,6 +126,9 @@ for f in kit/Check,feb kit/CheckForce,feb kit/HangTest,feb kit/Present,feb; do
 done
 grep -q "(EtnaRender 0.0$ver," kit/ReadMe,fff || { echo "kit: the ReadMe names another version"; exit 1; }
 grep -qF 'EtnaRender\t0.0'"$ver"' (' riscos/header.s || { echo "the help string names another version"; exit 1; }
+kit=$(sed -n '1s/^EtnaRender test kit \([0-9]*\) .*/\1/p' kit/ReadMe,fff)
+grep -q "hardware test kit $kit)" kit/src/etnacheck.c || { echo "kit: EtnaCheck's banner names another kit than $kit"; exit 1; }
+if grep -n "^| (0\.0[0-9])" kit/*,feb | grep -v "(0.0$ver)"; then echo "kit: an Obey comment names an older version"; exit 1; fi
 python3 tools/mkkit.py out/EtnaRenderTest.zip EtnaRenderTest kit/ReadMe,fff kit/Check,feb \
   kit/CheckForce,feb kit/HangTest,feb kit/Present,feb "out/obj/EtnaCheck,ff8" "out/obj/EtnaRender,ffa"
 python3 - out/EtnaRenderTest.zip <<'PY'

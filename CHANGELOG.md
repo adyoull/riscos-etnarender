@@ -47,6 +47,14 @@
   sensor and the clocks (95,166 checks). Kit: Check counts six events
   through EtnaCheck and adds the totals to Results.
 
+- Kit 8's labels: EtnaCheck's banner said "kit 6" and Check's comment
+  "(0.07)"; build.sh now fails if the banner's kit isn't the ReadMe's or
+  an Obey comment names an older version.
+- On the ARMX6 (kit 8, 13 Dec): Check 22/0, HangTest 14/0, Present 35/0
+  (200 presents of 640 x 480 in 65 cs, 307 a second); RISC3D_Counters
+  through RISC3D: HI-TOTAL_CYCLES 532.8 million in about 1 s at 528 MHz;
+  RISC3D_Statistics flags &DF, 38.5 C, ARM 1020 MHz.
+
 ## 0.07 (13 December 2026) - the present works on the ARMX6
 
 - **The present's stall** (the fix): 0.06's job began, as Mesa's
