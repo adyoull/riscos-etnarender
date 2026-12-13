@@ -44,6 +44,11 @@ extern struct imx6_power imx6_power_at_load;
 struct imx6_log { const char *msg; uint32_t value; };
 extern struct imx6_log imx6_log[IMX6_LOG];
 extern unsigned imx6_log_next;
-extern uint32_t imx6_screen_pa_looks;	/* (0.06) the present found the screen's address again */
+extern uint32_t imx6_screen_pa_looks;
+/* (0.09) cached BOs: the kernel's ARMops found at load; cleans by range
+   and of the whole cache, and their time in centiseconds */
+void imx6_cache_init (void);
+extern uint32_t imx6_cache_ranges, imx6_cache_wholes, imx6_cache_cs;
+extern int imx6_no_cached;	/* (0.06) the present found the screen's address again */
 
 #endif

@@ -76,11 +76,17 @@ gem_cpu_prep (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_cpu_prep *args
     return -ETNA_ENOENT;
   struct etna_bo *b = &gpu->bos[bo];
   uint32_t seq = (args->op & ETNA_PREP_WRITE) ? b->last_seq : b->last_write_seq;
-  if (!seq)
-    return 0;
-  /* (no cache work for ETNA_BO_CACHED, as Linux does here: no BO is
-     cached for the CPU) */
-  return etna_wait_fence (gpu, seq, (args->op & ETNA_PREP_NOSYNC) ? 0 : &args->timeout);
+  int r = seq ? etna_wait_fence (gpu, seq, (args->op & ETNA_PREP_NOSYNC) ? 0 : &args->timeout) : 0;
+  /* (0.09) a cached BO: Linux's dma_sync_sgtable_for_cpu. Only once
+     the GPU is done with it, and only when the GPU may have written it
+     since the CPU last looked (else the CPU's copy is still right) */
+  if (r == 0 && b->cached && b->cpu_stale_seq != b->last_write_seq)
+    {
+      plat_cache_clean_inval (gpu, etna_bo_cpu (gpu, bo), b->npages * ETNA_PAGE);
+      b->cpu_stale_seq = b->last_write_seq;
+      gpu->stats.cache_preps++;
+    }
+  return r;
 }
 
 static int
@@ -88,7 +94,17 @@ gem_cpu_fini (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_cpu_fini *args
 {
   if (args->flags)
     return -ETNA_EINVAL;
-  return etna_lookup_bo (gpu, f, args->handle) ? 0 : -ETNA_ENOENT;
+  int bo = etna_lookup_bo (gpu, f, args->handle);
+  if (!bo)
+    return -ETNA_ENOENT;
+  /* (0.09) a cached BO: Linux's dma_sync_sgtable_for_device, the CPU's
+     writes to memory before the GPU reads them */
+  if (gpu->bos[bo].cached)
+    {
+      plat_cache_clean_inval (gpu, etna_bo_cpu (gpu, bo), gpu->bos[bo].npages * ETNA_PAGE);
+      gpu->stats.cache_finis++;
+    }
+  return 0;
 }
 
 static int

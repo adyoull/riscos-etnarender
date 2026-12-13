@@ -116,9 +116,9 @@ param (uint32_t p)
 }
 
 static uint32_t
-new_bo (uint32_t bytes, uint32_t **cpu)
+new_bo_flags (uint32_t bytes, uint32_t flags, uint32_t **cpu)
 {
-  struct drm_etnaviv_gem_new n = { bytes, ETNA_BO_WC, 0 };
+  struct drm_etnaviv_gem_new n = { bytes, flags, 0 };
   if (io (IOC (RW, DRM_ETNAVIV_GEM_NEW, n), &n))
     return 0;
   struct drm_etnaviv_gem_info i = { n.handle, 0, 0 };
@@ -126,6 +126,12 @@ new_bo (uint32_t bytes, uint32_t **cpu)
     return 0;
   *cpu = (uint32_t *) (uintptr_t) i.offset;
   return n.handle;
+}
+
+static uint32_t
+new_bo (uint32_t bytes, uint32_t **cpu)
+{
+  return new_bo_flags (bytes, ETNA_BO_WC, cpu);
 }
 
 static void
@@ -590,15 +596,167 @@ present_test (void)
   (void) ok;
 }
 
+
+/* (kit 9) How fast the processor reads and writes the GPU's buffers,
+   against its own memory, and what a job costs: where a frame's time
+   goes when a program reads its picture back. Each figure is the best
+   of runs of at least 20 cs. */
+#define SPEED_BYTES (4u << 20)
+
+static uint32_t __attribute__ ((noinline))
+read_words (const volatile uint32_t *p, uint32_t n)
+{
+  uint32_t a = 0, b = 0, c = 0, d = 0;
+  for (uint32_t i = 0; i < n; i += 4)
+    {
+      a += p[i];
+      b += p[i + 1];
+      c += p[i + 2];
+      d += p[i + 3];
+    }
+  return a + b + c + d;
+}
+
+static volatile uint32_t speed_sink;
+
+/* MB/s of one operation over SPEED_BYTES: 0 write, 1 read, 2 copy from a to b */
+static unsigned
+speed_of (int what, uint32_t *a, uint32_t *b, int file_handle, int prep)
+{
+  unsigned best = 0;
+  for (int run = 0; run < 3; run++)
+    {
+      unsigned t0, n = 0, t;
+      t0 = now_cs ();
+      do
+	{
+	  if (prep)
+	    {
+	      struct drm_etnaviv_gem_cpu_prep cp = { (uint32_t) file_handle,
+		what == 0 ? ETNA_PREP_WRITE : ETNA_PREP_READ, in_cs (100) };
+	      io (IOC (_IOC_WRITE, DRM_ETNAVIV_GEM_CPU_PREP, cp), &cp);
+	    }
+	  if (what == 0)
+	    memset (a, (int) n, SPEED_BYTES);
+	  else if (what == 1)
+	    speed_sink += read_words (a, SPEED_BYTES / 4);
+	  else
+	    memcpy (b, a, SPEED_BYTES);
+	  if (prep)
+	    {
+	      struct drm_etnaviv_gem_cpu_fini cf = { (uint32_t) file_handle, 0 };
+	      io (IOC (_IOC_WRITE, DRM_ETNAVIV_GEM_CPU_FINI, cf), &cf);
+	    }
+	  n++;
+	  t = now_cs () - t0;
+	}
+      while (t < 20 && n < 500);		/* (the build machine's model clock stands still) */
+      unsigned mbs = t ? n * (SPEED_BYTES >> 20) * 100 / t : 0;
+      if (mbs > best)
+	best = mbs;
+    }
+  return best;
+}
+
+static void
+speed_test (void)
+{
+  say ("Speed test: the processor and the GPU's buffers (4 MB each time)\n");
+  uint32_t *mem = malloc (SPEED_BYTES), *mem2 = malloc (SPEED_BYTES);
+  if (!result (mem && mem2, "8 MB of the program's own memory"))
+    return;
+  memset (mem, 1, SPEED_BYTES);
+  memset (mem2, 2, SPEED_BYTES);
+  say ("  the program's memory (cached): write %u MB/s, read %u MB/s, copy %u MB/s\n",
+       speed_of (0, mem, 0, 0, 0), speed_of (1, mem, 0, 0, 0), speed_of (2, mem, mem2, 0, 0));
+  static const struct { uint32_t flags; const char *name; } kinds[] = {
+    { ETNA_BO_WC, "write-combined (Mesa's buffers)" },
+    { ETNA_BO_CACHED, "cached (ETNA_BO_CACHED)" },
+  };
+  for (unsigned k = 0; k < 2; k++)
+    {
+      uint32_t *bo = 0, h = new_bo_flags (SPEED_BYTES, kinds[k].flags, &bo);
+      if (!result (h != 0, kinds[k].name))
+	continue;
+      say ("  a GPU buffer, %s:\n", kinds[k].name);
+      say ("    write %u MB/s, read %u MB/s, copied out %u MB/s, copied in %u MB/s\n",
+	   speed_of (0, bo, 0, 0, 0), speed_of (1, bo, 0, 0, 0), speed_of (2, bo, mem, 0, 0),
+	   speed_of (2, mem, bo, 0, 0));
+      say ("    with GEM_CPU_PREP and GEM_CPU_FINI round each: read %u MB/s, copied out %u MB/s\n",
+	   speed_of (1, bo, 0, (int) h, 1), speed_of (2, bo, mem, (int) h, 1));
+      close_bo (h);
+
+      /* the caches kept right: the CPU writes the whole picture and
+	 says so (CPU_FINI), the GPU clears its top half, the CPU asks
+	 to read (CPU_PREP): the top half must be the GPU's and the rest
+	 the CPU's. Without the outer cache's clean and invalidate, the
+	 CPU would still see its own top half. */
+      uint32_t *pic = 0, hp = new_bo_flags (256 * 64 * 4, kinds[k].flags, &pic), fence = 0;
+      if (!result (hp != 0, "a 256 x 64 picture"))
+	continue;
+      struct drm_etnaviv_gem_cpu_prep cp = { hp, ETNA_PREP_WRITE, in_cs (100) };
+      io (IOC (_IOC_WRITE, DRM_ETNAVIV_GEM_CPU_PREP, cp), &cp);
+      for (uint32_t i = 0; i < 256 * 64; i++)
+	pic[i] = 0x12345678 + i;
+      struct drm_etnaviv_gem_cpu_fini cf = { hp, 0 };
+      io (IOC (_IOC_WRITE, DRM_ETNAVIV_GEM_CPU_FINI, cf), &cf);
+      int r = clear (hp, 0, 256, 32, 0xff336699, &fence);
+      r = r ? r : wait_fence (fence, 300);
+      cp.op = ETNA_PREP_READ;
+      cp.timeout = in_cs (100);
+      r = r ? r : io (IOC (_IOC_WRITE, DRM_ETNAVIV_GEM_CPU_PREP, cp), &cp);
+      uint32_t top = 0, bottom = 0;
+      for (uint32_t i = 0; i < 256 * 32; i++)
+	top += pic[i] != 0xff336699;
+      for (uint32_t i = 256 * 32; i < 256 * 64; i++)
+	bottom += pic[i] != 0x12345678 + i;
+      if (top || bottom)
+	say ("    %u of the GPU's pixels not seen, %u of the CPU's lost\n", (unsigned) top,
+	     (unsigned) bottom);
+      result (r == 0 && !top && !bottom, "the CPU sees the GPU's clear and keeps its own pixels");
+      close_bo (hp);
+    }
+  free (mem);
+  free (mem2);
+
+  /* what a job costs the program: submit and wait, one at a time, and
+     submits alone (the GPU behind) */
+  uint32_t nops[4] = { OP_NOP, 0, OP_NOP, 0 }, fence = 0;
+  unsigned t0 = now_cs (), n = 0;
+  int ok = 1;
+  while (ok && now_cs () - t0 < 100 && n < 100000)
+    {
+      ok = submit (nops, 4, 0, 0, 0, 0, &fence) == 0 && wait_fence (fence, 100) == 0;
+      n++;
+    }
+  unsigned t = now_cs () - t0;
+  if (result (ok, "jobs submitted and waited for, one at a time"))
+    say ("  %u jobs in %u cs: %u us a job, submit to the end of its wait\n", n, t,
+	 t ? t * 10000 / n : 0);
+  t0 = now_cs ();
+  n = 0;
+  while (ok && now_cs () - t0 < 100 && n < 20000)
+    {
+      ok = submit (nops, 4, 0, 0, 0, 0, &fence) == 0;
+      n++;
+    }
+  ok = ok && wait_fence (fence, 500) == 0;
+  t = now_cs () - t0;
+  if (result (ok, "jobs submitted without waiting"))
+    say ("  %u jobs in %u cs: %u us a submit\n", n, t, t ? t * 10000 / n : 0);
+}
+
 int
 main (int argc, char **argv)
 {
-  int hang = 0, platform = 0, presents = 0;
+  int hang = 0, platform = 0, presents = 0, speeds = 0;
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
       hang = 1;
     else if (!strcmp (argv[i], "present"))
       presents = 1;
+    else if (!strcmp (argv[i], "speed"))
+      speeds = 1;
     else if (!strcmp (argv[i], "platform"))
       platform = 1;
     else if (!strcmp (argv[i], "-o") && i + 1 < argc)
@@ -615,7 +773,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 8)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 9)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
@@ -685,6 +843,11 @@ main (int argc, char **argv)
   if (presents)
     {
       present_test ();
+      goto done;
+    }
+  if (speeds)
+    {
+      speed_test ();
       goto done;
     }
 
@@ -785,7 +948,7 @@ done:
     sys_close (file);
   say ("\n");
   sys_status ();
-  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : presents ? " present" : "",
+  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : presents ? " present" : speeds ? " speed" : "",
        passed, failed);
   if (out)
     fclose (out);

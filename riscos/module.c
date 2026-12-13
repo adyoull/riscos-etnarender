@@ -45,6 +45,7 @@
      IRQ <n>     the GPU's interrupt device number (else EtnaRender$IRQ,
 		 else 41)
      NoWFI       wait for the GPU without the CPU's wait-for-interrupt
+     NoCached    (0.09) map ETNA_BO_CACHED buffers write-combined, as WC
      NoIRQ       don't claim the GPU's interrupt: its finished work is
 		 found by looking (as it is anyway, should the interrupt
 		 not arrive)
@@ -63,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 8		/* 0.08 */
+#define VERSION 9		/* 0.09 */
 #define SWI_BASE 0xC3D80
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -879,6 +880,7 @@ gpu_up (void)
     return 0;
   if (up_failed)
     return up_failed;
+  imx6_cache_init ();			/* (0.09) the ARMops, for cached BOs */
   step ("5 memory");
   oserror *e = imx6_memory (dev);
   if (e)
@@ -960,6 +962,7 @@ init (const char *tail)
       tail = opt_var;
     }
   imx6_no_wfi = 0;
+  imx6_no_cached = 0;
   imx6_area_mb = 0;
   irq_device = 0;
   forced = no_irq = irq_absent = imx6_keep_clocks = 0;
@@ -974,6 +977,8 @@ init (const char *tail)
 	t++;
       if (word_is (t, "nowfi"))
 	imx6_no_wfi = 1;
+      else if (word_is (t, "nocached"))
+	imx6_no_cached = 1;
       else if (word_is (t, "force"))
 	forced = 1;
       else if (word_is (t, "noirq"))
@@ -1459,6 +1464,21 @@ mod_command (int index, const char *tail, int argc)
       write0 (", at &");
       write_hex8 (dev->screen_mapped_pa);
     }
+  newline ();
+  write0 ("Cached buffers:        ");	/* (0.09) */
+  write0 (plat_cache_ok () ? "offered" : imx6_no_cached ? "not offered (NoCached)"
+	  : "not offered (no cache ARMops)");
+  write0 ("; ");
+  write_dec (s->cache_preps);
+  write0 (" CPU_PREPs and ");
+  write_dec (s->cache_finis);
+  write0 (" CPU_FINIs cleaned (");
+  write_dec (imx6_cache_ranges);
+  write0 (" by range, ");
+  write_dec (imx6_cache_wholes);
+  write0 (" whole cache, ");
+  write_dec (imx6_cache_cs);
+  write0 (" cs)");
   newline ();
   write0 ("Counters:              ");
   if (dev->pctr.n)

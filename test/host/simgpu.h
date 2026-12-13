@@ -38,6 +38,10 @@ struct simgpu
   uint32_t pt[PT_ENTRIES], bad_page[1024];
   uint32_t cmd[SUBALLOC_SIZE / 4];
   int fail_claims;			/* plat_pages_claim fails this many times */
+  /* (0.09) cached BOs */
+  int no_cache;				/* plat_cache_ok says no */
+  int cache_ops;			/* plat_cache_clean_inval calls */
+  uint8_t cached[SIM_AREA_PAGES];	/* pages mapped cached */
   int errors;				/* things a real GPU would have got wrong */
   char last_log[128];
   uint32_t last_log_value;

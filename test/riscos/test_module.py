@@ -39,6 +39,9 @@ CCM_LOG = 0x62000000
 GPC_LOG = 0x63000000
 OCOTP_LOG = 0x64000000          # (0.07) the fuses (temperature calibration)
 HAL_CLEAR = RETURN + 0x100      # a HAL routine: counts, returns
+ARMOP_RANGE = RETURN + 0x200    # (0.09) Cache_CleanInvalidateRange: records r0, r1, returns
+ARMOP_THRESHOLD = RETURN + 0x208  # Cache_RangeThreshold: 1 MB
+ARMOP_ALL = RETURN + 0x210      # Cache_CleanInvalidateAll: counts, returns
 IRQ_STACK = 0x31000000
 AREA_BASE = 0x80000000          # dynamic areas are given out from here
 SCREEN_LOG = 0x38000000         # (0.06) the screen: where the CPU sees it
@@ -136,6 +139,12 @@ class IMX6(Machine):
         uc.mem_write(HAL_CLEAR, struct.pack("<I", 0xE12FFF1E))     # BX lr
         self.hal_clears = 0
         uc.hook_add(1 << 2, self._code, begin=HAL_CLEAR, end=HAL_CLEAR)  # UC_HOOK_CODE
+        # (0.09) the kernel's cache ARMops (OS_MMUControl 2)
+        uc.mem_write(ARMOP_RANGE, struct.pack("<II", 0xE12FFF1E, 0))
+        uc.mem_write(ARMOP_THRESHOLD, struct.pack("<II", 0xE3A00601, 0xE12FFF1E))  # MOV r0,#&100000; BX lr
+        uc.mem_write(ARMOP_ALL, struct.pack("<I", 0xE12FFF1E))
+        self.cache_ranges, self.cache_alls, self.no_armops = [], 0, False
+        uc.hook_add(1 << 2, self._armop, begin=ARMOP_RANGE, end=ARMOP_ALL)
         uc.mem_map(IRQ_STACK, 0x10000)
         self.areas = {}          # number -> dict(base, pages, claimed{idx: pa}, mapped{idx: idx})
         self.area_next = AREA_BASE
@@ -484,6 +493,12 @@ class IMX6(Machine):
     def _code(self, uc, address, size, ud):
         self.hal_clears += 1
 
+    def _armop(self, uc, address, size, ud):
+        if address == ARMOP_RANGE:
+            self.cache_ranges.append((uc.reg_read(REGS[0]), uc.reg_read(REGS[1])))
+        elif address == ARMOP_ALL:
+            self.cache_alls += 1
+
     def gpu_irq(self):
         """run the GPU, then deliver its interrupt if it has one"""
         self.run_fe()
@@ -556,6 +571,14 @@ class IMX6(Machine):
                 return self._fail(number, 0x102, "Module '%s' not found" % name)
             out(1, 1)
             out(3, 0x20400000)
+            return
+        if base == 0x6B:                          # (0.09) OS_MMUControl 2: an ARMop's address
+            if self.no_armops or r[0] & 0xFF != 2:
+                return self._fail(number, 0x1E6, "OS_MMUControl")
+            op = {21: ARMOP_RANGE, 3: ARMOP_THRESHOLD, 0: ARMOP_ALL}.get(r[0] >> 8)
+            if op is None:
+                return self._fail(number, 0x1E6, "ARMop %d" % (r[0] >> 8))
+            out(0, op)
             return
         if base == 0x58:                          # OS_ReadSysInfo 9,7
             check(r[0] == 9 and r[1] == 7, "OS_ReadSysInfo 9,7")
@@ -1176,7 +1199,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 8 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 9 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1530,6 +1553,7 @@ def main():
     first_use()
     free_pages()
     presents()
+    cached()
 
 
 def clocks():
@@ -1667,7 +1691,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.08: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.09: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2032,6 +2056,86 @@ def polling():
     check("NOT ARRIVING" not in m.output, "an interrupt that works isn't called missing")
     m.fe_auto = True
     mod.finalise()
+
+def cached():
+    """(0.09) ETNA_BO_CACHED: mapped cacheable (no PAGE_NOT_CACHEABLE),
+    cleaned and invalidated through the kernel's ARMop by address over
+    the BO (the whole cache above 1 MB) at creation, at CPU_PREP after
+    the GPU wrote it, at CPU_FINI and before the pages go; WC BOs never;
+    without the ARMops (or with NoCached) CACHED is write-combined"""
+    m, mod, err = load()
+    check(err is None, "loads")
+    m.fe_auto = m.fe_on_poll = True
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    area = [a for a in m.areas.values() if a["name"] == "EtnaRender buffers"][0]
+    r, d = ioctl(mod, f, ioc(3, 2, 16), struct.pack("<QII", 8192, 0x10000, 0))
+    h = struct.unpack("<QII", d)[2]
+    r2, d = ioctl(mod, f, ioc(3, 3, 16), struct.pack("<IIQ", h, 0, 0))
+    cpu = struct.unpack("<IIQ", d)[2]
+    check(r == 0 and r2 == 0, "a cached BO")
+    idx = (cpu - area["base"]) // 4096
+    check(not area["flags"][idx] & (1 << 5) and not area["flags"][idx + 1] & (1 << 5),
+          "its pages mapped cacheable")
+    check(m.cache_ranges == [(cpu, cpu + 8192)], "its zeros cleaned to memory, by address (%s)" % m.cache_ranges)
+    PREP = ioc(1, 4, 16)
+    prep = lambda op: ioctl(mod, f, PREP, struct.pack("<IIqq", h, op, (m.time + 100) // 100, 0))[0]
+    check(prep(1) == 0 and len(m.cache_ranges) == 1, "CPU_PREP before the GPU wrote it: nothing to clean")
+    r, fence = submit(mod, f, [NOP, 0], bos=[(2, h)])            # ETNA_SUBMIT_BO_WRITE
+    check(r == 0 and wait_fence(mod, f, fence, 100) == 0, "a job writing it")
+    check(prep(1) == 0 and m.cache_ranges[-1] == (cpu, cpu + 8192) and len(m.cache_ranges) == 2,
+          "CPU_PREP after the GPU wrote it cleans and invalidates it")
+    check(prep(1) == 0 and len(m.cache_ranges) == 2, "again: nothing (the CPU's copy is right)")
+    FINI = ioc(1, 5, 8)
+    check(ioctl(mod, f, FINI, struct.pack("<II", h, 0))[0] == 0 and len(m.cache_ranges) == 3,
+          "CPU_FINI cleans and invalidates it")
+    m.output = ""
+    mod.command("EtnaRender")
+    check("Cached buffers:        offered; 1 CPU_PREPs and 1 CPU_FINIs" in m.output, "*EtnaRender says so\n" + m.output)
+    check(ioctl(mod, f, 0x40086409, struct.pack("<II", h, 0))[0] == 0, "closed")   # DRM_IOCTL_GEM_CLOSE
+    check(len(m.cache_ranges) == 4, "cleaned before its pages went")
+    # 2 MB: the whole cache
+    r, d = ioctl(mod, f, ioc(3, 2, 16), struct.pack("<QII", 2 << 20, 0x10000, 0))
+    check(r == 0 and m.cache_alls == 1 and len(m.cache_ranges) == 4, "a 2 MB cached BO: the whole cache cleaned")
+    # WC: never
+    n0 = len(m.cache_ranges)
+    r, hw, cw = new_bo(mod, f, 4096)
+    idx = (cw - area["base"]) // 4096
+    check(r == 0 and area["flags"][idx] & (1 << 5) and len(m.cache_ranges) == n0, "a WC BO: not cached, no cleaning")
+    mod.swi(2, {0: f})
+    # without the ARMops, CACHED is write-combined (FirstUse: the ARMops
+    # are looked up when the GPU starts, at the first open)
+    m, mod, err = load("NoWFI FirstUse")
+    m.no_armops = True
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    area = [a for a in m.areas.values() if a["name"] == "EtnaRender buffers"][0]
+    r, d = ioctl(mod, f, ioc(3, 2, 16), struct.pack("<QII", 4096, 0x10000, 0))
+    h = struct.unpack("<QII", d)[2]
+    r2, d = ioctl(mod, f, ioc(3, 3, 16), struct.pack("<IIQ", h, 0, 0))
+    idx = (struct.unpack("<IIQ", d)[2] - area["base"]) // 4096
+    check(r == 0 and area["flags"][idx] & (1 << 5) and not m.cache_ranges,
+          "no ARMops: CACHED is write-combined, nothing cleaned (r %d, flags %s, ranges %s, alls %d)"
+          % (r, hex(area["flags"].get(idx, -1)), m.cache_ranges[:3], m.cache_alls))
+    m.output = ""
+    mod.command("EtnaRender")
+    check("not offered (no cache ARMops)" in m.output, "*EtnaRender says why")
+    mod.swi(2, {0: f})
+    # NoCached
+    m, mod, err = load("NoWFI NoCached")
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    area = [a for a in m.areas.values() if a["name"] == "EtnaRender buffers"][0]
+    r, d = ioctl(mod, f, ioc(3, 2, 16), struct.pack("<QII", 4096, 0x10000, 0))
+    h = struct.unpack("<QII", d)[2]
+    r2, d = ioctl(mod, f, ioc(3, 3, 16), struct.pack("<IIQ", h, 0, 0))
+    idx = (struct.unpack("<IIQ", d)[2] - area["base"]) // 4096
+    check(r == 0 and area["flags"][idx] & (1 << 5) and not m.cache_ranges, "NoCached: CACHED is write-combined")
+    m.output = ""
+    mod.command("EtnaRender")
+    check("not offered (NoCached)" in m.output, "*EtnaRender says NoCached")
+    mod.swi(2, {0: f})
+
 
 def presents():
     """(0.06) DRM_IOCTL_RISCOS_PRESENT, end to end: the module reads the

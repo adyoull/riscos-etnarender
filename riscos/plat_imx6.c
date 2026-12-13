@@ -77,6 +77,7 @@
 #define OS_ReadMonotonicTime	0x42
 #define OS_ReadSysInfo		0x58
 #define OS_Memory		0x68
+#define OS_MMUControl		0x6B
 
 #define GPU3D_BASE	0x00130000u
 #define CCM_BASE	0x020C4000u
@@ -101,6 +102,7 @@
 #define PAGE_AP_USER_RW		0u
 #define PAGE_AP_PRIVILEGED	2u
 #define PAGE_NOT_CACHEABLE	(1u << 5)	/* bufferable: Normal, non-cacheable */
+#define PAGE_CACHED_REQ		(1u << 31)	/* ours: map cacheable (0.09, ETNA_BO_CACHED) */
 #define PAGE_LOCK		(1u << 15)
 #define DA_CLAIM_ANY		0xFFFFFFFEu	/* -2: the kernel picks */
 #define DA_RELEASE		0xFFFFFFFFu	/* -1 */
@@ -504,7 +506,8 @@ pmp_claim_map (struct pmp *a, uint32_t first, uint32_t n, uint32_t phys_page, ui
 	{
 	  for (uint32_t i = 0; i < k; i++)
 	    list[i * 3 + 1] = list[i * 3],
-	      list[i * 3 + 2] = ap | PAGE_NOT_CACHEABLE | PAGE_LOCK;
+	      list[i * 3 + 2] = (ap & PAGE_CACHED_REQ ? ap & ~PAGE_CACHED_REQ : ap | PAGE_NOT_CACHEABLE)
+				| PAGE_LOCK;
 	  e = pmp_op (a, 22, list, k);
 	}
       if (e)
@@ -530,10 +533,72 @@ pa_of (const void *va)
 }
 
 int
-plat_pages_claim (struct etna_dev *gpu, uint32_t first, uint32_t n)
+plat_pages_claim (struct etna_dev *gpu, uint32_t first, uint32_t n, int cached)
 {
   (void) gpu;
-  return pmp_claim_map (&imx6.bo, first, n, DA_RELEASE, PAGE_AP_USER_RW) ? -1 : 0;
+  return pmp_claim_map (&imx6.bo, first, n, DA_RELEASE,
+			PAGE_AP_USER_RW | (cached ? PAGE_CACHED_REQ : 0)) ? -1 : 0;
+}
+
+/* (0.09) Cached BOs: the kernel's ARMops (OS_MMUControl 2), which know
+   the Cortex-A9's L1 and the i.MX6's outer PL310 L2 (a clean by
+   address in L1 alone would leave the L2's copy): 21
+   Cache_CleanInvalidateRange (as ReelHWAccel's frames), and above 3
+   Cache_RangeThreshold, 0 Cache_CleanInvalidateAll. Without them (an
+   older RISC OS), ETNA_BO_CACHED is mapped write-combined, as WC. */
+typedef void armop_range_fn (const void *start, const void *end);
+typedef void armop_all_fn (void);
+typedef uint32_t armop_threshold_fn (void);
+static armop_range_fn *armop_clean_inval_range;
+static armop_all_fn *armop_clean_inval_all;
+static uint32_t cache_threshold;
+uint32_t imx6_cache_ranges, imx6_cache_wholes, imx6_cache_cs;
+int imx6_no_cached;			/* NoCached option */
+
+static void *
+armop (unsigned index)
+{
+  regs r = {{ 2u | index << 8 }};
+  if (swix_regs (OS_MMUControl, &r))
+    return 0;
+  return (void *) r.r[0];
+}
+
+void
+imx6_cache_init (void)
+{
+  armop_clean_inval_range = (armop_range_fn *) armop (21);
+  armop_clean_inval_all = (armop_all_fn *) armop (0);
+  armop_threshold_fn *threshold = (armop_threshold_fn *) armop (3);
+  cache_threshold = threshold ? threshold () : 0;
+  if (!cache_threshold || cache_threshold > (16u << 20))
+    cache_threshold = 1u << 20;
+}
+
+int
+plat_cache_ok (void)
+{
+  return !imx6_no_cached && armop_clean_inval_range && armop_clean_inval_all;
+}
+
+void
+plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)
+{
+  (void) gpu;
+  if (!plat_cache_ok () || !bytes)
+    return;
+  uint32_t t0 = plat_time_cs ();
+  if (bytes >= cache_threshold)
+    {
+      armop_clean_inval_all ();
+      imx6_cache_wholes++;
+    }
+  else
+    {
+      armop_clean_inval_range (p, (const char *) p + bytes);
+      imx6_cache_ranges++;
+    }
+  imx6_cache_cs += plat_time_cs () - t0;
 }
 
 void

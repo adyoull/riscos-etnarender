@@ -1,4 +1,4 @@
-EtnaRender test kit 8 (EtnaRender 0.08, 13 December 2026)
+EtnaRender test kit 9 (EtnaRender 0.09, 13 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -87,6 +87,18 @@ P5 200 presents of 640 x 480, timed. The area is made green first: a
    window under the area that redraws itself meanwhile paints over the
    presents; those pixels are counted apart and don't fail the test
 P6 The desktop asked to redraw where the rectangles were
+
+What Speed tests (kit 9)
+------------------------
+How fast the ARM writes, reads and copies 4 MB: in the program's own
+memory, in a graphics buffer as Mesa makes them (write-combined: not
+cached), and in a cached graphics buffer (new in EtnaRender 0.09). A
+program that reads its picture back (an off-screen one, or a window
+before the graphics processor's present is used) reads a graphics
+buffer, so its read speed limits it. Then: the graphics processor
+clears half of a picture the ARM wrote, and the ARM must see the clear
+and its own half (this checks the cached buffer's cache cleaning), and
+what a job costs, submitted and waited for one at a time.
 
 If test 4 says "FAILED: its interrupt arrived"
 ---------------------------------------------

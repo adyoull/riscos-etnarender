@@ -16,8 +16,15 @@ void etna_wr (struct etna_dev *gpu, uint32_t reg, uint32_t val);
 /* BO pages: claim and map (writable by programs, not cached, bufferable)
    pages first .. first+n-1 of the area, or unmap and release them.
    0, or -1 if the memory can't be had. */
-int plat_pages_claim (struct etna_dev *gpu, uint32_t first, uint32_t n);
+int plat_pages_claim (struct etna_dev *gpu, uint32_t first, uint32_t n, int cached);
 void plat_pages_release (struct etna_dev *gpu, uint32_t first, uint32_t n);
+/* (0.09) whether cached BOs can be offered (the platform can clean and
+   invalidate the CPU's caches, the outer one too, over a range), and
+   that clean and invalidate: the CPU's copy written back to memory and
+   dropped, so the GPU sees the CPU's writes and the CPU then sees the
+   GPU's. Not with interrupts off. */
+int plat_cache_ok (void);
+void plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes);
 /* after claim: the page's physical address (MMU version 1's entries are
    32 bits: 0 if it is beyond 4 GB or not there) */
 uint32_t plat_page_pa (struct etna_dev *gpu, uint32_t page);

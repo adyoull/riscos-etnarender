@@ -1569,6 +1569,72 @@ test_counters (void)
   etna_fini (gpu);
 }
 
+/* (0.09) ETNA_BO_CACHED: mapped cached, zeros cleaned to memory,
+   CPU_PREP cleans only when the GPU may have written it since, CPU_FINI
+   cleans, the pages cleaned before they go; WC never; none without the
+   platform's say */
+static void
+test_cached (void)
+{
+  start ();
+  CHECK (etna_init (gpu) == 0);
+  int f = etna_open (gpu, 0);
+  struct drm_etnaviv_gem_new n = { 8192, ETNA_BO_CACHED, 0 };
+  int ops = sim.cache_ops;
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_NEW, n), &n) == 0);
+  int bo = etna_lookup_bo (gpu, f, n.handle);
+  CHECK (gpu->bos[bo].cached == 1 && sim.cached[gpu->bos[bo].first]);
+  CHECK (sim.cache_ops == ops + 1);		/* the zeros */
+  struct drm_etnaviv_gem_cpu_prep prep = { n.handle, ETNA_PREP_READ, in_cs (100) };
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, prep), &prep) == 0);
+  CHECK (sim.cache_ops == ops + 1);		/* nothing written by the GPU yet */
+  struct drm_etnaviv_gem_submit_bo sb = { ETNA_SUBMIT_BO_WRITE, n.handle, 0 };
+  uint32_t s[2] = { NOP, 0 };
+  uint32_t fence = submit (f, s, 2, &sb, 1, 0, 0, 0);
+  CHECK (fence && wait_fence (f, fence, 40) == 0);
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, prep), &prep) == 0);
+  CHECK (sim.cache_ops == ops + 2 && gpu->stats.cache_preps == 1);
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, prep), &prep) == 0);
+  CHECK (sim.cache_ops == ops + 2);		/* the CPU's copy is still right */
+  /* read by a job only: no clean at the next CPU_PREP */
+  sb.flags = ETNA_SUBMIT_BO_READ;
+  fence = submit (f, s, 2, &sb, 1, 0, 0, 0);
+  CHECK (fence && wait_fence (f, fence, 40) == 0);
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, prep), &prep) == 0);
+  CHECK (sim.cache_ops == ops + 2);
+  struct drm_etnaviv_gem_cpu_fini fini = { n.handle, 0 };
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_FINI, fini), &fini) == 0);
+  CHECK (sim.cache_ops == ops + 3 && gpu->stats.cache_finis == 1);
+  CHECK (close_bo (f, n.handle) == 0);
+  etna_service (gpu);
+  CHECK (sim.cache_ops == ops + 4);		/* before the pages went */
+
+  /* WC: never */
+  uint32_t *cpu;
+  uint32_t h = new_bo (f, 4096, &cpu);
+  ops = sim.cache_ops;
+  bo = etna_lookup_bo (gpu, f, h);
+  CHECK (gpu->bos[bo].cached == 0 && !sim.cached[gpu->bos[bo].first]);
+  sb.handle = h;
+  sb.flags = ETNA_SUBMIT_BO_WRITE;
+  fence = submit (f, s, 2, &sb, 1, 0, 0, 0);
+  CHECK (fence && wait_fence (f, fence, 40) == 0);
+  prep.handle = fini.handle = h;
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, prep), &prep) == 0);
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_FINI, fini), &fini) == 0);
+  CHECK (close_bo (f, h) == 0 && sim.cache_ops == ops);
+
+  /* the platform can't: ETNA_BO_CACHED is write-combined */
+  sim.no_cache = 1;
+  n.handle = 0;
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_NEW, n), &n) == 0);
+  bo = etna_lookup_bo (gpu, f, n.handle);
+  CHECK (gpu->bos[bo].cached == 0 && !sim.cached[gpu->bos[bo].first] && sim.cache_ops == ops);
+  CHECK (close_bo (f, n.handle) == 0);
+  sim.no_cache = 0;
+  CHECK (sim.errors == 0);
+}
+
 int
 main (void)
 {
@@ -1581,6 +1647,7 @@ main (void)
   test_poll ();
   test_present ();
   test_counters ();
+  test_cached ();
   printf ("sim: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

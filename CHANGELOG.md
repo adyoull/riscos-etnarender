@@ -1,5 +1,46 @@
 # Changes
 
+## 0.09 (13 December 2026) - cached buffers; kit 9's speed test
+
+Owner: "look at improving performance". On the ARMX6, windowed programs
+on !MesaLibs 28/29test3 spend about 17 ms a frame on the ARM reading the
+640 x 480 picture back from a write-combined (uncached) buffer and
+plotting it, with the GPU 10-16% busy and the driver's own work small
+(V3DM$Stats: GEM_SUBMIT about 27 us; the waits are GPU time). Two ways
+out: the GPU present (0.07; EGL doesn't take it yet) and reading back
+from a cached buffer.
+
+- **ETNA_BO_CACHED honoured** (it was mapped write-combined, as WC):
+  the pages are mapped cacheable; GEM_CPU_PREP cleans and invalidates
+  the BO once the GPU is done, when a job may have written it since the
+  CPU last looked (Linux's dma_sync_sgtable_for_cpu); GEM_CPU_FINI
+  cleans and invalidates (dma_sync_sgtable_for_device); a new BO's
+  zeros are cleaned to memory, and a BO's pages before they go. With
+  the kernel's ARMops (OS_MMUControl 2: 21 Cache_CleanInvalidateRange,
+  above 3 Cache_RangeThreshold 0 Cache_CleanInvalidateAll), which cover
+  the i.MX6's outer PL310 L2; without them (or with the new NoCached
+  option) ETNA_BO_CACHED is write-combined as before. *EtnaRender:
+  "Cached buffers:" line. Stats: cache_preps, cache_finis (appended).
+  Mesa 26.x's etnaviv doesn't ask for ETNA_BO_CACHED itself: it is for
+  riscos-mesa's read-back (handoff).
+- Kit 9: `Speed` (EtnaCheck speed): MB/s for the ARM writing, reading
+  and copying 4 MB in its own memory, a WC buffer and a cached one, with
+  and without CPU_PREP/FINI round each; a cached picture written by the
+  CPU, half cleared by the GPU, checked from the CPU (the caches kept
+  right); the cost of a job submitted and waited for, and of a submit.
+- Host model: cached pages recorded; a clean outside whole cached pages
+  of the area is an error; test_cached (sim). The speed test runs on the
+  model (no figures: its clock stands still).
+
+- On the ARMX6 (kit 9, 13 Dec): Check 22/0, Speed 18/0. The ARM reads
+  a write-combined buffer at **38 MB/s** (copies out at 140), a cached
+  one at **228 MB/s** (copies out at 280; 209 and 240 with CPU_PREP and
+  CPU_FINI round each); its own memory 220 read, 260 copy. The cached
+  picture check passed (so the ARMops clean the PL310 too). A job
+  submitted and waited for: 31 us; a submit: 8 us. "Cached buffers:
+  offered"; a 4 MB buffer goes over the 1 MB threshold: the whole cache
+  (about 1.7 ms).
+
 ## 0.08 (13 December 2026) - the GPU's performance counters, for !RISC3DStats
 
 - **RISC3D reason 7** (`RISC3D_Counters`, &5AF88; registered with flags

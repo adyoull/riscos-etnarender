@@ -106,7 +106,11 @@ etna_bo_create (struct etna_dev *gpu, uint32_t bytes, uint32_t flags, int *bo_ou
       break;
   if (bo == ETNA_MAX_BOS || !find_pages (gpu, n, &first))
     return -ETNA_ENOMEM;
-  if (plat_pages_claim (gpu, first, n))
+  /* (0.09) ETNA_BO_CACHED is honoured when the platform can keep the
+     caches right (Linux maps it cached and syncs it in CPU_PREP and
+     CPU_FINI); otherwise, and for WC and UNCACHED, write-combined */
+  int cached = (flags & ETNA_BO_CACHED) && plat_cache_ok ();
+  if (plat_pages_claim (gpu, first, n, cached))
     return -ETNA_ENOMEM;
 
   /* each page where the GPU's MMU can find it (Linux:
@@ -124,6 +128,8 @@ etna_bo_create (struct etna_dev *gpu, uint32_t bytes, uint32_t flags, int *bo_ou
       etnaviv_iommuv1_map (gpu, GPU_MEM_START + (first + i) * ETNA_PAGE, pa);
     }
   memset (gpu->area + (size_t) first * ETNA_PAGE, 0, (size_t) n * ETNA_PAGE);
+  if (cached)				/* the zeros to memory, for the GPU */
+    plat_cache_clean_inval (gpu, gpu->area + (size_t) first * ETNA_PAGE, n * ETNA_PAGE);
   plat_barrier ();
   gpu->mmu_flush_seq++;
 
@@ -136,6 +142,7 @@ etna_bo_create (struct etna_dev *gpu, uint32_t bytes, uint32_t flags, int *bo_ou
   b->npages = n;
   b->refs = 1;
   b->flags = flags;
+  b->cached = cached;
   b->file = -1;
   *bo_out = bo;
   return 0;
@@ -160,6 +167,8 @@ etna_bo_put (struct etna_dev *gpu, int bo)
     etnaviv_iommuv1_unmap (gpu, GPU_MEM_START + (b->first + i) * ETNA_PAGE);
   plat_barrier ();
   gpu->mmu_flush_seq++;
+  if (b->cached)			/* no dirty lines left over for the pages' next use */
+    plat_cache_clean_inval (gpu, etna_bo_cpu (gpu, bo), b->npages * ETNA_PAGE);
   plat_pages_release (gpu, b->first, b->npages);
   mark (gpu, b->first, b->npages, 0);
   gpu->pages_used -= b->npages;

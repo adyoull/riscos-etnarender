@@ -637,9 +637,32 @@ etna_wr (struct etna_dev *gpu, uint32_t reg, uint32_t val)
 }
 
 int
-plat_pages_claim (struct etna_dev *gpu, uint32_t first, uint32_t n)
+plat_cache_ok (void)
+{
+  return !sim.no_cache;
+}
+
+/* (0.09) the range must be within the area, on cached pages, whole pages */
+void
+plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)
 {
   (void) gpu;
+  sim.cache_ops++;
+  uintptr_t off = (uintptr_t) ((const uint8_t *) p - sim.area);
+  if (off % 4096 || bytes % 4096 || off / 4096 + bytes / 4096 > SIM_AREA_PAGES)
+    bad ("a cache clean not over whole pages of the area", (uint32_t) off);
+  else
+    for (uint32_t i = 0; i < bytes / 4096; i++)
+      if (!sim.cached[off / 4096 + i])
+	bad ("a cache clean over a page not mapped cached", (uint32_t) off);
+}
+
+int
+plat_pages_claim (struct etna_dev *gpu, uint32_t first, uint32_t n, int cached)
+{
+  (void) gpu;
+  for (uint32_t p = first; p < first + n && p < SIM_AREA_PAGES; p++)
+    sim.cached[p] = (uint8_t) cached;
   if (sim.fail_claims)
     {
       sim.fail_claims--;

@@ -105,9 +105,9 @@ unchanged); a shorter structure is taken with the rest zero.
 |---|---|
 | `DRM_IOCTL_VERSION` | "etnaviv", 1.4.0 (1.4 makes Mesa 26 look the core up in its own table). Strings are copied to the caller's buffers, lengths returned, as Linux |
 | `ETNAVIV_GET_PARAM` | As Linux, pipe 0 only (other pipes: ENXIO). `SOFTPIN_START_ADDR` is ~0: no softpin |
-| `ETNAVIV_GEM_NEW` | As Linux. Every cache mode gives the same mapping: not cached, write-combined |
+| `ETNAVIV_GEM_NEW` | As Linux. WC and UNCACHED: not cached, write-combined. (0.09) CACHED: mapped cached when the kernel's cache ARMops are there (else write-combined; the `NoCached` load option forces that) |
 | `ETNAVIV_GEM_INFO` | `offset` is the buffer's address in the program: the layer's `mmap` returns it, `munmap` does nothing |
-| `ETNAVIV_GEM_CPU_PREP` / `CPU_FINI` | Waits as Linux (write: every job using the buffer; read: jobs that write it; `NOSYNC`: EBUSY). No cache work |
+| `ETNAVIV_GEM_CPU_PREP` / `CPU_FINI` | Waits as Linux (write: every job using the buffer; read: jobs that write it; `NOSYNC`: EBUSY). (0.09) A cached BO: CPU_PREP cleans and invalidates it once the GPU is done, if a job may have written it since the CPU last looked; CPU_FINI cleans and invalidates it. WC BOs: no cache work |
 | `ETNAVIV_GEM_SUBMIT` | As Linux, with relocations and Linux's stream check. Refused with EINVAL: softpin, `FENCE_FD_IN`/`OUT`, performance monitor requests. A buffer listed twice: EALREADY, as Linux |
 | `ETNAVIV_WAIT_FENCE`, `ETNAVIV_GEM_WAIT` | As Linux |
 | `ETNAVIV_GEM_USERPTR` | EOPNOTSUPP (not yet) |
