@@ -592,7 +592,13 @@ uint32_t
 imx6_cache_threshold (int set, uint32_t bytes)
 {
   if (set)
-    cache_threshold = bytes ? bytes : imx6_cache_kernel_threshold ? imx6_cache_kernel_threshold : 1u << 20;
+    {
+      /* (0.12) 0: as at load, the kernel's clamped (it says 4 GB on the
+	 ARMX6, which would mean never the whole cache) */
+      cache_threshold = bytes ? bytes : imx6_cache_kernel_threshold;
+      if (!cache_threshold || (!bytes && cache_threshold > (16u << 20)))
+	cache_threshold = 1u << 20;
+    }
   return cache_threshold;
 }
 

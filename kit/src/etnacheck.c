@@ -377,6 +377,45 @@ make_source (uint32_t w, uint32_t h, uint32_t colour)
   return handle;
 }
 
+/* (kit 11) a source whose every pixel says where it is: colour number
+   (x + 3y) mod 7, so a copy from the wrong place (a pixel, a 4 x 4
+   tile, a row of tiles) shows. Written by the CPU, linear or in Mesa's
+   4 x 4 tiled layout (tiles of 4 x 4 pixels, row by row in a tile,
+   tiles along a row of the padded width). */
+#define PATTERN 0x1000000u
+static uint32_t
+pat (uint32_t x, uint32_t y)
+{
+  static const uint32_t c[7] = { 0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0x00ffff, 0xff00ff, 0xffffff };
+  return c[(x + 3 * y) % 7];
+}
+
+static uint32_t
+make_pattern (uint32_t w, uint32_t h, int tiled)
+{
+  uint32_t *cpu = 0, handle = new_bo (w * h * scr.bpp, &cpu);
+  if (!handle)
+    return 0;
+  struct drm_etnaviv_gem_cpu_prep cp = { handle, ETNA_PREP_WRITE, in_cs (100) };
+  io (IOC (_IOC_WRITE, DRM_ETNAVIV_GEM_CPU_PREP, cp), &cp);
+  uint8_t *b = (uint8_t *) cpu;
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++)
+      {
+	uint32_t off = tiled ? (y / 4) * (w * scr.bpp * 4) + (x / 4) * 16 * scr.bpp
+				 + ((y % 4) * 4 + x % 4) * scr.bpp
+			     : (y * w + x) * scr.bpp;
+	uint32_t v = src_word (pat (x, y));
+	if (scr.bpp == 4)
+	  *(uint32_t *) (b + off) = v;
+	else
+	  *(uint16_t *) (b + off) = (uint16_t) v;
+      }
+  struct drm_etnaviv_gem_cpu_fini cf = { handle, 0 };
+  io (IOC (_IOC_WRITE, DRM_ETNAVIV_GEM_CPU_FINI, cf), &cf);
+  return handle;
+}
+
 static int
 present (uint32_t handle, uint32_t flags, uint32_t w, uint32_t h, uint32_t pad,
 	 struct drm_riscos_present_rect *rects, uint32_t n, uint32_t *fence)
@@ -421,14 +460,16 @@ present_one (const char *what, uint32_t x, uint32_t y, uint32_t flags, uint32_t 
 {
   say ("  %s: %u x %u of the 256 x 128 source from (%u, %u), at (%u, %u)%s, colour &%06X\n",
        what, (unsigned) rw, (unsigned) rh, (unsigned) sx, (unsigned) sy, (unsigned) x,
-       (unsigned) y, flags ? ", tiled 4 x 4" : "", (unsigned) colour);
+       (unsigned) y, flags ? ", tiled 4 x 4" : "", (unsigned) (colour & 0xffffff));
   if (x + rw >= scr.width || y + rh >= scr.height || !x || !y)
     {
       say ("  the screen is too small for it\n");
       return result (0, "the rectangle fits the screen");
     }
-  uint32_t handle = make_source (SRCW, SRCH, colour);
-  if (!result (handle != 0, "the source made and cleared by the GPU"))
+  uint32_t handle = colour == PATTERN ? make_pattern (SRCW, SRCH, flags != 0)
+		    : make_source (SRCW, SRCH, colour);
+  if (!result (handle != 0, colour == PATTERN ? "the patterned source written by the CPU"
+		: "the source made and cleared by the GPU"))
     return 0;
   /* the ring of pixels around the rectangle, before */
   static uint32_t ring[2 * (SRCW + 2) + 2 * SRCH];
@@ -465,6 +506,8 @@ present_one (const char *what, uint32_t x, uint32_t y, uint32_t flags, uint32_t 
   for (uint32_t j = 0; j < rh; j++)
     for (uint32_t i = 0; i < rw; i++)
       {
+	if (colour == PATTERN)
+	  want = scr_colour (pat (sx + i, sy + j));
 	uint32_t v = scr_px (x + i, y + j);
 	if (v != want && !wrong++)
 	  fx = i, fy = j, got = v;
@@ -529,6 +572,14 @@ present_test (void)
      16 x 4 grid: the GPU the middle, the CPU the ragged edges */
   ok &= present_one ("in step, ragged edges", 69, 395, 0, 0xff00ff, 5, 11, 243, 109);
   say ("P4 A tiled source\n");
+  /* (kit 11) patterned: the GPU must take each pixel from the right
+     place; EtnaRender 0.12 copies a 4 x 4 tiled source straight to the
+     screen, with the ragged edges read from the tiles by the CPU */
+  ok &= present_one ("tiled, patterned, in step", 352, 240, DRM_RISCOS_PRESENT_SRC_TILED_4X4, PATTERN,
+		     16, 8, 224, 96);
+  ok &= present_one ("tiled, patterned, ragged edges", 69 + 304, 395, DRM_RISCOS_PRESENT_SRC_TILED_4X4,
+		     PATTERN, 5, 11, 243, 109);
+  ok &= present_one ("linear, patterned, ragged edges", 69, 571, 0, PATTERN, 5, 11, 243, 109);
   ok &= present_one ("tiled", 352, 96, DRM_RISCOS_PRESENT_SRC_TILED_4X4, 0xff0000, 0, 0,
 		     SRCW, SRCH);
   present_counters ();
@@ -581,6 +632,45 @@ present_test (void)
 	    say ("  %u pixels drawn over since by something else (a window there redrawing itself):\n"
 		 "  not counted\n", (unsigned) other);
 	  result (!missed, "the last one is on the screen");
+	  close_bo (handle);
+	}
+    }
+  /* (kit 11) a 640 x 480 4 x 4 tiled source, timed: EtnaRender 0.12
+     copies it straight to the screen; with Debug 4's flag 64, through
+     the staging buffer as 0.06-0.11 did (riscos-mesa asked where a
+     present's GPU time goes) */
+  if (driver_version >= 12 && scr.width >= 64 + 640 && scr.height >= 64 + 480)
+    {
+      say ("P5b 100 presents of a 640 x 480 tiled source, each way\n");
+      uint32_t handle = make_source (640, 480, 0x0000ff), fence = 0;
+      if (result (handle != 0, "the source made and cleared by the GPU"))
+	{
+	  struct drm_riscos_present_rect rect = { 64, 64, 640, 480, 0, 0 };
+	  dirty (64, 64, 640, 480);
+	  for (int way = 0; way < 2; way++)
+	    {
+	      const char *e = sys_present_debug (way ? 64 : 0);
+	      if (e)
+		{
+		  say ("  %s\n", e);
+		  break;
+		}
+	      unsigned t0 = now_cs ();
+	      int bad = 0;
+	      for (int i = 0; i < 100 && !bad; i++)
+		bad = present (handle, DRM_RISCOS_PRESENT_SRC_TILED_4X4, 640, 480, 480, &rect, 1, &fence);
+	      r = bad ? bad : fence ? wait_fence (fence, 1000) : 0;
+	      unsigned t = now_cs () - t0;
+	      say ("  %s: 100 in %u cs", way ? "through the staging buffer (as before 0.12)"
+		   : "straight to the screen", t);
+	      if (t)
+		say (", %u.%02u ms a present", t / 10, (t % 10) * 10);
+	      say ("\n");
+	      result (r == 0, "all finished");
+	    }
+	  sys_present_debug (0);
+	  /* (what's on the screen is checked by P5; a window there may have
+	     redrawn over it since) */
 	  close_bo (handle);
 	}
     }
@@ -773,7 +863,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 11)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 12)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");

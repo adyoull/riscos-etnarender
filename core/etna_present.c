@@ -62,7 +62,20 @@ struct psrc
   uint32_t layout;			/* F_TILED, F_SUPER, F_MULTI */
   uint32_t padded_w, padded_h;		/* tiled: the source's padded size */
   uint32_t src_stride;			/* the program's BO's own stride */
+  uint32_t cpu_tiled;			/* (0.12) the CPU reads the BO itself in 4 x 4 tiles */
 };
+
+/* (0.12) a source pixel's byte offset: linear, or in Mesa's 4 x 4 tiled
+   layout (tiles of 4 x 4 pixels, row by row inside, along a row of the
+   padded width; stride is a row of pixels, so a row of tiles is 4 of them) */
+static inline size_t
+src_off (const struct psrc *s, int32_t x, int32_t y)
+{
+  if (!s->cpu_tiled)
+    return (size_t) y * s->stride + ((size_t) x << s->log2bpp);
+  return (size_t) (y >> 2) * s->stride * 4 + ((size_t) (x >> 2) << (s->log2bpp + 4))
+	 + ((size_t) ((y & 3) * 4 + (x & 3)) << s->log2bpp);
+}
 
 /* Clip one rectangle to the screen and to the source. 0: nothing left. */
 static int
@@ -322,8 +335,19 @@ cpu_copy (const struct etna_screen *scr, const struct psrc *s, const uint8_t *sr
   int same = s->bpp == scr->bpp && (s->bpp == 4 || (scr->is565 && s->rgb == scr->rgb));
   for (int32_t y = 0; y < h; y++)
     {
-      const uint8_t *sp = src + (size_t) (sy + y) * s->stride + ((size_t) sx << s->log2bpp);
       uint8_t *dp = scr->cpu + (size_t) (dy + y) * scr->stride + (size_t) dx * scr->bpp;
+      if (s->cpu_tiled)
+	{
+	  /* (0.12) from the tiles, a pixel at a time (the ragged edges) */
+	  for (int32_t x = 0; x < w; x++, dp += scr->bpp)
+	    {
+	      uint32_t r, g, b;
+	      get_rgb (src + src_off (s, sx + x, sy + y), s, &r, &g, &b);
+	      put_rgb (dp, scr, r, g, b);
+	    }
+	  continue;
+	}
+      const uint8_t *sp = src + src_off (s, sx, sy + y);
       if (same && s->bpp == 4)
 	{
 	  int swap = s->rgb != scr->rgb;
@@ -450,6 +474,7 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
   int ret = 0;
   struct etna_screen scr;
   struct psrc s;
+  memset (&s, 0, sizeof s);
   uint32_t seq = 0;
 
   gpu->stats.presents++;
@@ -529,9 +554,18 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
   u32 format = s.bpp == 4 ? RS_FORMAT_A8R8G8B8 : RS_FORMAT_R5G6B5;
   u32 swap = s.bpp == 4 && scr.rgb != s.rgb;
 
+  /* (0.12) a 4 x 4 tiled source (not supertiled, not split) goes
+     straight to the screen: the RS takes a tiled source at any 16 x 4
+     place, so each in-step rectangle is one resolve, and the CPU reads
+     the ragged edges from the tiles. A pass over the frame fewer than
+     resolving into the staging buffer and copying from there
+     (riscos-mesa's ask). PRESENT_DBG_STAGING keeps the old way. */
+  int direct = s.layout == F_TILED && gpu_ok && !(dbg & PRESENT_DBG_STAGING);
+  if (direct)
+    s.cpu_tiled = 1;
   /* a tiled source: resolved into the staging buffer first */
   int staging = 0;
-  if (s.layout)
+  if (s.layout && !direct)
     {
       uint32_t need = s.src_stride * s.padded_h;
       if (!gpu->staging_bo || gpu->bos[gpu->staging_bo].npages * ETNA_PAGE < need)
@@ -589,7 +623,7 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
 	{
 	  struct rs r = {
 	    .format = format, .swap_rb = swap,
-	    .src = src_iova + (u32) y0 * s.stride + ((u32) x0 << s.log2bpp), .src_layout = 0,
+	    .src = src_iova + (u32) src_off (&s, x0, y0), .src_layout = direct ? F_TILED : 0,
 	    .src_stride = s.stride,
 	    .dst = screen_iova + (u32) (c.dy + y0 - c.sy) * scr.stride + ((u32) (c.dx + x0 - c.sx) << s.log2bpp),
 	    .dst_stride = scr.stride,
@@ -597,6 +631,8 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
 	  };
 	  rs_copy (gpu, sm, &r);
 	  gpu->stats.present_gpu_rects++;
+	  if (direct)
+	    gpu->stats.present_direct++;
 	  njobs++;
 	  if (x0 != c.sx || x1 != c.sx + c.w || y0 != c.sy || y1 != c.sy + c.h)
 	    cpu_part = 1;

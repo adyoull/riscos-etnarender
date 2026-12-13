@@ -1,4 +1,4 @@
-EtnaRender test kit 11 (EtnaRender 0.11, 13 December 2026)
+EtnaRender test kit 12 (EtnaRender 0.12, 13 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -81,11 +81,17 @@ P2 A rectangle copied by the processor, checked pixel by pixel, and
    the pixels around it untouched
 P3 Rectangles not lined up with the processor's grid (copied by the
    ARM, wholly or at the edges), checked the same way
-P4 A picture in the processor's own (tiled) layout, checked
+P4 A picture in the processor's own (tiled) layout, checked; then
+   (kit 12) patterned pictures, tiled and linear, in step and with
+   ragged edges, checked pixel by pixel (each pixel must come from the
+   right place)
 P5 200 presents of 640 x 480, timed. The area is made green first: a
    pixel still green afterwards is one the processor didn't write. A
    window under the area that redraws itself meanwhile paints over the
    presents; those pixels are counted apart and don't fail the test
+P5b (kit 12) 100 presents of a 640 x 480 tiled picture, timed two ways:
+   straight to the screen (EtnaRender 0.12) and through a staging
+   buffer (as before)
 P6 The desktop asked to redraw where the rectangles were
 
 What Speed tests (kit 9)

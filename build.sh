@@ -44,8 +44,10 @@ for v in "" SIM_SCREEN16=1; do
   env $v out/checkhost present > out/obj/checkhost-present.txt || { cat out/obj/checkhost-present.txt; exit 1; }
   grep -q "^EtnaCheck present: [0-9]* passed, 0 failed" out/obj/checkhost-present.txt \
     && grep -q "the probe answered 0" out/obj/checkhost-present.txt \
-    && [ "$(grep -c "passed: every pixel of the rectangle has the colour" out/obj/checkhost-present.txt)" = 4 ] \
-    && [ "$(grep -c "passed: the pixels just outside each edge unchanged" out/obj/checkhost-present.txt)" = 4 ] \
+    && [ "$(grep -c "passed: every pixel of the rectangle has the colour" out/obj/checkhost-present.txt)" = 7 ] \
+    && [ "$(grep -c "passed: the pixels just outside each edge unchanged" out/obj/checkhost-present.txt)" = 7 ] \
+    && grep -q "straight to the screen: 100 in" out/obj/checkhost-present.txt \
+    && grep -q "through the staging buffer (as before 0.12): 100 in" out/obj/checkhost-present.txt \
     && grep -q "passed: the last one is on the screen" out/obj/checkhost-present.txt \
     || { cat out/obj/checkhost-present.txt; echo "the present test ($v): not as expected"; exit 1; }
   [ -n "$v" ] || grep -q "by the GPU: 1 rectangles; by the CPU: 0 pixels" out/obj/checkhost-present.txt \

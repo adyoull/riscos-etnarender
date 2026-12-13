@@ -216,6 +216,7 @@ struct etna_stats
   uint32_t cache_preps;			/* GEM_CPU_PREPs that cleaned and invalidated a cached BO */
   uint32_t cache_finis;			/* GEM_CPU_FINIs that did */
   uint32_t cache_skips;			/* (0.11) CPU_FINIs after a read-only CPU_PREP: nothing to clean */
+  uint32_t present_direct;		/* (0.12) rectangles resolved from a tiled source straight to the screen */
 };
 
 /* (0.06) The screen, as the platform finds it on each present. */
@@ -330,6 +331,7 @@ struct etna_dev
 #define PRESENT_DBG_NO_PIPE1	8u	/* pipe 1's addresses not loaded (Mesa's way) */
 #define PRESENT_DBG_NO_LEAD	16u	/* no flush, stall and TS_MEM_CONFIG first */
 #define PRESENT_DBG_NO_TAIL	32u	/* no FE<-PE stall at the end */
+#define PRESENT_DBG_STAGING	64u	/* (0.12) tiled 4 x 4 through the staging buffer, as 0.06-0.11 */
 
 /* Errors are Linux's errno values, negated. */
 #define ETNA_ENOENT 2

@@ -1,5 +1,39 @@
 # Changes
 
+## 0.12 (13 December 2026) - a tiled frame straight to the screen
+
+riscos-mesa (`2026-12-13-mesa-etnarender-present-speed-asks.md`): with
+29test10 the present is taken and copied by the GPU, but a window frame
+makes four full-frame GPU passes after drawing (Mesa's in-step copy, its
+TS resolve, EtnaRender's resolve into its staging buffer, EtnaRender's
+copy to the screen): 33.8-36.3 fps against about 48 plotted.
+
+- **Ask 2 done:** a 4 x 4 tiled source (not supertiled, not split) is no
+  longer resolved into the staging buffer first: each in-step rectangle
+  is one RS resolve from the tiles straight to the screen (the RS takes
+  a tiled source at any 16 x 4 place), and the CPU reads the ragged
+  edges from the tiles (src_off). One full-frame pass fewer. Supertiled
+  and split sources still go through the staging buffer.
+  EtnaRender_Debug 4 flag 64 (PRESENT_DBG_STAGING) keeps the old way.
+  *EtnaRender: "tiled, to the screen:"; stat present_direct (appended).
+- `*EtnaRender cache 0` clamps the kernel's threshold as at load (it said
+  4 GB on the ARMX6: range cleaning for everything).
+- Kit 12: P4 adds patterned sources (each pixel's colour says where it
+  is), tiled in step, tiled with ragged edges, linear with ragged edges,
+  checked pixel by pixel; P5b times 100 tiled 640 x 480 presents
+  straight to the screen and through the staging buffer (riscos-mesa's
+  ask 3: where a present's GPU time goes).
+- Asks 1 and 4 (a GPU copy at any offset, and scaling) need the 3D
+  engine (a shader and its state from the driver) or the i.MX6's GC320
+  2D core: not in this version.
+
+- On the ARMX6 (kit 12, 13 Dec): Present 53/53 (the patterned tiled
+  and linear copies right pixel by pixel). P5b: a 640 x 480 tiled
+  present **2.6-2.7 ms straight to the screen, 5.2-5.3 ms through the
+  staging buffer**. (The first kit 12 run put the linear patterned test
+  under the kit's own output window, which redrew over it: moved to
+  (69, 571).)
+
 ## 0.11 (13 December 2026) - cheaper cached read-back
 
 Owner, with riscos-mesa's 29test7 (which reads back through cached

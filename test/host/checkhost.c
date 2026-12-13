@@ -39,7 +39,7 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
   sim_dev (gpu);
   if (etna_init (gpu))
     return "the core didn't start";
-  *version = 6;
+  *version = getenv ("SIM_OLDMODULE") ? 4 : 12;	/* (kit 12: P5b needs 0.12) */
   *model = gpu->identity.model;
   *revision = gpu->identity.revision;
   *hz = gpu->base_rate_core;
@@ -75,6 +75,13 @@ sys_hang_next (int file)
   if (getenv ("SIM_OLDMODULE"))
     return "Unknown EtnaRender operation";
   gpu->hang_next = file;
+  return 0;
+}
+
+const char *
+sys_present_debug (unsigned flags)
+{
+  gpu->present_debug = flags;
   return 0;
 }
 

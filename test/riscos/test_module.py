@@ -1203,7 +1203,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 11 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 12 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1695,7 +1695,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.11: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.12: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2235,7 +2235,9 @@ def presents():
     check(present(rects=[rect]) == (0, 0) and m.rs_copies == 2, "out of step: no job")
     check(screen_ok(rect), "... the CPU copied it")
 
-    # a tiled source: resolved into the staging buffer, copied on
+    # a tiled source: (0.12) straight to the screen, one RS resolve from
+    # the tiles; with Debug 4 flag 64, resolved into the staging buffer
+    # and copied on
     ts = sw * 4
     r, th, tcpu = new_bo(mod, f, ts * sh)
     tiled = bytearray(ts * sh)
@@ -2248,8 +2250,21 @@ def presents():
     rect = (16, 8, sw, sh, 0, 0)
     r, sync = present(flags=0x100, rects=[rect], handle=th, st=ts, pad=sh)
     check(r == 0 and wait_fence(mod, f, sync, 50) == 0, "a tiled source (%d)" % r)
-    check(m.rs_copies == 4 and not m.gpu_errors, "... a resolve and a copy: %s" % m.gpu_errors[:3])
+    check(m.rs_copies == 3 and not m.gpu_errors, "... one resolve, straight to the screen: %s" % m.gpu_errors[:3])
     check(screen_ok(rect, (16, 8, 16 + sw, 8 + sh)), "... the frame untiled on the screen")
+    m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+    rect = (35, 18, 60, 30, 3, 2)                 # ragged: the CPU reads the tiles for the edges
+    r, sync = present(flags=0x100, rects=[rect], handle=th, st=ts, pad=sh)
+    check(r == 0 and wait_fence(mod, f, sync, 50) == 0 and m.rs_copies == 4, "a tiled source, ragged (%d)" % r)
+    check(screen_ok(rect, (48, 20, 80, 48)), "... edges by the CPU from the tiles, the middle by the GPU")
+    out, e = mod.swi(5, {0: 4, 1: 64})            # EtnaRender_Debug 4: through the staging buffer
+    m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+    rect = (16, 8, sw, sh, 0, 0)
+    r, sync = present(flags=0x100, rects=[rect], handle=th, st=ts, pad=sh)
+    check(e is None and r == 0 and wait_fence(mod, f, sync, 50) == 0 and m.rs_copies == 6 and not m.gpu_errors,
+          "... flag 64: a resolve and a copy: %s" % m.gpu_errors[:3])
+    check(screen_ok(rect, (16, 8, 16 + sw, 8 + sh)), "... the frame untiled on the screen")
+    mod.swi(5, {0: 4, 1: 0})
 
     # R and B the other way (XRGB8888): swapped by the RS
     m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)

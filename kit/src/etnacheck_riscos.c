@@ -54,6 +54,13 @@ sys_hang_next (int file)
   return e ? e->errmess : 0;
 }
 
+const char *
+sys_present_debug (unsigned flags)
+{
+  _kernel_oserror *e = _swix (EtnaRender_Debug, _INR (0, 1), 4, flags);
+  return e ? e->errmess : 0;
+}
+
 /* the VDU variables used (OS_ReadVduVariables) */
 enum { V_MODEFLAGS = 0, V_NCOLOUR = 3, V_XEIG = 4, V_YEIG = 5, V_LINELENGTH = 6,
        V_LOG2BPP = 9, V_XWINDLIMIT = 11, V_YWINDLIMIT = 12, V_SCREENSTART = 148 };

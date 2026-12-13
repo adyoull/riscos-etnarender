@@ -1205,33 +1205,45 @@ test_present (void)
     { DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64 | DRM_RISCOS_PRESENT_SRC_MULTI_PIPE, 128, 128 },
     { DRM_RISCOS_PRESENT_SRC_TILED_4X4 | DRM_RISCOS_PRESENT_SRC_MULTI_PIPE, 128, 72 },
   };
-  for (unsigned i = 0; i < sizeof lay / sizeof lay[0]; i++)
+  /* (0.12) 4 x 4 tiled goes straight to the screen (one RS resolve from
+     the tiles, the CPU reading the tiles for the rest); the others, and
+     4 x 4 with Debug 4's flag 64, through the staging buffer */
+  for (unsigned k = 0; k < sizeof lay / sizeof lay[0] + 2; k++)
     {
+      unsigned i = k < sizeof lay / sizeof lay[0] ? k : k - sizeof lay / sizeof lay[0];
+      int via_staging = k >= sizeof lay / sizeof lay[0] || lay[i].layout != DRM_RISCOS_PRESENT_SRC_TILED_4X4;
+      gpu->present_debug = k >= sizeof lay / sizeof lay[0] ? PRESENT_DBG_STAGING : 0;
       uint32_t ts = lay[i].pw * 4, *tc;
       uint32_t th = new_bo (f, ts * lay[i].ph, &tc);
       fill_source ((uint8_t *) tc, DRM_FORMAT_XBGR8888, lay[i].layout, ts, lay[i].ph, sw, sh);
       screen (320, 240, 1280, 4, 1, 0, 0);
       r[0] = (struct drm_riscos_present_rect) { 16, 4, (int32_t) sw, (int32_t) sh, 0, 0 };
-      r[1] = (struct drm_riscos_present_rect) { 200, 150, 40, 20, 5, 7 };	/* the CPU, from staging */
+      r[1] = (struct drm_riscos_present_rect) { 200, 150, 40, 20, 5, 7 };	/* the CPU */
       p = base, p.handle = th, p.flags = lay[i].layout, p.uif_height_or_stride = ts, p.pad = lay[i].ph;
       p.rects = (uintptr_t) r, p.rect_count = 2;
       copies = sim.rs_copies;
       int tiled = sim.rs_tiled_reads;
-      uint32_t waits = gpu->stats.present_waits;
+      uint32_t waits = gpu->stats.present_waits, direct = gpu->stats.present_direct;
       sim.run_on_wait_only = 1;				/* (so the CPU's part must wait) */
       uint32_t res = gpu->stats.present_resolves;
       CHECK (present (f, &p, 0) == 0 && p.out_sync && wait_fence (f, p.out_sync, 10) == 0);
-      CHECK (sim.rs_copies == copies + 2 && sim.rs_tiled_reads == tiled + 1);
+      CHECK (sim.rs_copies == copies + (via_staging ? 2 : 1) && sim.rs_tiled_reads == tiled + 1);
       sim.run_on_wait_only = 0;
-      CHECK (gpu->stats.present_resolves == res + 1 && gpu->staging_bo);
+      if (via_staging)
+	{
+	  CHECK (gpu->stats.present_resolves == res + 1 && gpu->staging_bo);
+	  CHECK (gpu->bos[gpu->staging_bo].last_write_seq == p.out_sync);
+	}
+      else
+	CHECK (gpu->stats.present_resolves == res && gpu->stats.present_direct == direct + 1);
       CHECK (gpu->stats.present_waits == waits + 1);
       CHECK (screen_ok ((uint8_t *) tc, p.format, lay[i].layout, ts, lay[i].ph, sw, sh, r, 2, 1));
-      CHECK (gpu->bos[gpu->staging_bo].last_write_seq == p.out_sync);
       CHECK (sim.errors == 0);
       if (failures)
-	printf ("  (layout %x %ux%u)\n", lay[i].layout, lay[i].pw, lay[i].ph);
+	printf ("  (layout %x %ux%u%s)\n", lay[i].layout, lay[i].pw, lay[i].ph, via_staging ? ", staging" : "");
       close_bo (f, th);
     }
+  gpu->present_debug = 0;
 
   /* order: the present runs after the program's drawing (one queue),
      and CPU_PREP to write the source waits for it */

@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 11		/* 0.11 */
+#define VERSION 12		/* 0.12 */
 #define SWI_BASE 0xC3D80
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -1476,6 +1476,7 @@ mod_command (int index, const char *tail, int argc)
   line ("  copied by the GPU:   ", s->present_gpu_rects);
   line ("  pixels by the CPU:   ", s->present_cpu_pixels);
   line ("  tiled, resolved:     ", s->present_resolves);
+  line ("  tiled, to the screen:", s->present_direct);	/* (0.12) */
   line ("  waits for the GPU:   ", s->present_waits);
   write0 ("  screen mapped:       ");
   write_dec (s->screen_maps);

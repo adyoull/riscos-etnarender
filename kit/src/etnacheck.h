@@ -20,6 +20,10 @@ void sys_status (void);			/* *EtnaRender and *EtnaPower, to the output */
 /* (0.05) the file's next job is made to loop for ever (EtnaRender_Debug 3):
    0, or an error message from a module without it */
 const char *sys_hang_next (int file);
+/* (kit 11) EtnaRender_Debug 4: how presents are done (0 as they should
+   be; 64 tiled sources through the staging buffer, as before 0.12).
+   0, or an error message */
+const char *sys_present_debug (unsigned flags);
 /* (kit 6) the screen as RISC OS has it: the top left pixel's address
    (readable by the program), bytes a row, size in pixels, bytes a pixel
    (4 or 2; 0 a mode the test can't read), rgb 1 if red is in the low
