@@ -127,15 +127,16 @@ cp "out/EtnaRender,ffa" out/obj/
 # CheckForce and HangTest EMPTY: a version edit had truncated them, and
 # nothing looked. An empty Obey file runs without a word.)
 ver=$(sed -n 's/^#define VERSION \([0-9]*\).*/\1/p' riscos/module.c)
+vs=$(printf "0.%02d" "$ver")		# (0.10: two digits)
 for f in kit/Check,feb kit/CheckForce,feb kit/HangTest,feb kit/Present,feb kit/Speed,feb; do
-  grep -q "EtnaCheck" "$f" && grep -q "RMEnsure EtnaRender 0.0$ver " "$f" \
-    || { echo "kit: $f is empty or names another version than 0.0$ver"; exit 1; }
+  grep -q "EtnaCheck" "$f" && grep -q "RMEnsure EtnaRender $vs " "$f" \
+    || { echo "kit: $f is empty or names another version than $vs"; exit 1; }
 done
-grep -q "(EtnaRender 0.0$ver," kit/ReadMe,fff || { echo "kit: the ReadMe names another version"; exit 1; }
-grep -qF 'EtnaRender\t0.0'"$ver"' (' riscos/header.s || { echo "the help string names another version"; exit 1; }
+grep -q "(EtnaRender $vs," kit/ReadMe,fff || { echo "kit: the ReadMe names another version"; exit 1; }
+grep -qF 'EtnaRender\t'"$vs"' (' riscos/header.s || { echo "the help string names another version"; exit 1; }
 kit=$(sed -n '1s/^EtnaRender test kit \([0-9]*\) .*/\1/p' kit/ReadMe,fff)
 grep -q "hardware test kit $kit)" kit/src/etnacheck.c || { echo "kit: EtnaCheck's banner names another kit than $kit"; exit 1; }
-if grep -n "^| (0\.0[0-9])" kit/*,feb | grep -v "(0.0$ver)"; then echo "kit: an Obey comment names an older version"; exit 1; fi
+if grep -n "^| (0\.[0-9][0-9])" kit/*,feb | grep -v "($vs)"; then echo "kit: an Obey comment names an older version"; exit 1; fi
 python3 tools/mkkit.py out/EtnaRenderTest.zip EtnaRenderTest kit/ReadMe,fff kit/Check,feb \
   kit/CheckForce,feb kit/HangTest,feb kit/Present,feb kit/Speed,feb "out/obj/EtnaCheck,ff8" "out/obj/EtnaRender,ffa"
 python3 - out/EtnaRenderTest.zip <<'PY'

@@ -1,5 +1,44 @@
 # Changes
 
+## 0.10 (13 December 2026) - barriers that drain the PL310
+
+Owner: ClassiCube "stalling every now and then" on the ARMX6, "look online
+for this issue and fix". The stalls were GPU hangs, each found and reset
+after about a second: 47 in 25,068 jobs with !MesaLibs 29test3, 21 in
+3,243 with 28 (so not the libraries), none of them in 0.09's cached-buffer
+code (0 cache operations). The hang records: the front end waiting on the
+pixel engine (FE<-PE stall) or at an RS kick inside the job, with the
+idle register saying everything but the FE was idle - a stream or token
+the GPU never saw.
+
+- **The cause found:** the i.MX6's Cortex-A9 has an outer PL310 L2,
+  whose store buffer holds, and may reorder, writes to Normal
+  non-cacheable memory: the ring, the job streams copied into the
+  command memory, the MMU page table and Mesa's write-combined buffers.
+  A DSB doesn't drain it. Linux's mb()/wmb() on such a system are dsb +
+  outer_sync (the PL310's Cache Sync), and every writel() starts with
+  one (Will Deacon, linux-arm-kernel 2018: "the venerable PL310 will
+  re-order stores to Normal memory inside its store-buffer"; RISC OS's
+  PRM: on Cortex-A9 "the memory barrier ARMops must be used rather than
+  a direct ARMv7 sync instruction"). EtnaRender used the bare `dsb sy`
+  everywhere, and nothing before its register writes, so the GPU could
+  run a WAIT->LINK replacement or a stream before all of it was in
+  memory.
+- **plat_barrier** is now the kernel's DSB_ReadWrite ARMop (OS_MMUControl
+  2, index 6), found at load; `dsb sy` only without OS_MMUControl 2.
+- **etna_wr** (every GPU register write) does the barrier first, as
+  Linux's writel.
+- The ARMops are now looked up at load (step 1), not at the first open.
+  *EtnaRender: "Barriers:" line.
+- Log lines and build.sh's version checks take a two-digit minor
+  version (0.10).
+- Emulator: DSB_ReadWrite ARMop stub; a submit's barriers go through
+  it; without ARMops the instruction (and *EtnaRender says so).
+
+- On the ARMX6 (kit 10, 13 Dec): Check 22/0. ClassiCube on 0.10: 5,649
+  jobs, **0 hangs** (0.09: 165 in 30,905 with !MesaLibs 28, 47 in
+  25,068 with 29test3). Owner: "seems to be running fine now".
+
 ## 0.09 (13 December 2026) - cached buffers; kit 9's speed test
 
 Owner: "look at improving performance". On the ARMX6, windowed programs

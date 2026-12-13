@@ -133,10 +133,14 @@ etna_rd (struct etna_dev *gpu, uint32_t reg)
   return imx6.gpu[reg / 4];
 }
 
+/* (0.10) as Linux's writel: the barrier first (on ARM, __iowmb: dsb
+   and outer_sync), so everything written to memory before is there
+   when the GPU acts on the register */
 void
 etna_wr (struct etna_dev *gpu, uint32_t reg, uint32_t val)
 {
   (void) gpu;
+  plat_barrier ();
   imx6.gpu[reg / 4] = val;
 }
 
@@ -550,6 +554,9 @@ typedef void armop_range_fn (const void *start, const void *end);
 typedef void armop_all_fn (void);
 typedef uint32_t armop_threshold_fn (void);
 static armop_range_fn *armop_clean_inval_range;
+typedef void armop_void_fn (void);
+static armop_void_fn *armop_dsb;		/* (0.10) DSB_ReadWrite: see plat_barrier */
+uint32_t imx6_barrier_armop;		/* (for *EtnaRender) */
 static armop_all_fn *armop_clean_inval_all;
 static uint32_t cache_threshold;
 uint32_t imx6_cache_ranges, imx6_cache_wholes, imx6_cache_cs;
@@ -567,6 +574,8 @@ armop (unsigned index)
 void
 imx6_cache_init (void)
 {
+  armop_dsb = (armop_void_fn *) armop (6);	/* (0.10) DSB_ReadWrite */
+  imx6_barrier_armop = armop_dsb != 0;
   armop_clean_inval_range = (armop_range_fn *) armop (21);
   armop_clean_inval_all = (armop_all_fn *) armop (0);
   armop_threshold_fn *threshold = (armop_threshold_fn *) armop (3);
@@ -829,10 +838,22 @@ plat_time_cs (void)
   return r.r[0];
 }
 
+/* (0.10) Linux's mb(): on a Cortex-A9 with a PL310, dsb and
+   outer_sync (the PL310's Cache Sync). The PL310 keeps writes to
+   Normal non-cacheable memory (the ring, the job streams, Mesa's
+   write-combined buffers) in its store buffer, and may reorder them
+   there; a DSB alone doesn't drain it, so the GPU could read a stale
+   word of a stream it had just been told to run. RISC OS's
+   DSB_ReadWrite ARMop drains it (the PRM: "the memory barrier ARMops
+   must be used rather than a direct ARMv7 sync instruction"). Kept
+   for a RISC OS without OS_MMUControl 2: the instruction. */
 void
 plat_barrier (void)
 {
-  __asm__ volatile ("dsb sy" ::: "memory");
+  if (armop_dsb)
+    armop_dsb ();
+  else
+    __asm__ volatile ("dsb sy" ::: "memory");
 }
 
 unsigned

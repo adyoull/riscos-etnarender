@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 9		/* 0.09 */
+#define VERSION 10		/* 0.10 */
 #define SWI_BASE 0xC3D80
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -774,7 +774,7 @@ log_text (const char *text)
   char buf[240];
   struct text t = { buf, sizeof buf - 1, 0 };
   t_num (&t, plat_time_cs (), 0);
-  t_str (&t, " cs  EtnaRender 0.0");
+  t_str (&t, VERSION < 10 ? " cs  EtnaRender 0.0" : " cs  EtnaRender 0.");	/* (0.10: two digits) */
   t_num (&t, VERSION, 0);
   t_str (&t, ": ");
   t_str (&t, text);
@@ -880,7 +880,6 @@ gpu_up (void)
     return 0;
   if (up_failed)
     return up_failed;
-  imx6_cache_init ();			/* (0.09) the ARMops, for cached BOs */
   step ("5 memory");
   oserror *e = imx6_memory (dev);
   if (e)
@@ -1035,6 +1034,7 @@ init (const char *tail)
      hardware: the processor (every i.MX6 is a Cortex-A9) and the
      machine's name. Only then the i.MX6's own identity register. */
   step ("1 checks");
+  imx6_cache_init ();			/* (0.10, at load) the ARMops: barriers, and (0.09) cached BOs */
   log_words ("options: ", tail && *tail >= ' ' ? tail : 0);
   if (!imx6_cpu_is_a9 ())
     return ERR (err_notimx6);
@@ -1464,6 +1464,10 @@ mod_command (int index, const char *tail, int argc)
       write0 (", at &");
       write_hex8 (dev->screen_mapped_pa);
     }
+  newline ();
+  write0 ("Barriers:              ");	/* (0.10) */
+  write0 (imx6_barrier_armop ? "the kernel's DSB_ReadWrite ARMop (drains the PL310)"
+	  : "DSB only (no ARMops: the PL310 isn't drained)");
   newline ();
   write0 ("Cached buffers:        ");	/* (0.09) */
   write0 (plat_cache_ok () ? "offered" : imx6_no_cached ? "not offered (NoCached)"
