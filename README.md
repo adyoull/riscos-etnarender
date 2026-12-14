@@ -6,7 +6,7 @@ in the DualLite and Solo), written after Linux's etnaviv driver. It is a
 GPU driver for [RISC3D](https://github.com/adyoull/riscos-risc3d), as
 V3DRender is for the Raspberry Pi 4.
 
-**Status: 0.14, 14 December 2026. Runs on real hardware.** Tested on
+**Status: 0.15, 14 December 2026. Runs on real hardware.** Tested on
 an R-Comp ARMX6 (i.MX6 Quad, GC2000 rev 5108, RISC OS 5.31) with
 riscos-mesa's etnaviv (Mesa 26.1.6) through RISC3D: OpenGL 2.1, OpenGL
 ES 2.0 and 1.1 programs draw on the GPU (ClassiCube, YSFlight,
@@ -32,6 +32,10 @@ Since the first runs:
   job ends (100 ragged 640 x 480 presents in 52 cs against 89). Mesa's
   split (two-pipe) frames go straight to the screen too; the GC2000's
   split layout was found on the ARMX6.
+- 0.15: what V3DRender has that is worth having here: waits that let
+  other programs run (OS_UpCall 6), buffer memory kept and claimed
+  ahead (with RESERVE and RISC3D's settings), fences read without a
+  SWI, and imports of a program's own memory (Linux's GEM_USERPTR).
 
 The SWI chunk (&C3D80) and error block (&81D380) are still provisional
 (the allocation from ROOL is awaited). `docs/UNPROVEN.md` lists what the
@@ -54,7 +58,7 @@ The module refuses to start anywhere but on an i.MX6, without touching
 hardware that might not be there, because RISC3D's one package carries
 every GPU driver and loads the first that starts.
 
-## What is in 0.14
+## What is in 0.15
 
 - Identifying the core, reset, clock gating and set-up: Linux's
   functions, with Linux's text (`core/etna_hw.c`).
@@ -79,32 +83,36 @@ every GPU driver and loads the first that starts.
   RISC3D_Present (driver reason 9) or V3DRender's 'R' 4 request.
 - The GPU's performance counters (RISC3D_Counters: 47 events, Linux's
   names) and statistics (`struct r3d_stats`), for !RISC3DStats.
+- (0.15) Waits that let other programs run (OS_UpCall 6); buffer
+  memory kept and claimed ahead, RESERVE ('R' 5, RISC3D_Reserve) and
+  settings (RISC3D reason 8); published fences ('R' 6); imports
+  (GEM_USERPTR, RISC3D_Import), held still while RISC OS moves pages.
 - The i.MX6 under RISC OS: the PU power domain and the GPU's clocks as
   Linux sets them, memory, the interrupt, and a look at the GPU in case
   the interrupt doesn't arrive (`riscos/plat_imx6.c`, `riscos/module.c`);
   the chip's temperature and the ARM's clock (`riscos/imx6_sensors.c`).
 - The GPU's memory, set-up and interrupt taken when a program first
   uses it, not at load; a start-up log.
-- `*EtnaRender [counters ... | cache <KB>]`, `*EtnaPower`, `*EtnaReset`.
+- `*EtnaRender [counters ... | cache <KB> | sleep on|off | memory ...]`,
+  `*EtnaPower`, `*EtnaReset`.
   Load options `Size`, `IRQ`, `NoIRQ`, `NoWFI`, `NoCached`, `KeepClocks`,
   `Force`, `Early`, `NoRISC3D`, `Log <file>`; or `EtnaRender$Options`,
   `EtnaRender$Log`.
 
-Not in 0.14: MMU version 2 (so no i.MX8M; the i.MX6 QuadPlus if its
+Not in 0.15: MMU version 2 (so no i.MX8M; the i.MX6 QuadPlus if its
 core turns out to have it), the 2D (GC320) and vector (GC355) cores, a
 GPU copy at any screen position or scaled (that needs the 3D engine or
-the GC320), RISC3D_Reserve and RISC3D_Import (driver reasons 10 and
-11), importing a program's own memory (`GEM_USERPTR`), sync files,
-PRIME. See `docs/INTERFACE.md`.
+the GC320), sync files, PRIME. See `docs/INTERFACE.md`.
 
 ## The test kit
 
-`out/EtnaRenderTest.zip` (kit 13): `Check` (the GPU's first tests and
+`out/EtnaRenderTest.zip` (kit 14): `Check` (the GPU's first tests and
 six performance counters), `HangTest` (a job that never ends is found
 and the GPU reset), `Present` (copies to the screen checked pixel by
 pixel, and timed), `Speed` (the ARM reading and writing GPU buffers;
 what a job costs), `Split` (the GC2000's split layout, and the RS
-reading parts of it). Each appends to `Results`; see the kit's ReadMe.
+reading parts of it), `Extras` (0.15's waits, memory, fences and
+imports). Each appends to `Results`; see the kit's ReadMe.
 
 ## Building and testing
 
@@ -113,13 +121,13 @@ reading parts of it). Each appends to `Results`; see the kit's ReadMe.
 `build.sh` builds and runs, on the build machine:
 
 - `out/sim`: the core against a simulated GC2000 whose front end really
-  reads the command stream (`test/host/simgpu.c`): 1,148 checks, with the
+  reads the command stream (`test/host/simgpu.c`): 1,280 checks, with the
   address and undefined-behaviour checkers on.
 - `out/checkhost`: the kit's EtnaCheck against the same simulation,
   with a two-pipe and (`SIM_GC880=1`) a one-pipe core, and
   (`SIM_NOIRQ=1`) with the GPU's interrupt never arriving.
 - `test/riscos/test_module.py`: the built module itself in Unicorn,
-  with a stand-in i.MX6 and RISC OS: about 102,000 checks. Needs
+  with a stand-in i.MX6 and RISC OS: about 136,000 checks. Needs
   `pip install unicorn`.
 
 and then the module (`out/EtnaRender,ffa`) and the kit

@@ -44,8 +44,12 @@ gem_new (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_new *args)
     return ret;
   gpu->bos[bo].file = (int16_t) f;
   file->pages += gpu->bos[bo].npages;
+  if (file->pages > file->peak)		/* (0.15) */
+    file->peak = file->pages;
   file->handles[h] = (uint16_t) bo;
   args->handle = (uint32_t) h + 1;
+  gpu->bos[bo].handle = (uint32_t) h + 1;	/* (0.15) */
+  etna_pub_bo (gpu, bo);
   return 0;
 }
 
@@ -76,13 +80,13 @@ gem_cpu_prep (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_cpu_prep *args
     return -ETNA_ENOENT;
   struct etna_bo *b = &gpu->bos[bo];
   uint32_t seq = (args->op & ETNA_PREP_WRITE) ? b->last_seq : b->last_write_seq;
-  int r = seq ? etna_wait_fence (gpu, seq, (args->op & ETNA_PREP_NOSYNC) ? 0 : &args->timeout) : 0;
+  int r = seq ? etna_wait_fence_file (gpu, f, seq, (args->op & ETNA_PREP_NOSYNC) ? 0 : &args->timeout) : 0;
   if (r == 0)
     b->cpu_prep_op = args->op;
   /* (0.09) a cached BO: Linux's dma_sync_sgtable_for_cpu. Only once
      the GPU is done with it, and only when the GPU may have written it
      since the CPU last looked (else the CPU's copy is still right) */
-  if (r == 0 && b->cached && b->cpu_stale_seq != b->last_write_seq)
+  if (r == 0 && b->cached && b->cpu_stale_seq != b->last_write_seq && !b->no_cpu_reads)
     {
       plat_cache_clean_inval (gpu, etna_bo_cpu (gpu, bo), b->npages * ETNA_PAGE);
       b->cpu_stale_seq = b->last_write_seq;
@@ -105,7 +109,7 @@ gem_cpu_fini (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_cpu_fini *args
      the next CPU_PREP after a GPU write invalidates anyway (Linux
      invalidates here too, for DMA_FROM_DEVICE; on the ARMX6 that was a
      whole-cache clean of about 3 ms a frame for EGL's read-back) */
-  if (gpu->bos[bo].cached && !(gpu->bos[bo].cpu_prep_op & ETNA_PREP_WRITE))
+  if (gpu->bos[bo].cached && (!(gpu->bos[bo].cpu_prep_op & ETNA_PREP_WRITE) || gpu->bos[bo].no_cpu_writes))
     gpu->stats.cache_skips++;
   else if (gpu->bos[bo].cached)
     {
@@ -116,7 +120,7 @@ gem_cpu_fini (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_cpu_fini *args
 }
 
 static int
-wait_fence (struct etna_dev *gpu, struct drm_etnaviv_wait_fence *args)
+wait_fence (struct etna_dev *gpu, int f, struct drm_etnaviv_wait_fence *args)
 {
   if (args->flags & ~(u32) ETNA_WAIT_NONBLOCK)
     return -ETNA_EINVAL;
@@ -124,8 +128,8 @@ wait_fence (struct etna_dev *gpu, struct drm_etnaviv_wait_fence *args)
     return -ETNA_EINVAL;
   if (args->pipe != 0)
     return -ETNA_ENXIO;
-  return etna_wait_fence (gpu, args->fence,
-			  (args->flags & ETNA_WAIT_NONBLOCK) ? 0 : &args->timeout);
+  return etna_wait_fence_file (gpu, f, args->fence,
+			       (args->flags & ETNA_WAIT_NONBLOCK) ? 0 : &args->timeout);
 }
 
 /* Linux's etnaviv_gem_wait_bo: until no job on the GPU uses the buffer */
@@ -144,7 +148,124 @@ gem_wait (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_wait *args)
   uint32_t seq = gpu->bos[bo].last_seq;
   if (!seq)
     return 0;
-  return etna_wait_fence (gpu, seq, (args->flags & ETNA_WAIT_NONBLOCK) ? 0 : &args->timeout);
+  return etna_wait_fence_file (gpu, f, seq, (args->flags & ETNA_WAIT_NONBLOCK) ? 0 : &args->timeout);
+}
+
+/* (0.15) a handle's published entry zeroed */
+static void
+pub_clear (struct etna_dev *gpu, int f, uint32_t handle)
+{
+  if (!gpu->pub || !gpu->files[f].pub_on || !handle || handle > ETNA_MAX_HANDLES)
+    return;
+  volatile uint32_t *e = (volatile uint32_t *) (gpu->pub + ETNA_PUB_HEADER
+						 + (uint32_t) f * ETNA_PUB_FILE + (handle - 1) * 8);
+  e[0] = 0;
+  e[1] = 0;
+}
+
+/* (0.15) V3DRender's DRM_IOCTL_RISCOS_FENCES: the area made (or grown to
+   take this file's table), this file's table filled, its place given */
+static int
+fences (struct etna_dev *gpu, int f, struct drm_riscos_fences *a)
+{
+  uint32_t need = ETNA_PUB_HEADER + ((uint32_t) f + 1) * ETNA_PUB_FILE;
+  uint8_t *base = plat_pub_area (need);
+  if (!base)
+    return -ETNA_ENOMEM;
+  unsigned s = plat_irq_off ();
+  gpu->pub = base;
+  etna_pub_done (gpu);
+  plat_irq_restore (s);
+  struct etna_file *file = &gpu->files[f];
+  if (!file->pub_on)
+    {
+      memset (base + ETNA_PUB_HEADER + (uint32_t) f * ETNA_PUB_FILE, 0, ETNA_PUB_FILE);
+      file->pub_on = 1;
+      for (int h = 0; h < ETNA_MAX_HANDLES; h++)
+	if (file->handles[h])
+	  etna_pub_bo (gpu, file->handles[h]);
+    }
+  memset (a, 0, sizeof *a);
+  a->base = (uintptr_t) base;
+  a->done_offset = ETNA_PUB_DONE;
+  a->bo_offset = ETNA_PUB_HEADER + (uint32_t) f * ETNA_PUB_FILE;
+  a->bo_count = ETNA_MAX_HANDLES;
+  a->bo_stride = 8;
+  a->version = 1;
+  return 0;
+}
+
+/* (0.15) an imported BO's memory goes back to the program when its
+   handle closes: the GPU's last use of it has to have ended first
+   (V3DRender 0.60: up to 2 s; then it's let go all the same) */
+static void
+import_idle (struct etna_dev *gpu, int bo)
+{
+  struct etna_bo *b = &gpu->bos[bo];
+  if (!b->imported || !b->last_seq || etna_fence_done (gpu, b->last_seq))
+    return;
+  gpu->stats.import_waits++;
+  uint32_t t = plat_time_cs () + 200;
+  struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
+  etna_wait_fence (gpu, b->last_seq, &ts);
+}
+
+/* (0.15) a BO made for the file a handle: 0 or -errno */
+static int
+give_handle (struct etna_dev *gpu, int f, int bo, uint32_t *handle)
+{
+  struct etna_file *file = &gpu->files[f];
+  int h;
+  for (h = 0; h < ETNA_MAX_HANDLES; h++)
+    if (!file->handles[h])
+      break;
+  if (h == ETNA_MAX_HANDLES)
+    return -ETNA_ENOMEM;
+  gpu->bos[bo].file = (int16_t) f;
+  file->handles[h] = (uint16_t) bo;
+  gpu->bos[bo].handle = (uint32_t) h + 1;
+  *handle = (uint32_t) h + 1;
+  etna_pub_bo (gpu, bo);
+  return 0;
+}
+
+/* (0.15) Linux's etnaviv_ioctl_gem_userptr: the program's own memory as
+   a BO (etna_bo_import). READ and WRITE say how the GPU uses it, which
+   changes nothing here. */
+static int
+gem_userptr (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_userptr *args)
+{
+  if (args->flags & ~(u32) (ETNA_USERPTR_READ | ETNA_USERPTR_WRITE) || args->flags == 0)
+    return -ETNA_EINVAL;
+  if ((args->user_ptr | args->user_size) & (ETNA_PAGE - 1)
+      || (uintptr_t) args->user_ptr != args->user_ptr || (u32) args->user_size != args->user_size)
+    return -ETNA_EINVAL;
+  int bo, ret = etna_bo_import (gpu, (uintptr_t) args->user_ptr, (u32) args->user_size, 0, &bo);
+  if (ret)
+    return ret;
+  ret = give_handle (gpu, f, bo, &args->handle);
+  if (ret)
+    etna_bo_put (gpu, bo);
+  return ret;
+}
+
+int
+etna_import_r3d (struct etna_dev *gpu, int f, uintptr_t cpu, uint32_t bytes, uint32_t flags,
+		 uint32_t *handle, uint32_t *iova)
+{
+  if (!etna_file_valid (gpu, f))
+    return -ETNA_EINVAL;
+  int bo, ret = etna_bo_import (gpu, cpu, bytes, flags, &bo);
+  if (ret)
+    return ret;
+  ret = give_handle (gpu, f, bo, handle);
+  if (ret)
+    {
+      etna_bo_put (gpu, bo);
+      return ret;
+    }
+  *iova = etna_bo_iova (gpu, bo);
+  return 0;
 }
 
 static int
@@ -153,8 +274,12 @@ gem_close (struct etna_dev *gpu, int f, struct drm_gem_close *args)
   int bo = etna_lookup_bo (gpu, f, args->handle);
   if (!bo)
     return -ETNA_EINVAL;
+  import_idle (gpu, bo);			/* (0.15) */
   gpu->files[f].handles[args->handle - 1] = 0;
-  gpu->files[f].pages -= gpu->bos[bo].npages;
+  if (!gpu->bos[bo].imported)
+    gpu->files[f].pages -= gpu->bos[bo].npages;
+  pub_clear (gpu, f, args->handle);		/* (0.15) */
+  gpu->bos[bo].handle = 0;
   etna_bo_put (gpu, bo);
   return 0;
 }
@@ -199,6 +324,8 @@ union etna_args
   struct drm_gem_close gem_close;
   struct drm_get_cap get_cap;
   struct drm_riscos_present present;
+  struct drm_riscos_reserve reserve;	/* (0.15) */
+  struct drm_riscos_fences fences;
 };
 
 /* A request, as Linux's drm_ioctl takes it: the number carries the
@@ -234,10 +361,10 @@ etna_ioctl (struct etna_dev *gpu, int f, uint32_t request, void *arg)
       case DRM_ETNAVIV_GEM_CPU_PREP: ret = gem_cpu_prep (gpu, f, &a.cpu_prep); break;
       case DRM_ETNAVIV_GEM_CPU_FINI: ret = gem_cpu_fini (gpu, f, &a.cpu_fini); break;
       case DRM_ETNAVIV_GEM_SUBMIT: ret = etna_submit (gpu, f, &a.submit); break;
-      case DRM_ETNAVIV_WAIT_FENCE: ret = wait_fence (gpu, &a.wait_fence); break;
+      case DRM_ETNAVIV_WAIT_FENCE: ret = wait_fence (gpu, f, &a.wait_fence); break;
       case DRM_ETNAVIV_GEM_WAIT: ret = gem_wait (gpu, f, &a.gem_wait); break;
-      /* not yet: memory the program already has as a BO */
-      case DRM_ETNAVIV_GEM_USERPTR: ret = -ETNA_EOPNOTSUPP; break;
+      /* (0.15) memory the program already has, as a BO */
+      case DRM_ETNAVIV_GEM_USERPTR: ret = gem_userptr (gpu, f, &a.userptr); break;
       /* the performance monitor: no domains (Linux answers EINVAL past
 	 the last one, which ends Mesa's listing) */
       case DRM_ETNAVIV_PM_QUERY_DOM:
@@ -257,6 +384,14 @@ etna_ioctl (struct etna_dev *gpu, int f, uint32_t request, void *arg)
   else if (type == DRM_RISCOS_IOCTL_BASE && nr == 0x04)
     ret = (dir & _IOC_WRITE) && (usize == 48 || usize == sizeof (struct drm_riscos_present))
       ? etna_present_ioctl (gpu, f, &a.present) : -ETNA_EINVAL;
+  /* (0.15) V3DRender's RESERVE, its number and structure */
+  else if (type == DRM_RISCOS_IOCTL_BASE && nr == 0x05)
+    ret = dir == (_IOC_READ | _IOC_WRITE) && usize == sizeof (struct drm_riscos_reserve)
+      ? etna_reserve (gpu, f, a.reserve.bytes, a.reserve.flags, &a.reserve.ready_kb) : -ETNA_EINVAL;
+  /* (0.15) V3DRender's FENCES, its number and structure */
+  else if (type == DRM_RISCOS_IOCTL_BASE && nr == 0x06)
+    ret = dir == (_IOC_READ | _IOC_WRITE) && usize == sizeof (struct drm_riscos_fences)
+      ? fences (gpu, f, &a.fences) : -ETNA_EINVAL;
 
   if (ret == 0 && (dir & _IOC_READ) && usize)
     memcpy (arg, &a, usize);

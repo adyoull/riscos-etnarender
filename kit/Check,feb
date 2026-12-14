@@ -1,4 +1,4 @@
-| Check: notes what RISC OS calls this machine, loads EtnaRender 0.14
+| Check: notes what RISC OS calls this machine, loads EtnaRender 0.15
 | from this folder (its start-up log is written here as Log), and runs
 | EtnaCheck (the GPU's first tests). Everything else is written to
 | Results here: please send both files.
@@ -8,9 +8,9 @@ RMEnsure ARMEABISupport 0 RMLoad System:Modules.ARMEABISupport
 RMEnsure ARMEABISupport 0 Error EtnaCheck needs the ARMEABISupport module (see the ReadMe)
 Run <Obey$Dir>.EtnaCheck platform -o <Obey$Dir>.Results
 Set EtnaRender$Log <Obey$Dir>.Log
-RMEnsure EtnaRender 0.14 RMLoad <Obey$Dir>.EtnaRender
+RMEnsure EtnaRender 0.15 RMLoad <Obey$Dir>.EtnaRender
 Unset EtnaRender$Log
-RMEnsure EtnaRender 0.14 Error EtnaRender didn't load
+RMEnsure EtnaRender 0.15 Error EtnaRender didn't load
 WimpSlot -min 4096K -max 4096K
 | six of the GPU's performance counters count through the tests
 EtnaRender counters HI-TOTAL_CYCLES HI-IDLE_CYCLES PE-PIXEL_COUNT_DRAWN_BY_COLOR_PIPE SH-SHADER_CYCLES RA-TOTAL_QUAD_COUNT HI-TOTAL_READ_BYTES8

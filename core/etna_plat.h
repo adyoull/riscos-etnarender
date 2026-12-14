@@ -30,6 +30,9 @@ void plat_cache_clean_inval_irq (struct etna_dev *gpu, const void *p, uint32_t b
 /* after claim: the page's physical address (MMU version 1's entries are
    32 bits: 0 if it is beyond 4 GB or not there) */
 uint32_t plat_page_pa (struct etna_dev *gpu, uint32_t page);
+/* (0.15) a logical address's physical address, in the caller's context
+   (0 if none, or beyond 4 GB) */
+uint32_t plat_virt_pa (uintptr_t va);
 
 void plat_udelay (uint32_t us);		/* at least this long; interrupts off too */
 uint32_t plat_time_cs (void);		/* a monotonic centisecond clock */
@@ -37,6 +40,18 @@ void plat_barrier (void);		/* the CPU's writes are in memory (Linux's mb) */
 unsigned plat_irq_off (void);
 void plat_irq_restore (unsigned state);
 void plat_wait (void);			/* until an interrupt, or a moment */
+/* (0.15) Asks whoever runs this program's threads (or tasks) to run
+   others until *word isn't 0 (OS_UpCall 6, marked as a RISC3D driver's
+   GPU wait: V3DRender's mark): 1 if it was taken, 0 if not. `ends`: a
+   claim ends the request with EINTR (sleep on), or the wait carries on.
+   plat_wake asks for that to be looked at soon (OS_SetCallBack); from
+   the interrupt too. */
+int plat_sleep (volatile uint32_t *word, int ends);
+void plat_wake (void);
+/* (0.15) the published fences' area: made, or grown to at least bytes
+   (user mode may only read it, every task; its address never changes
+   once made). 0 if RISC OS won't give it. */
+void *plat_pub_area (uint32_t bytes);
 void *plat_alloc (size_t bytes);	/* zeroed; not with interrupts off */
 void plat_free (void *p);
 void plat_log (struct etna_dev *gpu, const char *msg, uint32_t value);

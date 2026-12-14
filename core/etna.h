@@ -160,6 +160,14 @@ struct etna_bo
   int16_t file;
   uint32_t cpu_stale_seq;		/* (0.09) last_write_seq when the CPU's copy was last made right */
   uint32_t cpu_prep_op;			/* (0.11) the last CPU_PREP's op (Linux's last_cpu_prep_op) */
+  uint32_t handle;			/* (0.15) its handle in its file (0: none, a driver's own) */
+  /* (0.15) a program's own memory (GEM_USERPTR, RISC3D_Import): the
+     area's pages first.. give it GPU addresses only (never claimed or
+     mapped for the CPU); the GPU's MMU points them at pa[] */
+  uint8_t imported;
+  uint8_t no_cpu_writes, no_cpu_reads;	/* promises: skip that cache work */
+  uintptr_t cpu;			/* the program's address */
+  uint32_t *pa;				/* a physical address a page */
 };
 
 struct etna_file
@@ -170,6 +178,11 @@ struct etna_file
   uint32_t jobs, resets;		/* jobs finished; resets its jobs caused */
   uint32_t busy_cs;			/* GPU time of its jobs, centiseconds (an estimate) */
   uint32_t pages;			/* its buffers' pages */
+  /* (0.15) memory kept and claimed ahead (V3DRender 0.49/0.51) */
+  uint32_t reserve;			/* pages it said it will make buffers of (RESERVE) */
+  uint32_t peak;			/* the most pages its buffers have held */
+  uint8_t keep_only;			/* its RESERVE asks for nothing claimed ahead */
+  uint8_t pub_on;			/* (0.15) its fences are published (FENCES asked) */
 };
 
 /* What the GPU was doing when a job was found hung, read just before
@@ -221,6 +234,20 @@ struct etna_stats
   uint32_t present_deferred;		/* presents whose ragged edges were copied when their job ended */
   uint32_t present_deferred_dropped;	/* such edges dropped (the mode changed first) */
   uint32_t present_split_direct;	/* rectangles resolved from a split source straight to the screen */
+  /* 0.15 */
+  uint32_t sleeps_asked;		/* OS_UpCall 6 made in a program's wait */
+  uint32_t sleeps_claimed;		/* ... and claimed (another thread or task ran) */
+  uint32_t nested_eintr;		/* waits ended at once: made inside the file's own UpCall */
+  uint32_t bo_from_pool;		/* buffers made entirely from kept pages */
+  uint32_t pages_claimed;		/* pages claimed from RISC OS */
+  uint32_t pages_released;		/* ... and given back */
+  uint32_t pages_ahead;			/* claimed ahead of any buffer needing them */
+  uint32_t ahead_fails;			/* times RISC OS had none to give ahead */
+  uint32_t reserves;			/* RESERVE requests */
+  uint32_t imports;			/* GEM_USERPTR / RISC3D_Import taken */
+  uint32_t page_moves;			/* times RISC OS moved pages an import used */
+  uint32_t pages_moved;			/* ... pages */
+  uint32_t import_waits;		/* imports closed while the GPU used them: waited */
 };
 
 /* (0.13) A present's ragged edges, copied by the CPU once its job has
@@ -229,6 +256,15 @@ struct etna_stats
    put the blocks round each edge into the slot's BO (linear, the
    screen's format), so the program may draw into its frame again at
    once; each piece is then a plain copy from there to the screen. */
+#define ETNA_SLEEP_SLOTS 32		/* (0.15) poll words a file */
+#define ETNA_AHEAD_CHUNK 256u		/* (0.15) pages claimed ahead at a time: 1 MB */
+#define ETNA_AHEAD_IDLE_CS 5		/* ... once no program has called for this long */
+/* (0.15) the published fences' area: a header page (the last finished
+   job, u32, at ETNA_PUB_DONE), then a table a file, by handle, of
+   { u32 last_seq, u32 last_write_seq } */
+#define ETNA_PUB_DONE 64u
+#define ETNA_PUB_HEADER 4096u
+#define ETNA_PUB_FILE (ETNA_MAX_HANDLES * 8u)
 #define ETNA_EDGE_SLOTS 4
 #define ETNA_EDGE_PIECES 96
 #define ETNA_EDGE_MAX_PIXELS 65536u	/* in all a present's pieces' blocks: about 1 ms of copying, interrupts off */
@@ -351,6 +387,41 @@ struct etna_dev
   int debug_bo;				/* (0.07) PRESENT_DBG_TO_BO's stand-in screen */
   struct etna_edges edges[ETNA_EDGE_SLOTS];	/* (0.13) */
 
+  /* (0.15) Waits that let other threads run (V3DRender 0.52-0.58): a
+     program's wait makes OS_UpCall 6 with a poll word of its own (one
+     of the file's ETNA_SLEEP_SLOTS), marked; a marked word is set when
+     any job finishes, when its wait's deadline passes, and when the
+     file closes. */
+  int sleep_on;				/* a claimed UpCall ends the request with EINTR */
+  int sleepers;				/* words marked, all files */
+  uint32_t sleep_mask[ETNA_MAX_FILES];
+  uint8_t sleep_next[ETNA_MAX_FILES], in_upcall[ETNA_MAX_FILES];
+  uint32_t sleep_deadline[ETNA_MAX_FILES][ETNA_SLEEP_SLOTS];	/* cs; 0: none */
+  volatile uint32_t poll[ETNA_MAX_FILES][ETNA_SLEEP_SLOTS];
+
+  /* (0.15) The page pool (V3DRender 0.25-0.51): a freed BO's pages stay
+     claimed from RISC OS and mapped where they are, and a new BO goes
+     where kept pages of its kind are. A bit per page: claimed, and
+     mapped cached. pool_pages are claimed and not in use. */
+  uint32_t *page_backed, *page_backed_cached;
+  uint32_t pool_pages;
+  uint32_t pool_max;			/* kept between programs (the "keep" setting) */
+  uint32_t pool_reserve;		/* claimed ahead once a program has used the GPU ("ahead") */
+  uint32_t keep_cap;			/* most kept for programs' peaks (0: none; the module sets a quarter of the area) */
+  int program_seen;
+  uint32_t last_call_cs;		/* when a program last called */
+  uint32_t ahead_retry_cs;		/* not before then, after RISC OS had none */
+
+  /* (0.15) Published fences (V3DRender 0.59's DRM_IOCTL_RISCOS_FENCES):
+     an area every task may read, the GPU's last finished job at
+     ETNA_PUB_DONE and, for each file that asked, its BOs' last jobs by
+     handle. 0: not made yet. */
+  volatile uint8_t *pub;
+
+  /* (0.15) RISC OS is moving pages an import uses (Service_PagesUnsafe):
+     no job starts until they have moved and the GPU's MMU follows */
+  int hold;
+
   /* (0.08) the performance counters */
   struct etna_pctr pctr;
 };
@@ -368,6 +439,7 @@ struct etna_dev
 
 /* Errors are Linux's errno values, negated. */
 #define ETNA_ENOENT 2
+#define ETNA_EINTR 4
 #define ETNA_EIO 5
 #define ETNA_ENXIO 6
 #define ETNA_ENOMEM 12
@@ -429,6 +501,32 @@ void etna_bo_fini (struct etna_dev *gpu);
 int etna_bo_create (struct etna_dev *gpu, uint32_t bytes, uint32_t flags, int *bo_out);
 void etna_bo_get (struct etna_dev *gpu, int bo);
 void etna_bo_put (struct etna_dev *gpu, int bo);	/* not with interrupts off */
+/* (0.15) the page pool and memory claimed ahead */
+void etna_pool_trim (struct etna_dev *gpu, uint32_t keep);	/* kept pages down to keep */
+uint32_t etna_pool_keep (struct etna_dev *gpu);		/* pages to keep when BOs are freed */
+uint32_t etna_ahead_target (struct etna_dev *gpu);	/* pages wanted claimed ahead */
+int etna_pool_ahead_due (struct etna_dev *gpu);		/* safe with interrupts off */
+void etna_pool_ahead (struct etna_dev *gpu);		/* a chunk claimed ahead */
+/* RESERVE: bytes the file will make buffers of; flags 1 now, 2 keep
+   only. -> *ready_kb, the KB claimed ahead now. 0 or -errno */
+int etna_reserve (struct etna_dev *gpu, int f, uint64_t bytes, uint32_t flags, uint32_t *ready_kb);
+#define ETNA_RESERVE_NOW 1u
+#define ETNA_RESERVE_KEEP_ONLY 2u
+/* (0.15) a program's own memory as a BO: cpu and bytes page-aligned;
+   flags: ETNA_IMPORT_*. 0 or -errno */
+int etna_bo_import (struct etna_dev *gpu, uintptr_t cpu, uint32_t bytes, uint32_t flags, int *bo_out);
+#define ETNA_IMPORT_UNCACHED 1u		/* the CPU doesn't cache it: no cache work */
+#define ETNA_IMPORT_NO_CPU_WRITES 2u	/* the CPU never writes it while imported */
+#define ETNA_IMPORT_NO_CPU_READS 4u	/* the CPU never reads it while imported */
+/* (0.15) RISC OS moving physical pages (Service_PagesUnsafe/Safe): 1 if
+   an import uses one (jobs then held, and the running ones finished);
+   moved: imports' pages at old[i] are at new_[i] now; safe: jobs go on */
+/* (0.15) RISC3D_Import (driver reason 11): -> *handle, *iova */
+int etna_import_r3d (struct etna_dev *gpu, int f, uintptr_t cpu, uint32_t bytes, uint32_t flags,
+		     uint32_t *handle, uint32_t *iova);
+int etna_pages_unsafe (struct etna_dev *gpu, const uint32_t *pa, uint32_t n);
+void etna_pages_moved (struct etna_dev *gpu, const uint32_t *old, const uint32_t *new_, uint32_t n);
+void etna_pages_safe (struct etna_dev *gpu);
 uint32_t etna_bo_iova (struct etna_dev *gpu, int bo);
 void *etna_bo_cpu (struct etna_dev *gpu, int bo);
 int etna_open (struct etna_dev *gpu, uint32_t owner);	/* file (from 0) or -errno */
@@ -443,6 +541,17 @@ void etna_service (struct etna_dev *gpu);	/* interrupts on, not in an interrupt 
 /* timeout: absolute (see drm.h), or 0 for "don't wait" (-EBUSY) */
 int etna_wait_fence (struct etna_dev *gpu, uint32_t seq,
 		     const struct drm_etnaviv_timespec *timeout);
+/* (0.15) the same, for a wait a program asked for on its file: makes
+   OS_UpCall 6 (plat_sleep) so its other threads or tasks may run, and
+   may then end with -ETNA_EINTR, to be asked again */
+int etna_wait_fence_file (struct etna_dev *gpu, int file, uint32_t seq,
+			  const struct drm_etnaviv_timespec *timeout);
+void etna_sleep_wake (struct etna_dev *gpu, int file);	/* interrupts off; -1: every file */
+void etna_sleep_deadlines (struct etna_dev *gpu);	/* from the ticker: waits whose time is up */
+/* (0.15) published fences: the last finished job (interrupts off), and
+   a BO's entry (its last jobs, or 0s once it has no handle) */
+void etna_pub_done (struct etna_dev *gpu);
+void etna_pub_bo (struct etna_dev *gpu, int bo);
 int etna_idle (struct etna_dev *gpu);		/* no job on the GPU */
 /* (0.06) a stream the driver built, as a job of the file's, after its
    earlier ones. bos: the BOs it uses (each held until it ends; writes:

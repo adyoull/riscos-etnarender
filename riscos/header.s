@@ -29,7 +29,7 @@ module_start:
 	.word	flags - module_start
 
 title:	.asciz	"EtnaRender"
-help:	.asciz	"EtnaRender\t0.14 (14 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
+help:	.asciz	"EtnaRender\t0.15 (14 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
 swi_names:
 	.asciz	"EtnaRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
 	.align	2
@@ -65,12 +65,17 @@ flags:	.word	1				@ 32-bit compatible
 	.word	0				@ (no fast table)
 @ Service_PreReset (&45), Service_WimpCloseDown (&53),
 @ Service_ModulePostInit (&DA: RISC3D has arrived),
-@ (0.13) Service_PreModeChange (&4D)
+@ (0.13) Service_PreModeChange (&4D), (0.15) Service_PagesUnsafe/Safe
+@ (&8E, &8F) and their 64-bit forms (&E3, &E4)
 service:
 	teq	r1, #0x53
 	teqne	r1, #0x45
 	teqne	r1, #0xDA
 	teqne	r1, #0x4D
+	teqne	r1, #0x8E			@ (0.15) Service_PagesUnsafe, PagesSafe
+	teqne	r1, #0x8F
+	teqne	r1, #0xE3			@ Service_PagesUnsafe64, PagesSafe64
+	teqne	r1, #0xE4
 	movne	pc, lr
 	b	cm_service
 
@@ -83,8 +88,8 @@ irq_entry:
 	@ r14 and SPSR kept: a SWI made in IRQ mode overwrites them, and the
 	@ SVC code the interrupt had stopped then returns through a wrong
 	@ r14 (V3DRender 0.34: a CM4's "abort on instruction fetch at &0").
-	@ Nothing under irq_c makes a SWI today; this is so that nothing
-	@ added later can bring that fault here.
+	@ (0.15) irq_c now makes OS_SetCallBack (plat_wake: a wait parked in
+	@ OS_UpCall 6 to look again), as V3DRender's does, which this allows.
 	stmfd	sp!, {r0-r5, r12, lr}
 	mrs	r4, cpsr			@ IRQ mode, I set
 	bic	r5, r4, #0x1F
@@ -121,6 +126,20 @@ ticker_entry:
 	msr	spsr_cxsf, r1
 	msr	cpsr_c, r4
 	ldmfd	sp!, {r0-r5, r12, pc}
+
+@ (0.15) The callback (OS_AddCallBack, from the ticker): SVC mode;
+@ callback_c runs with interrupts on, every register kept (V3DRender's)
+	.global	callback_entry
+callback_entry:
+	stmfd	sp!, {r0-r12, lr}
+	mrs	r4, cpsr
+	mov	r5, sp
+	bic	sp, sp, #7			@ C wants an 8-byte aligned stack
+	cpsie	i
+	bl	callback_c
+	msr	cpsr_cxsf, r4
+	mov	sp, r5
+	ldmfd	sp!, {r0-r12, pc}
 
 @ void call_hal (unsigned arg, void *routine, unsigned sb): a HAL routine
 @ found with OS_Hardware 1, called directly (no SWI from the interrupt)

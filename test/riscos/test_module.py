@@ -118,6 +118,11 @@ class IMX6(Machine):
         self.pctr_gated_reads = 0
         self.pctr_busy_pipe_selects = 0
         self.tickers = []
+        self.upcalls = []                 # (0.15) OS_UpCall 6: (r1, r2, r3)
+        self.user_moved = {}
+        self.upcall_claim = False
+        self.setcallbacks = 0
+        self.callbacks = []               # OS_AddCallBack: (entry, r12)
         self.gpu = {}
         self.model, self.revision = 0x2000, 0x5108
         self.features, self.minor0, self.minor1 = 0xe0296cad, 0xc9799eff, 0x2efbf2d9
@@ -539,6 +544,12 @@ class IMX6(Machine):
         check(uc.reg_read(UC_ARM_REG_SP) == saved_svc_sp, "SVC's stack balanced")
         uc.reg_write(UC_ARM_REG_SP, saved_svc_sp)
 
+    def run_callbacks(self):
+        """(0.15) the callbacks asked for come due: SVC mode"""
+        cbs, self.callbacks = self.callbacks, []
+        for entry, r12 in cbs:
+            self.call(entry, {12: r12})
+
     def ticker(self):
         """(0.07) the OS_CallEvery events come due: each is called in IRQ mode"""
         uc = self.uc
@@ -628,6 +639,14 @@ class IMX6(Machine):
                 page = self.word(r[1])
                 self.uc.mem_write(r[1] + 12, struct.pack("<II", (self.ram_base + page * 4096) & 0xFFFFFFFF, 0))
                 return
+            if reason == 65 and SCRATCH + 0x80000 <= r[1] < SCRATCH + 0x100000:
+                # (0.15) a program's memory, for imports: its own pages
+                # at physical &38000000 on, unless moved
+                page = (r[1] - SCRATCH - 0x80000) // 4096
+                pa = self.user_moved.get(page, 0x38000000 + page * 4096) + (r[1] & 4095)
+                out(0, pa)
+                out(1, 0)
+                return
             if reason == 65 and SCREEN_LOG <= r[1] < SCREEN_LOG + SCREEN_BYTES:
                 out(0, self.screen_pa(r[1]))
                 out(1, 0)
@@ -644,6 +663,33 @@ class IMX6(Machine):
         if uc.reg_read(UC_ARM_REG_CPSR) & 0x1F == 0x12:
             self.irq_swis += 1
             check(False, "no SWI is made in IRQ mode (&%X)" % base)
+        if base == 0x33:                          # (0.15) OS_UpCall
+            check(r[0] == 6, "OS_UpCall 6 only")
+            self.upcalls.append((r[1], r[2], r[3]))
+            if self.upcall_claim:
+                out(0, 0)
+            return
+        if base == 0x1B:                          # OS_SetCallBack
+            self.setcallbacks += 1
+            return
+        if base == 0x54:                          # OS_AddCallBack
+            self.callbacks.append((r[0], r[1]))
+            return
+        if base == 0x5F:                          # OS_RemoveCallBack
+            self.callbacks = [c for c in self.callbacks if c != (r[0], r[1])]
+            return
+        if base == 0x51:                          # OS_ReadMemMapInfo: 2 GB of 4 KB pages
+            out(0, 4096)
+            out(1, 524288)
+            return
+        if base == 0x2A:                          # (0.15) OS_ChangeDynamicArea: grow
+            a = self.areas.get(r[0])
+            check(a is not None and a.get("unmap"), "only the fences' area grows")
+            if a["plain"] + r[1] > a["max"]:
+                return self._fail(number, 0x1E5, "Not enough memory")
+            a["plain"] += r[1]
+            out(1, r[1])
+            return
         if base == 0x3C:                          # (0.07) OS_CallEvery
             self.tickers.append((r[0], r[1], r[2]))
             return
@@ -772,6 +818,22 @@ class IMX6(Machine):
 
     def dynamic_area(self, number, r, out):
         reason = r[0]
+        if reason == 0 and not r[4] & (1 << 20):
+            # (0.15) an ordinary area: the published fences'
+            check(r[8] and self.cstr(r[8]) == "EtnaRender fences" and r[4] & 0xF == 1 and r[4] & (1 << 7),
+                  "an ordinary area: the fences', user read-only, not draggable")
+            if getattr(self, "no_plain_area", False):
+                return self._fail(number, 0x1E5, "Not enough memory")
+            n = 300 + len(self.areas) + getattr(self, "area_serial", 0)
+            self.area_serial = getattr(self, "area_serial", 0) + 1
+            size = (r[5] + 0xFFFFF) & ~0xFFFFF
+            self.uc.mem_map(self.area_next, size)
+            self.areas[n] = dict(base=self.area_next, pages=0, claimed={}, mapped={}, flags={},
+                                 name=self.cstr(r[8]), max=r[5], plain=r[2], unmap=size)
+            out(1, n)
+            out(3, self.area_next)
+            self.area_next += size
+            return
         if reason == 0:
             check(r[4] & (1 << 20) and r[4] & (1 << 8), "a PMP with specific pages")
             n = 300 + len(self.areas) + getattr(self, "area_serial", 0)
@@ -809,6 +871,10 @@ class IMX6(Machine):
                 self.da_clamp = 0 if r[2] == 0xFFFFFFFF else r[2]
                 self.clamp_sets.append(r[2])
             out(2, old if old else 0xFFFFFFFF)
+            return
+        if reason == 1 and self.areas.get(r[1], {}).get("unmap"):
+            a = self.areas.pop(r[1])
+            self.uc.mem_unmap(a["base"], a["unmap"])
             return
         if reason == 1:
             a = self.areas.pop(r[1])
@@ -1069,7 +1135,7 @@ def counters(m, mod, d):
     sel = SCRATCH + 0x7C00
     m.uc.mem_write(sel, struct.pack("<3I", cyc, drawn, shc))
     o, e = r7(1, sel, 3)
-    check(e is None and len(m.tickers) == 1 and m.tickers[0][0] == 99, "select 3: a ticker every second (%s)" % m.tickers)
+    check(e is None and len(m.tickers) == 1 and m.tickers[0][0] == 4, "select 3: the ticker, every 5 cs (%s)" % m.tickers)
     check(not m.gpu.get(PM_POWER_CONTROLS, 0) & 1, "... module clock gating off while counting")
     t0 = m.time
     for i in range(3):
@@ -1103,8 +1169,8 @@ def counters(m, mod, d):
     check(len(m.tickers) == 1, "the task starting a program within itself: still counting")
     m.call(mod.base + mod.service, {0: 0, 1: 0x53, 2: 0x5555, 12: m.pw})
     o, e = r7(2, buf, 400)
-    check(not m.tickers and struct.unpack_from("<I", bytes(m.uc.mem_read(buf, 4)))[0] == 0,
-          "the task's end: stopped, the ticker gone")
+    check(struct.unpack_from("<I", bytes(m.uc.mem_read(buf, 4)))[0] == 0,
+          "the task's end: stopped (the ticker stays: (0.15) it runs while the GPU is set up)")
     check(m.gpu.get(PM_POWER_CONTROLS, 0) & 1, "... clock gating on again")
 
     # from the command line: by name or number, kept through closedowns
@@ -1131,7 +1197,7 @@ def counters(m, mod, d):
     check(mod.command("EtnaRender", "counters 47", 2) == "There is no such EtnaRender counter event", "a number past the last")
     check((mod.command("EtnaRender", "frogs", 1) or "").startswith("Syntax: *EtnaRender"), "*EtnaRender frogs: syntax")
     check(mod.command("EtnaRender", "counters " + " ".join(["1"] * 33), 34) is not None, "33 events: refused")
-    check(mod.command("EtnaRender", "counters off", 2) is None and not m.tickers, "*EtnaRender counters off")
+    check(mod.command("EtnaRender", "counters off", 2) is None and len(m.tickers) == 1, "*EtnaRender counters off")
     m.output = ""
     mod.command("EtnaRender", "counters", 1)
     check("No counters are counting" in m.output, "... nothing counting")
@@ -1198,12 +1264,12 @@ def main():
     # the vector and RISC3D
     check(m.vector and m.vector[0] == 41 and (1, 41) in m.hal_calls, "device 41 claimed and enabled")
     d = m.risc3d
-    check(d is not None and d["flags"] == 0x169 and d["ioctl"] == 0xC3D83 and d["drm"] == "etnaviv",
+    check(d is not None and d["flags"] == 0x1E9 and d["ioctl"] == 0xC3D83 and d["drm"] == "etnaviv",
           "registered with RISC3D (&5AF81) as a DRM device with hardware text, statistics, counters (%s)" % d)
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 14 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 15 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1367,7 +1433,7 @@ def main():
     nw = len(m.tempmon_writes)
     m.call(d["entry"], {0: 6, 1: st, 2: 1024, 12: d["r12"]})
     check(len(m.tempmon_writes) == nw, "... the sensor left alone after that")
-    check(now == (t_before + 1) * 10_000_000, "... its clock in ns")
+    check(now == (t_before + 2) * 10_000_000, "... its clock in ns (the request's start read it too)")
     check((used, limit, mhz, maxmhz) == (8 * 4096, 256 << 20, 132, 132), "... memory and clock")
     name, jobs, busy = struct.unpack_from("<12sIQ", blk, 88)
     check(neng == 1 and name.rstrip(b"\0") == b"3D" and jobs == 8, "... one engine, 8 jobs")
@@ -1468,7 +1534,9 @@ def main():
         submit(mod, f, [NOP, 0])
     m.output = ""
     check(mod.command("EtnaReset", "all", 1) is None and "Files closed: 1" in m.output, "*EtnaReset all: " + m.output)
-    check(m.gpu_resets == resets + 1 and not bo_area["claimed"] and not bo_area["mapped"], "GPU reset, the buffer gone")
+    # (0.15) the buffers' pages are kept (claimed and mapped, out of the
+    # GPU's page table), up to the "keep" setting
+    check(m.gpu_resets == resets + 1 and len(bo_area["claimed"]) <= 32 * 256, "GPU reset, the buffer gone")
     check(m.word(pt["base"]) == bad, "... and out of the page table")
     out, e = mod.swi(0)
     check(out[5] == 0 and out[6] == 0, "nothing in use, no files")
@@ -1685,7 +1753,7 @@ def first_use():
     check(not m.areas and m.vector is None and not m.hal_calls, "at load: no memory areas, no interrupt")
     check(m.gpc_writes and m.ccm[0x18] == 0x0C020204, "... the power and clock are on")
     check(m.gpu_resets == 0 and not m.fe_running and not m.gpu_errors, "... the core read, not reset or started")
-    check(m.risc3d is not None and m.risc3d["flags"] == 0x169, "... registered with RISC3D")
+    check(m.risc3d is not None and m.risc3d["flags"] == 0x1E9, "... registered with RISC3D")
     check(m.vars.get("EtnaRender$Step") == "ready", "EtnaRender$Step says ready")
     steps = [l.split(": ", 1)[1] for l in log().splitlines()]
     check(steps[:3] == ["1 checks", "options: NoWFI Log RAM::0.$.EtnaLog", "RISC OS calls this machine: " + (m.name or "")],
@@ -1695,7 +1763,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.14: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.15: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2379,7 +2447,125 @@ def presents():
     check(r3d(flags=1, rects=[rect])[0] == -95, "VSYNC: -EOPNOTSUPP")
     check(r3d(flags=2, rects=[rect])[0] == -22, "SCALE: -EINVAL")
     check(r3d(sync=(5, 0), rects=[rect])[0] == -22, "a sync object: -EINVAL")
-    check(r3d(reason=10)[0] == -25 and r3d(reason=11)[0] == -25, "reasons 10 and 11: -ENOTTY")
+    check(r3d(reason=11)[0] == -22, "reason 11 with a present's arguments: -EINVAL (0.15: imports are taken)")
+
+    # (0.15) reason 10: RISC3D_Reserve, r2 bytes, r3 flags (1 now)
+    o, v, _ = m.call(d["entry"], {0: 10, 1: f, 2: 2 << 20, 3: 1, 12: d["r12"]})
+    check(not v and o[0] == 0 and o[1] >= 2048, "reason 10: 2 MB reserved now (%d, %d KB)" % (o[0], o[1]))
+    o, v, _ = m.call(d["entry"], {0: 10, 1: f, 2: 0, 3: 8, 12: d["r12"]})
+    check(not v and o[0] == (1 << 32) - 22, "... an unknown flag: -EINVAL")
+    o, v, _ = m.call(d["entry"], {0: 10, 1: 999, 2: 0, 3: 0, 12: d["r12"]})
+    check(not v and o[0] == (1 << 32) - 22, "... not a file: -EINVAL")
+    # (0.15) reason 8: settings
+    names = []
+    for k in range(4):
+        o, v, _ = m.call(d["entry"], {0: 8, 1: 0, 2: k, 12: d["r12"]})
+        check(not v, "reason 8 describe %d" % k)
+        if not o[0]:
+            break
+        names.append((m.cstr(o[0]), m.cstr(o[1]), m.cstr(o[2]), o[3], o[4], o[5], o[6]))
+    check([n[0] for n in names] == ["keep", "ahead", "sleep"], "three settings: %s" % names)
+    check(names[0][2] == "MB" and names[0][4] == 256 and names[0][5] == 0xFFFFFFFF and names[0][6] == 32,
+          "keep: MB, up to the area, not set, 32 by default on 2 GB (%s)" % (names[0],))
+    check(names[2][4] == 1 and names[2][6] == 0, "sleep: a tick box, off")
+    KEY = SCRATCH + 0x7F00
+    m.uc.mem_write(KEY, b"keep\0")
+    o, v, _ = m.call(d["entry"], {0: 8, 1: 1, 2: KEY, 3: 4, 12: d["r12"]})
+    check(not v and o[0] == 4, "set keep 4 MB")
+    o, v, _ = m.call(d["entry"], {0: 8, 1: 1, 2: KEY, 3: 999, 12: d["r12"]})
+    check(v, "keep 999 MB: out of range")
+    m.uc.mem_write(KEY, b"frogs\0")
+    o, v, _ = m.call(d["entry"], {0: 8, 1: 1, 2: KEY, 3: 1, 12: d["r12"]})
+    check(v, "an unknown key: an error")
+    m.uc.mem_write(KEY, b"sleep\0")
+    o, v, _ = m.call(d["entry"], {0: 8, 1: 1, 2: KEY, 3: 1, 12: d["r12"]})
+    check(not v and o[0] == 1, "set sleep on")
+
+    # (0.15) a wait that isn't done makes OS_UpCall 6, marked "V3DR";
+    # claimed with sleep on: -EINTR, then done once the job is
+    m.upcalls = []
+    m.upcall_claim = True
+    m.fe_freeze = True                  # (the job stays on the GPU until let go)
+    r, fence = submit(mod, f, [NOP, 0])
+    rw = wait_fence(mod, f, fence, 50)
+    m.fe_freeze = False
+    check(r == 0 and rw == -4, "a claimed wait, sleep on: -EINTR (%d)" % rw)
+    check(m.upcalls and m.upcalls[0][1] == 0x52443356 and m.upcalls[0][2] == 1,
+          "... OS_UpCall 6 with V3DRender's mark, ending the request (%s)" % m.upcalls[:1])
+    word = m.upcalls[0][0] if m.upcalls else 0
+    check(word and m.word(word) == 0, "... its poll word clear")
+    sc = m.setcallbacks
+    m.gpu_irq()
+    check(m.word(word) == 1 and m.setcallbacks > sc, "the job's interrupt sets it and asks for a callback")
+    check(wait_fence(mod, f, fence, 50) == 0, "asked again: done")
+    m.upcall_claim = False
+    m.uc.mem_write(KEY, b"sleep\0")
+    m.call(d["entry"], {0: 8, 1: 1, 2: KEY, 3: 0xFFFFFFFF, 12: d["r12"]})
+    # (0.15) published fences ('R' 6): the area, the last finished job,
+    # the file's BO entries by handle
+    a = struct.pack("<QIIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    rr, dd = ioctl(mod, f, 3 << 30 | len(a) << 16 | ord("R") << 8 | 6, a)
+    pbase, done_off, so, sc, bo_off, bo_count, stride, ver, _ = struct.unpack("<QIIIIIIII", dd)
+    fa = [a2 for a2 in m.areas.values() if a2["name"] == "EtnaRender fences"]
+    check(rr == 0 and fa and pbase == fa[0]["base"] and done_off == 64 and sc == 0 and stride == 8
+          and bo_count == 4096 and ver == 1, "FENCES: the area made, its layout (%d)" % rr)
+    r, fence = submit(mod, f, [NOP, 0], bos=[(2, h)])
+    m.gpu_irq()
+    check(r == 0 and wait_fence(mod, f, fence, 50) == 0, "a job using a BO")
+    check(m.word(pbase + done_off) == fence, "... done published (%d, %d)" % (m.word(pbase + done_off), fence))
+    check(m.word(pbase + bo_off + (h - 1) * 8) == fence and m.word(pbase + bo_off + (h - 1) * 8 + 4) == fence,
+          "... the BO's entry: its last job, its last writer")
+
+    # (0.15) claiming ahead: the ticker asks for a callback once no
+    # program has called for 5 cs, and the callback claims a chunk
+    m.uc.mem_write(KEY, b"ahead\0")
+    m.call(d["entry"], {0: 8, 1: 1, 2: KEY, 3: 64, 12: d["r12"]})
+    bufs = [a for a in m.areas.values() if a["name"] == "EtnaRender buffers"][0]
+    m.run_callbacks()                   # (any asked for earlier)
+    m.time += 10
+    m.ticker()
+    check(len(m.callbacks) == 1, "the ticker asks for a callback to claim ahead (%s)" % m.callbacks)
+    claimed = len(bufs["claimed"])
+    m.run_callbacks()
+    check(len(bufs["claimed"]) > claimed, "... which claims a chunk (%d -> %d)" % (claimed, len(bufs["claimed"])))
+    m.output = ""
+    mod.command("EtnaRender")
+    check("Memory kept:" in m.output and "Waits:                 sleep off: " in m.output, "*EtnaRender: memory and waits")
+    check(mod.command("EtnaRender", "memory 8 4", 3) is None and "kept for programs: 8 MB; claimed ahead: 4 MB" in m.output,
+          "*EtnaRender memory 8 4")
+    check(mod.command("EtnaRender", "sleep on", 2) is None, "*EtnaRender sleep on")
+    check(mod.command("EtnaRender", "sleep sideways", 2) is not None, "*EtnaRender sleep sideways: syntax")
+
+    # (0.15) GEM_USERPTR: the program's memory, its own pages in the
+    # GPU's page table; RISC OS moving one (Service_PagesUnsafe/Safe)
+    # holds the jobs and the table follows
+    pt = [a2 for a2 in m.areas.values() if a2["name"] == "EtnaRender page table"][0]
+    USER = SCRATCH + 0x80000
+    a = struct.pack("<QQII", USER, 3 * 4096, 3, 0)
+    rr, dd = ioctl(mod, f, ioc(3, 8, len(a)), a)
+    uh = struct.unpack("<QQII", dd)[3]
+    check(rr == 0 and uh, "GEM_USERPTR: 3 pages taken, handle %d (%d)" % (uh, rr))
+    r2, d2 = ioctl(mod, f, ioc(3, 3, 16), struct.pack("<IIQ", uh, 0, 0))
+    check(r2 == 0 and struct.unpack("<IIQ", d2)[2] == USER, "... GEM_INFO gives the program's own address")
+    o, v, _ = m.call(d["entry"], {0: 11, 1: f, 2: USER, 3: 4096, 4: 1, 12: d["r12"]})
+    iova = o[2]
+    check(not v and o[0] == 0 and o[1] and iova >= 0x80000000, "reason 11: RISC3D_Import (%d, %d, &%X)" % (o[0], o[1], iova))
+    ent = pt["base"] + ((iova - 0x80000000) >> 12) * 4
+    check(m.word(ent) == 0x38000000, "... the GPU's page table points at its page (&%X)" % m.word(ent))
+    o, v, _ = m.call(d["entry"], {0: 11, 1: f, 2: USER + 2, 3: 4096, 4: 0, 12: d["r12"]})
+    check(not v and o[0] == (1 << 32) - 22, "... not page-aligned: -EINVAL")
+    blk = SCRATCH + 0x7E00
+    m.uc.mem_write(blk, struct.pack("<3I", 0, USER, 0x38000000))
+    m.call(mod.base + mod.service, {0: 0, 1: 0x8E, 2: blk, 3: 1, 12: m.pw})
+    after = SCRATCH + 0x7E40
+    m.uc.mem_write(after, struct.pack("<3I", 0, USER, 0x3A000000))
+    m.user_moved[0] = 0x3A000000
+    m.call(mod.base + mod.service, {0: 0, 1: 0x8F, 2: 1, 3: blk, 4: after, 12: m.pw})
+    check(m.word(ent) == 0x3A000000, "a page moved: the table follows (&%X)" % m.word(ent))
+    m.output = ""
+    mod.command("EtnaRender")
+    check("Imports:               2 taken; RISC OS moved their pages 1 times (2 pages)" in m.output,
+          "*EtnaRender: the imports\n" + "".join(l + "\n" for l in m.output.splitlines() if "Imports" in l))
 
     # the status
     m.output = ""

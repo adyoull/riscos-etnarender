@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 14		/* 0.14 */
+#define VERSION 15		/* 0.15 */
 #define SWI_BASE 0xC3D80
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -76,7 +76,10 @@
 #define RISC3D_Register		0x5AF81		/* allocated 18 Nov 2026 */
 #define OS_SWINumberFromString	0x39
 #define TaskManager_TaskNameFromHandle 0x42680
-#define R3D_FLAGS (1u | 1u << 3 | 1u << 5 | 1u << 6 | R3D_FLAG_PRESENT)	/* a DRM device; hardware; statistics; (0.07) counters; (0.06) present */
+#define R3D_FLAGS (1u | 1u << 3 | 1u << 5 | 1u << 6 | 1u << 7 | R3D_FLAG_PRESENT)	/* a DRM device; hardware; statistics; (0.07) counters; (0.15) settings; (0.06) present, reserve, import */
+#define OS_AddCallBack		0x54	/* (0.15) */
+#define OS_RemoveCallBack	0x5F
+#define OS_ReadMemMapInfo	0x51
 #define OS_CallEvery		0x3C
 #define OS_RemoveTickerEvent	0x3D
 /* The 3D core's interrupt is SPI 9 (Linux's imx6qdl.dtsi), which is GIC
@@ -90,6 +93,7 @@
 
 void irq_entry (void);
 void ticker_entry (void);
+void callback_entry (void);		/* (0.15) */
 void driver_entry (void);
 void call_hal (unsigned arg, void *routine, unsigned sb);
 
@@ -108,7 +112,14 @@ static oserror *up_failed;		/* the GPU wouldn't start: not tried again */
 static char log_path[128];
 static uint32_t logged_once;
 static int failure_logged;
-static int ticking;			/* (0.07) the counters' ticker is on */
+static int ticking;			/* (0.07) the ticker is on; (0.15) every 5 cs, while the GPU is set up */
+/* (0.15) inside a request or command of ours: a callback then leaves
+   memory alone (a wait parked in OS_UpCall 6 lets callbacks run) */
+static int in_call;
+static int callback_pending;
+static unsigned tick_count;
+/* (0.15) the settings (RISC3D reason 8): -1 not set, the default */
+static int set_keep = -1, set_ahead = -1, set_sleep = -1;
 
 ERROR_BLOCK (err_swi, 0x1E6, "SWI value out of range for module EtnaRender");
 ERROR_BLOCK (err_file, 0x81D380, "Not an EtnaRender file");
@@ -121,8 +132,12 @@ ERROR_BLOCK (err_sync, 0x81D386, "EtnaRender takes its work through EtnaRender_I
 /* (0.07) the performance counters */
 ERROR_BLOCK (err_event, 0x81D38C, "There is no such EtnaRender counter event");
 ERROR_BLOCK (err_select, 0x81D38D, "EtnaRender counts up to 32 events, chosen from those *EtnaRender counters list shows");
-ERROR_BLOCK (err_reason, 0x81D38E, "RISC3D asked EtnaRender's counters for something it doesn't know");
-ERROR_BLOCK (err_syntax, 0x81D38F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>]]");
+ERROR_BLOCK (err_reason, 0x81D38E, "RISC3D asked EtnaRender for something it doesn't know");
+/* (0.15) the settings' errors share &81D38E (the provisional block is
+   full until ROOL's allocation) */
+ERROR_BLOCK (err_setting, 0x81D38E, "EtnaRender has no setting of that name");
+ERROR_BLOCK (err_range, 0x81D38E, "That value is outside the setting's range");
+ERROR_BLOCK (err_syntax, 0x81D38F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | sleep on|off | memory [<keep MB> [<ahead MB>]]]");
 
 static unsigned
 this_task (void)
@@ -372,6 +387,7 @@ file_open (unsigned *handle)
       log_text ("first program opened the GPU");
     }
   etna_service (dev);
+  dev->program_seen = 1;		/* (0.15) memory is claimed ahead from now on */
   int f = etna_open (dev, this_task ());
   if (f < 0)
     return f == -ETNA_ENOMEM ? ERR (err_mem) : ERR (err_files);
@@ -429,14 +445,39 @@ struct counters_block
   uint64_t values[32];
 };
 
-/* While a selection counts, a look once a second (the ticker), so that
-   no counter goes round 2^32 between looks: the core clock's does in
-   about 7 s. In the ticker (interrupts off, no SWI). */
+/* (0.15) The ticker, every 5 cs while the GPU is set up (SVC mode,
+   interrupts off: ticker_entry): waits parked in OS_UpCall 6 whose
+   deadlines have passed are woken; memory due to be claimed ahead asks
+   for a callback, which claims it; and (0.07) while a selection counts,
+   a look once a second, so that no counter goes round 2^32 between
+   looks (the core clock's does in about 7 s). */
 void
 ticker_c (void)
 {
-  if (dev && inited && dev->pctr.n)
-    etna_pctr_sample (dev);
+  if (!dev || !inited)
+    return;
+  if (dev->pctr.n && ++tick_count >= 20)
+    {
+      tick_count = 0;
+      etna_pctr_sample (dev);
+    }
+  etna_sleep_deadlines (dev);
+  if (!callback_pending && !in_call && etna_pool_ahead_due (dev))
+    {
+      regs r = {{ (unsigned) callback_entry, (unsigned) private_word }};
+      if (!swix_regs (OS_AddCallBack, &r))
+	callback_pending = 1;
+    }
+}
+
+/* (0.15) the callback (SVC mode, interrupts on): a chunk claimed ahead,
+   unless one of our requests is under way */
+void
+callback_c (void)
+{
+  callback_pending = 0;
+  if (dev && inited && !in_call)
+    etna_pool_ahead (dev);
 }
 
 static void
@@ -444,7 +485,7 @@ ticker (int on)
 {
   if (on && !ticking)
     {
-      regs r = {{ 99, (unsigned) ticker_entry, (unsigned) private_word }};
+      regs r = {{ 4, (unsigned) ticker_entry, (unsigned) private_word }};
       ticking = !swix_regs (OS_CallEvery, &r);
     }
   else if (!on && ticking)
@@ -453,6 +494,140 @@ ticker (int on)
       swix_regs (OS_RemoveTickerEvent, &r);
       ticking = 0;
     }
+}
+
+/* ---- (0.15) settings (RISC3D reason 8; V3DRender 0.51-0.53) ---- */
+
+/* the machine's RAM, MB */
+static uint32_t
+ram_mb (void)
+{
+  regs r = {{ 0 }};
+  if (swix_regs (OS_ReadMemMapInfo, &r))
+    return 0;
+  return (uint32_t) (((uint64_t) r.r[0] * r.r[1]) >> 20);
+}
+
+/* the defaults by RAM (V3DRender's): more than 1.5 GB, 32 MB kept and
+   32 ahead; else 16 and 8 */
+static int
+setting_default (int key)
+{
+  int big = ram_mb () > 1536;
+  return key == 0 ? (big ? 32 : 16) : key == 1 ? (big ? 32 : 8) : 0;
+}
+
+static uint32_t
+area_mb (void)
+{
+  return inited ? dev->area_pages / 256 : imx6_area_mb;
+}
+
+static int
+setting_value (int key)
+{
+  int v = key == 0 ? set_keep : key == 1 ? set_ahead : set_sleep;
+  return v >= 0 ? v : setting_default (key);
+}
+
+/* the settings to the core (at the GPU's set-up, and when one changes) */
+static void
+apply_settings (void)
+{
+  if (!dev || !inited)
+    return;
+  dev->pool_max = (uint32_t) setting_value (0) * 256;
+  dev->pool_reserve = (uint32_t) setting_value (1) * 256;
+  dev->keep_cap = dev->area_pages / 4;
+  int on = setting_value (2);
+  if (dev->sleep_on && !on)
+    {
+      unsigned st = plat_irq_off ();
+      etna_sleep_wake (dev, -1);	/* (parked waits come back) */
+      plat_irq_restore (st);
+    }
+  dev->sleep_on = on;
+  etna_pool_trim (dev, etna_pool_keep (dev));
+}
+
+/* the settings' names (a function, not a table of pointers: the
+   module's data holds no absolute addresses) */
+#define NSETTINGS 3
+static const char *
+setting_text (int k, int what)
+{
+  switch (k * 3 + what)
+    {
+    case 0: return "keep";
+    case 1: return "Memory kept for programs";
+    case 2: return "MB";
+    case 3: return "ahead";
+    case 4: return "Memory claimed ahead";
+    case 5: return "MB";
+    case 6: return "sleep";
+    case 7: return "Let other threads run during GPU waits";
+    default: return "";
+    }
+}
+
+static uint32_t
+setting_max (int key)
+{
+  return key == 2 ? 1 : key == 1 ? area_mb () / 2 : area_mb ();
+}
+
+static int
+key_is (const char *a, const char *b)
+{
+  while (*b && (*a | 32) == *b)
+    a++, b++;
+  return !*b && (unsigned char) *a <= ' ';
+}
+
+static oserror *
+settings_call (regs *r)
+{
+  if (r->r[1] == 0)
+    {
+      unsigned k = r->r[2];
+      if (k >= NSETTINGS)
+	{
+	  r->r[0] = 0;
+	  return 0;
+	}
+      int set = k == 0 ? set_keep : k == 1 ? set_ahead : set_sleep;
+      r->r[0] = (unsigned) setting_text ((int) k, 0);
+      r->r[1] = (unsigned) setting_text ((int) k, 1);
+      r->r[2] = (unsigned) setting_text ((int) k, 2);
+      r->r[3] = 0;
+      r->r[4] = setting_max ((int) k);
+      r->r[5] = (unsigned) set;
+      r->r[6] = (unsigned) setting_value ((int) k);
+      return 0;
+    }
+  if (r->r[1] == 1)
+    {
+      const char *key = (const char *) r->r[2];
+      int k = -1;
+      for (int i = 0; key && i < NSETTINGS; i++)
+	if (key_is (key, setting_text (i, 0)))
+	  k = i;
+      if (k < 0)
+	return ERR (err_setting);
+      int v = (int) r->r[3];
+      if (v < -1 || (v >= 0 && (uint32_t) v > setting_max (k)))
+	return ERR (err_range);
+      if (k == 0)
+	set_keep = v;
+      else if (k == 1)
+	set_ahead = v;
+      else
+	set_sleep = v;
+      apply_settings ();
+      r->r[0] = (unsigned) setting_value (k);
+      return 0;
+    }
+  return ERR (err_reason);
 }
 
 static oserror *gpu_up (void);
@@ -470,7 +645,6 @@ counters_select (const uint32_t *events, uint32_t n, unsigned owner)
     return 0;
   if (etna_pctr_select (dev, events, n, owner))
     return ERR (err_select);
-  ticker (dev->pctr.n != 0);
   return 0;
 }
 
@@ -523,8 +697,8 @@ counters (regs *r)
 /* RISC3D's calls: r0 = 0 open -> r0 = our file; 1 close r1 = file;
    2 sync: not for this kind of driver; 3 describe: r0 = 0, on a GPU;
    4 hardware; 6 statistics */
-oserror *
-driver_call (regs *r)
+static oserror *
+driver_call_body (regs *r)
 {
   switch (r->r[0])
     {
@@ -554,6 +728,8 @@ driver_call (regs *r)
       return 0;
     case 7:				/* (0.07) counters (RISC3D 0.13) */
       return counters (r);
+    case 8:				/* (0.15) settings (RISC3D 0.14) */
+      return settings_call (r);
     case R3D_DRIVER_PRESENT:
       /* (0.06) RISC3D_Present, as RISC3D proposed it for its 0.16 (see
 	 include/risc3d/r3d_present.h): r1 = file, r2 -> struct
@@ -573,17 +749,66 @@ driver_call (regs *r)
 	return 0;
       }
     case R3D_DRIVER_RESERVE:
+      /* (0.15) RISC3D_Reserve: r1 = file, r2 = bytes, r3 = flags (1 now,
+	 2 keep only) -> r0 = 0 or a negated errno, r1 = KB claimed ahead */
+      {
+	int f = (int) r->r[1] - 1;
+	uint32_t kb = 0;
+	r->r[0] = !inited || !etna_file_valid (dev, f) ? (unsigned) -ETNA_EINVAL
+	  : (unsigned) etna_reserve (dev, f, r->r[2], r->r[3], &kb);
+	r->r[1] = kb;
+	return 0;
+      }
     case R3D_DRIVER_IMPORT:
-      r->r[0] = (unsigned) -ETNA_ENOTTY;	/* (proposed by RISC3D: not yet) */
-      return 0;
+      /* (0.15) RISC3D_Import: r1 = file, r2 = address, r3 = size (both
+	 page-aligned), r4 = flags (1 uncached, 2 no CPU writes, 4 no CPU
+	 reads) -> r0 = 0 or a negated errno, r1 = handle, r2 = GPU address */
+      {
+	uint32_t h = 0, iova = 0;
+	r->r[0] = !inited ? (unsigned) -ETNA_EINVAL
+	  : (unsigned) etna_import_r3d (dev, (int) r->r[1] - 1, r->r[2], r->r[3], r->r[4], &h, &iova);
+	r->r[1] = h;
+	r->r[2] = iova;
+	return 0;
+      }
     }
   return ERR (err_sync);
 }
 
+/* (0.15) a request is under way (a callback leaves memory alone), and
+   when a program last called (memory is claimed ahead in the gaps) */
+static void
+call_starts (void)
+{
+  in_call++;
+  if (dev && inited)
+    dev->last_call_cs = plat_time_cs ();
+}
+
+oserror *
+driver_call (regs *r)
+{
+  call_starts ();
+  oserror *e = driver_call_body (r);
+  in_call--;
+  return e;
+}
+
 /* ---- the module ---- */
+
+static oserror *mod_swi_body (unsigned number, regs *r);
 
 oserror *
 mod_swi (unsigned number, regs *r)
+{
+  call_starts ();
+  oserror *e = mod_swi_body (number, r);
+  in_call--;
+  return e;
+}
+
+static oserror *
+mod_swi_body (unsigned number, regs *r)
 {
   int f = (int) r->r[0] - 1;
   if (!dev)
@@ -661,6 +886,56 @@ mod_swi (unsigned number, regs *r)
   return ERR (err_swi);
 }
 
+/* (0.15) Pages RISC OS is moving (Service_PagesUnsafe(64) / PagesSafe(64),
+   V3DRender's 0.23 and 0.60): page blocks of 3 words (page number,
+   logical, physical) or 5 (page number, logical low/high, physical
+   low/high). A 64-bit pair surrounds the 32-bit one, which then lists
+   only some of the same pages. In pieces, through static buffers: no RMA
+   claim while RISC OS is moving pages. */
+static int in64;
+#define PAGES_PIECE 64
+static uint32_t pages_a[PAGES_PIECE], pages_b[PAGES_PIECE];
+
+static uint32_t
+block_pa (const uint32_t *e, int words)
+{
+  if (words == 5)
+    return e[4] ? 0xFFFFF000u : e[3];	/* (beyond 4 GB: no import's) */
+  return e[2];
+}
+
+static void
+pages_unsafe (const uint32_t *blk, uint32_t n, int words)
+{
+  if (!n || !blk)
+    return;
+  for (uint32_t i0 = 0; i0 < n; i0 += PAGES_PIECE)
+    {
+      uint32_t k = n - i0 < PAGES_PIECE ? n - i0 : PAGES_PIECE;
+      for (uint32_t i = 0; i < k; i++)
+	pages_a[i] = block_pa (blk + (i0 + i) * words, words);
+      if (etna_pages_unsafe (dev, pages_a, k))
+	return;				/* held: the rest needn't be looked at */
+    }
+}
+
+static void
+pages_safe (const uint32_t *before, const uint32_t *after, uint32_t n, int words)
+{
+  if (n && before && after)
+    for (uint32_t i0 = 0; i0 < n; i0 += PAGES_PIECE)
+      {
+	uint32_t k = n - i0 < PAGES_PIECE ? n - i0 : PAGES_PIECE;
+	for (uint32_t i = 0; i < k; i++)
+	  {
+	    pages_a[i] = block_pa (before + (i0 + i) * words, words);
+	    pages_b[i] = block_pa (after + (i0 + i) * words, words);
+	  }
+	etna_pages_moved (dev, pages_a, pages_b, k);
+      }
+  etna_pages_safe (dev);		/* then jobs start again */
+}
+
 void
 mod_service (regs *r)
 {
@@ -681,6 +956,24 @@ mod_service (regs *r)
       for (int f = 0; f < ETNA_MAX_FILES; f++)
 	if (dev->files[f].used && dev->files[f].owner && dev->files[f].owner == r->r[2])
 	  etna_close (dev, f);
+      break;
+    case 0xE3:				/* (0.15) Service_PagesUnsafe64 */
+      if (inited)
+	pages_unsafe ((const uint32_t *) r->r[2], r->r[3], 5);
+      in64 = 1;
+      break;
+    case 0x8E:				/* Service_PagesUnsafe: inside a 64 one, a subset */
+      if (!in64 && inited)
+	pages_unsafe ((const uint32_t *) r->r[2], r->r[3], 3);
+      break;
+    case 0x8F:				/* Service_PagesSafe */
+      if (!in64 && inited)
+	pages_safe ((const uint32_t *) r->r[3], (const uint32_t *) r->r[4], r->r[2], 3);
+      break;
+    case 0xE4:				/* Service_PagesSafe64 */
+      if (inited)
+	pages_safe ((const uint32_t *) r->r[3], (const uint32_t *) r->r[4], r->r[2], 5);
+      in64 = 0;
       break;
     case 0x4D:				/* (0.13) Service_PreModeChange */
       /* presents' edges still to come were for this screen: dropped
@@ -713,13 +1006,21 @@ mod_final (int fatal)
 {
   log_text (fatal ? "final (fatal)" : "final");
   ticker (0);				/* (0.07) */
+  if (callback_pending)			/* (0.15) */
+    {
+      regs c = {{ (unsigned) callback_entry, (unsigned) private_word }};
+      swix_regs (OS_RemoveCallBack, &c);
+      callback_pending = 0;
+    }
   deregister_risc3d ();
   if (dev && inited)
     {
       etna_present_edges_drop (dev);	/* (0.13) nothing copied to the screen from here on */
+      dev->pub = 0;			/* (0.15) */
       etna_fini (dev);
     }
   inited = 0;
+  imx6_pub_free ();			/* (0.15) */
   if (vector_claimed)
     {
       hal (HAL_IRQDisable);
@@ -948,6 +1249,8 @@ gpu_up (void)
   if (polling)
     imx6_no_wfi = 1;			/* nothing would wake the wait but the clock */
   inited = 1;
+  apply_settings ();			/* (0.15) */
+  ticker (1);
   step ("GPU ready");
   return 0;
 }
@@ -1298,8 +1601,19 @@ counters_command (const char *tail)
   return counters_select (ev, n, 0);
 }
 
+static oserror *mod_command_body (int index, const char *tail, int argc);
+
 oserror *
 mod_command (int index, const char *tail, int argc)
+{
+  in_call++;
+  oserror *e = mod_command_body (index, tail, argc);
+  in_call--;
+  return e;
+}
+
+static oserror *
+mod_command_body (int index, const char *tail, int argc)
 {
   if (!dev)
     return 0;
@@ -1363,6 +1677,50 @@ mod_command (int index, const char *tail, int argc)
 	  write0 (" KB (the kernel's threshold: ");
 	  write_dec (imx6_cache_kernel_threshold >> 10);
 	  write0 (" KB)");
+	  newline ();
+	  return 0;
+	}
+      if (word_is (tail, "sleep"))
+	{
+	  /* (0.15) *EtnaRender sleep on|off: the "sleep" setting */
+	  const char *t = tail + 5;
+	  while (*t == ' ')
+	    t++;
+	  if ((t[0] | 32) != 'o' || ((t[1] | 32) != 'n' && (t[1] | 32) != 'f'))
+	    return ERR (err_syntax);
+	  set_sleep = (t[1] | 32) == 'n';
+	  apply_settings ();
+	  return 0;
+	}
+      if (word_is (tail, "memory"))
+	{
+	  /* (0.15) *EtnaRender memory [<keep MB> [<ahead MB>]]: the "keep"
+	     and "ahead" settings */
+	  const char *t = tail + 6;
+	  for (int k = 0; k < 2; k++)
+	    {
+	      while (*t == ' ')
+		t++;
+	      if (*t < ' ')
+		break;
+	      if (*t < '0' || *t > '9')
+		return ERR (err_syntax);
+	      uint32_t mb = 0;
+	      while (*t >= '0' && *t <= '9')
+		mb = mb * 10 + (uint32_t) (*t++ - '0');
+	      if (mb > setting_max (k))
+		return ERR (err_range);
+	      if (k == 0)
+		set_keep = (int) mb;
+	      else
+		set_ahead = (int) mb;
+	    }
+	  apply_settings ();
+	  write0 ("Memory kept for programs: ");
+	  write_dec ((uint32_t) setting_value (0));
+	  write0 (set_keep < 0 ? " MB (the default); claimed ahead: " : " MB; claimed ahead: ");
+	  write_dec ((uint32_t) setting_value (1));
+	  write0 (set_ahead < 0 ? " MB (the default)" : " MB");
 	  newline ();
 	  return 0;
 	}
@@ -1457,6 +1815,48 @@ mod_command (int index, const char *tail, int argc)
   write0 (" that took pages in use");
   newline ();
   line ("Files open:            ", (unsigned) files_open ());
+  write0 ("Memory kept:           ");	/* (0.15) */
+  write_dec (dev->pool_pages * 4);
+  write0 (" KB claimed and free (keep ");
+  write_dec ((uint32_t) setting_value (0));
+  write0 (" MB, ahead ");
+  write_dec ((uint32_t) setting_value (1));
+  write0 (" MB, now keeping ");
+  write_dec (etna_pool_keep (dev) * 4);
+  write0 (" KB)");
+  newline ();
+  write0 ("  buffers from kept pages ");
+  write_dec (s->bo_from_pool);
+  write0 ("; pages claimed ");
+  write_dec (s->pages_claimed);
+  write0 (", given back ");
+  write_dec (s->pages_released);
+  write0 (", claimed ahead ");
+  write_dec (s->pages_ahead);
+  write0 (" (");
+  write_dec (s->ahead_fails);
+  write0 (" times none to have); reserves ");
+  write_dec (s->reserves);
+  newline ();
+  write0 ("Imports:               ");	/* (0.15) */
+  write_dec (s->imports);
+  write0 (" taken; RISC OS moved their pages ");
+  write_dec (s->page_moves);
+  write0 (" times (");
+  write_dec (s->pages_moved);
+  write0 (" pages); ");
+  write_dec (s->import_waits);
+  write0 (" closed while the GPU still used them");
+  newline ();
+  write0 ("Waits:                 ");	/* (0.15) */
+  write0 (dev->sleep_on ? "sleep on: " : "sleep off: ");
+  write_dec (s->sleeps_asked);
+  write0 (" OS_UpCall 6 made, ");
+  write_dec (s->sleeps_claimed);
+  write0 (" claimed, ");
+  write_dec (s->nested_eintr);
+  write0 (" ended at once inside another");
+  newline ();
   line ("Jobs:                  ", s->jobs);
   line ("Interrupts:            ", s->irqs);
   line ("  with nothing to do:  ", s->irqs_empty);

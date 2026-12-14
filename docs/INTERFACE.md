@@ -316,6 +316,103 @@ EtnaRender_Debug (&C3D85), for the kit only:
 | 3 | (0.05) r1 = file: that file's next job of 8 bytes or more is made to loop for ever (its first two words become a LINK to themselves), so that the hang watch and reset can be tested. r1 = 0 takes it back. A lone STALL doesn't hang a GC2000 |
 | 4 | (0.07) r1 = how presents are done, for testing on hardware (0: as they should be) -> r1 the old value. 1 the RS writes a BO the screen's size, the CPU copies it to the screen; 2 the screen through the linear window, not the MMU; 4 no dual-pipe split; 8 pipe 1's addresses not loaded; 16 no flush, stall and TS_MEM_CONFIG first; 32 no stall at the end; (0.12) 64 a 4x4 tiled source (0.13: and a split one) through the staging buffer, as 0.06-0.11; (0.13) 128 the ragged edges copied before the request returns, as 0.06-0.12 |
 
+## Waits that let other programs run: OS_UpCall 6 (0.15)
+
+As V3DRender's (its 0.52-0.58), with its mark. GEM_WAIT, WAIT_FENCE and
+GEM_CPU_PREP, when the work isn't done and the request may wait, make
+`OS_UpCall 6`:
+- r0 = 6, r1 = a poll word (the wait's own: one of 32 a file, in the
+  module's RMA, valid while the file is open), r2 = &52443356 ("V3DR",
+  V3DRender's mark for a RISC3D driver's GPU wait), r3 = 1 if a claim
+  ends the request with EINTR (the "sleep" setting on), else 0.
+- EtnaRender sets the word to 1 when any job finishes (from the
+  interrupt, then `OS_SetCallBack`), when the wait's deadline passes
+  (within 5 cs), and when the file closes. It clears it itself.
+- Claimed (r0 = 0): if the work is done, the request succeeds; else,
+  sleep on, it ends with -EINTR (-4) and the program asks again (the
+  timeouts are absolute); sleep off, the wait carries on.
+- Not claimed: the wait goes on as before.
+- A wait made inside its own file's UpCall ends at once with -EINTR.
+- EtnaRender's own waits never make it.
+
+## Memory kept and claimed ahead; RESERVE (0.15)
+
+- A freed buffer's pages stay claimed and mapped where they are (out of
+  the GPU's page table), and a new buffer goes where enough kept pages
+  of its kind are, with no RISC OS call. Kept: the "keep" setting
+  between programs; for each running program, what it has freed below
+  the most its buffers have held (or its RESERVE), up to a quarter of
+  the area; what is wanted ahead.
+- Claimed ahead: the "ahead" setting (once a program has used the GPU)
+  or what programs' RESERVEs ask for less what their buffers hold, no
+  more than half the area; a megabyte at a time, from a callback the
+  ticker asks for when no program has called for 5 cs; after RISC OS
+  had none, not for a second.
+- **DRM_IOCTL_RISCOS_RESERVE** ('R' 5, V3DRender's: `struct
+  drm_riscos_reserve { __u64 bytes; __u32 flags; __u32 ready_kb; }`,
+  read-write): bytes the program expects to make buffers of in all
+  (0 withdraws); flags `NOW` (1) claims them before returning,
+  `KEEP_ONLY` (2) only keeps freed pages for it. Also RISC3D_Reserve,
+  driver reason 10: r1 file, r2 bytes, r3 flags -> r0 = 0 or -errno,
+  r1 = KB claimed ahead now.
+
+## RISC3D reason 8: settings (0.15, flags bit 7)
+
+RISC3D 0.14's shape, V3DRender's keys:
+- r1 = 0, describe setting r2: r0 -> key, r1 -> label, r2 -> unit, r3
+  minimum, r4 maximum, r5 the value set (-1 not), r6 the value in use;
+  past the last, r0 = 0.
+- r1 = 1, set: r2 -> key, r3 = value (-1: the default) -> r0 the value
+  in use. Errors &81D38E (no such key; out of range: both share the one
+  number while the provisional block is full).
+- `keep`, "Memory kept for programs", MB, 0 to the area; `ahead`,
+  "Memory claimed ahead", MB, 0 to half the area; `sleep`, "Let other
+  threads run during GPU waits", 0 or 1. Defaults by RAM (more than
+  1.5 GB: 32 and 32; else 16 and 8; sleep off).
+- `*EtnaRender sleep on|off` and `*EtnaRender memory [<keep MB> [<ahead
+  MB>]]` set the same values.
+
+## DRM_IOCTL_RISCOS_FENCES: fences read without a SWI (0.15)
+
+'R' 6, `_IOC (_IOC_READ | _IOC_WRITE, 'R', 0x06, 40)`, V3DRender's
+`struct drm_riscos_fences` (in `include/drm/drm_riscos.h`):
+- `base`: the area "EtnaRender fences", user mode may only read it, any
+  task, any core; its address doesn't change while EtnaRender is loaded.
+- `done_offset` 64: u32, the last job finished (an etnaviv fence). A
+  fence is done if `(int32_t) (done - fence) >= 0`.
+- `syncobj_count` 0 (etnaviv has no sync objects).
+- `bo_offset`, `bo_count` 4096, `bo_stride` 8: by handle - 1, u32
+  `last_seq` (the last job to use the BO: idle when it is 0 or done) and
+  u32 `last_write_seq` (the last to write it: ready to read when 0 or
+  done). Written as each job is submitted, before SUBMIT returns;
+  zeroed when the handle closes, and the table when the file does.
+- `version` 1. -ENOMEM if RISC OS won't give the area.
+- A cached BO still needs GEM_CPU_PREP before the CPU reads it: that is
+  where its caches are made right.
+
+## Imports: GEM_USERPTR and RISC3D_Import (0.15)
+
+- **DRM_ETNAVIV_GEM_USERPTR** (Linux's): `user_ptr` and `user_size`
+  page-aligned, `flags` READ and/or WRITE (at least one); -EINVAL as
+  Linux; -EFAULT if a page has no physical page (or is beyond 4 GB).
+  -> `handle`. GEM_INFO's offset is the program's own address.
+- **RISC3D_Import** (driver reason 11): r1 file, r2 address, r3 size
+  (both page-aligned), r4 flags (1 the CPU doesn't cache it, 2 the CPU
+  never writes it, 4 the CPU never reads it) -> r0 = 0 or -errno, r1
+  the handle, r2 its GPU address.
+- The memory gets GPU addresses and the GPU's MMU points them at its
+  physical pages, found at the import in the caller's context. It is
+  never copied or zeroed. Cached (unless flag 1): cleaned at the import;
+  GEM_CPU_PREP and GEM_CPU_FINI then keep it right as for a cached BO,
+  in the program's own requests (flags 2 and 4 skip the FINI clean and
+  the PREP invalidate).
+- RISC OS may move a page (Service_PagesUnsafe(64), PagesSafe(64)): with
+  an import's page in the list, no job starts and the running ones are
+  waited for (about a second at most); then the MMU's entries follow
+  the pages and jobs go on.
+- GEM_CLOSE (and the file's close) waits up to 2 s for the GPU's last
+  use of an import before the memory is the program's alone again.
+
 ## Mesa versions
 
 The requests Mesa's etnaviv driver makes are the same in 26.1.6 and

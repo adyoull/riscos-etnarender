@@ -972,6 +972,11 @@ irq_work (struct etna_dev *gpu, int polled)
     }
   /* (0.13) presents' ragged edges, now their jobs have ended */
   etna_present_edges (gpu);
+  /* (0.15) waits parked in OS_UpCall 6: any job may be theirs */
+  /* (0.15) the last finished job, published (after the edges) */
+  etna_pub_done (gpu);
+  if (gpu->sleepers)
+    etna_sleep_wake (gpu, -1);
   /* the next job waiting goes on the GPU (Linux: the scheduler's work) */
   etna_pump (gpu);
   return 1;

@@ -81,6 +81,8 @@ etna_pump (struct etna_dev *gpu)
   int on_gpu = 0;
   if (gpu->state != ETNA_GPU_STATE_INITIALIZED && gpu->state != ETNA_GPU_STATE_RUNNING)
     return;
+  if (gpu->hold)			/* (0.15) pages an import uses are moving */
+    return;
   for (struct etna_job *job = gpu->head; job; job = job->next)
     {
       if (job->done)
@@ -177,6 +179,9 @@ recover (struct etna_dev *gpu, struct etna_job *guilty, int all)
     }
   etna_pctr_program (gpu);		/* (0.07) the reset set the counters back */
   etna_present_edges (gpu);		/* (0.13) (failed jobs' too: what they staged) */
+  etna_pub_done (gpu);			/* (0.15) */
+  if (gpu->sleepers)
+    etna_sleep_wake (gpu, -1);		/* (0.15) */
   etna_pump (gpu);
   plat_irq_restore (s);
 }
@@ -300,6 +305,192 @@ expired (const struct drm_etnaviv_timespec *t)
   uint64_t cs = (uint64_t) t->tv_sec * 100
     + (t->tv_nsec > 0 ? (uint32_t) t->tv_nsec / 10000000u : 0);
   return cs <= plat_time_cs ();
+}
+
+/* an absolute timeout as a centisecond deadline (0: none, for ever) */
+static uint32_t
+deadline_cs (const struct drm_etnaviv_timespec *t)
+{
+  if (t->tv_sec < 0)
+    return 1;
+  if (t->tv_sec > 40000000)
+    return 0;
+  uint32_t cs = (uint32_t) ((uint64_t) t->tv_sec * 100
+			    + (t->tv_nsec > 0 ? (uint32_t) t->tv_nsec / 10000000u : 0));
+  return cs ? cs : 1;
+}
+
+/* ---- (0.15) published fences (V3DRender 0.59) ---- */
+
+void
+etna_pub_done (struct etna_dev *gpu)
+{
+  if (!gpu->pub)
+    return;
+  __asm__ volatile ("" ::: "memory");
+  *(volatile uint32_t *) (gpu->pub + ETNA_PUB_DONE) = gpu->completed_fence;
+}
+
+void
+etna_pub_bo (struct etna_dev *gpu, int bo)
+{
+  struct etna_bo *b = &gpu->bos[bo];
+  if (!gpu->pub || b->file < 0 || !b->handle || b->handle > ETNA_MAX_HANDLES
+      || !gpu->files[b->file].pub_on)
+    return;
+  volatile uint32_t *e = (volatile uint32_t *) (gpu->pub + ETNA_PUB_HEADER
+						 + (uint32_t) b->file * ETNA_PUB_FILE + (b->handle - 1) * 8);
+  int live = b->used && gpu->files[b->file].used;
+  e[1] = live ? b->last_write_seq : 0;
+  e[0] = live ? b->last_seq : 0;
+}
+
+/* ---- (0.15) waits that let other threads run (V3DRender 0.52-0.58) ---- */
+
+/* Interrupts off. Sets the marked poll words of a file (or of every
+   file, file -1) and unmarks them. */
+void
+etna_sleep_wake (struct etna_dev *gpu, int file)
+{
+  int woke = 0;
+  for (int f = 0; f < ETNA_MAX_FILES; f++)
+    if ((file < 0 || f == file) && gpu->sleep_mask[f])
+      {
+	uint32_t m = gpu->sleep_mask[f];
+	for (int i = 0; i < ETNA_SLEEP_SLOTS; i++)
+	  if (m & (1u << i))
+	    {
+	      gpu->poll[f][i] = 1;
+	      gpu->sleepers--;
+	    }
+	gpu->sleep_mask[f] = 0;
+	woke = 1;
+      }
+  if (woke)
+    plat_wake ();
+}
+
+/* From the ticker, interrupts off: the waits whose deadlines have passed */
+void
+etna_sleep_deadlines (struct etna_dev *gpu)
+{
+  if (!gpu->sleepers)
+    return;
+  uint32_t now = plat_time_cs ();
+  int woke = 0;
+  for (int f = 0; f < ETNA_MAX_FILES; f++)
+    for (int i = 0; gpu->sleep_mask[f] && i < ETNA_SLEEP_SLOTS; i++)
+      if ((gpu->sleep_mask[f] & (1u << i)) && gpu->sleep_deadline[f][i]
+	  && (int32_t) (now - gpu->sleep_deadline[f][i]) >= 0)
+	{
+	  gpu->poll[f][i] = 1;
+	  gpu->sleep_mask[f] &= ~(1u << i);
+	  gpu->sleepers--;
+	  woke = 1;
+	}
+  if (woke)
+    plat_wake ();
+}
+
+/* a word for this wait: the next one not marked (a marked one is a
+   parked thread's; all marked: share the next, as all are set at once) */
+static int
+sleep_slot (struct etna_dev *gpu, int file)
+{
+  unsigned s = plat_irq_off ();
+  int i = gpu->sleep_next[file] % ETNA_SLEEP_SLOTS;
+  for (int n = 0; n < ETNA_SLEEP_SLOTS; n++, i = (i + 1) % ETNA_SLEEP_SLOTS)
+    if (!(gpu->sleep_mask[file] & (1u << i)))
+      break;
+  gpu->sleep_next[file] = (uint8_t) ((i + 1) % ETNA_SLEEP_SLOTS);
+  plat_irq_restore (s);
+  return i;
+}
+
+static void
+sleep_mark (struct etna_dev *gpu, int file, int slot, uint32_t deadline)
+{
+  unsigned s = plat_irq_off ();
+  gpu->poll[file][slot] = 0;
+  if (!(gpu->sleep_mask[file] & (1u << slot)))
+    {
+      gpu->sleep_mask[file] |= 1u << slot;
+      gpu->sleepers++;
+    }
+  gpu->sleep_deadline[file][slot] = deadline;
+  plat_irq_restore (s);
+}
+
+static void
+sleep_unmark (struct etna_dev *gpu, int file, int slot)
+{
+  unsigned s = plat_irq_off ();
+  if (gpu->sleep_mask[file] & (1u << slot))
+    {
+      gpu->sleep_mask[file] &= ~(1u << slot);
+      gpu->sleepers--;
+    }
+  plat_irq_restore (s);
+}
+
+int
+etna_wait_fence_file (struct etna_dev *gpu, int file, uint32_t seq,
+		      const struct drm_etnaviv_timespec *timeout)
+{
+  if (fence_after (seq, gpu->next_fence))
+    return 0;
+  int may = timeout && file >= 0 && file < ETNA_MAX_FILES;
+  if (!may)
+    return etna_wait_fence (gpu, seq, timeout);
+  int slot = sleep_slot (gpu, file), ends = gpu->sleep_on;
+  uint32_t deadline = deadline_cs (timeout);
+  for (;;)
+    {
+      etna_service (gpu);
+      /* marked before looking, so a job finishing from here on sets the
+	 word */
+      sleep_mark (gpu, file, slot, deadline);
+      if (etna_fence_done (gpu, seq))
+	{
+	  sleep_unmark (gpu, file, slot);
+	  return 0;
+	}
+      if (expired (timeout))
+	{
+	  sleep_unmark (gpu, file, slot);
+	  return -ETNA_ETIMEDOUT;
+	}
+      /* (V3DRender 0.58) a wait made from inside another wait's UpCall 6
+	 on the same file (MWC serves forwarded SWIs there) mustn't block
+	 the outer one: EINTR at once, and the program asks again */
+      if (gpu->in_upcall[file])
+	{
+	  sleep_unmark (gpu, file, slot);
+	  gpu->stats.nested_eintr++;
+	  return -ETNA_EINTR;
+	}
+      gpu->stats.sleeps_asked++;
+      gpu->in_upcall[file]++;
+      int taken = plat_sleep (&gpu->poll[file][slot], ends);
+      gpu->in_upcall[file]--;
+      if (taken)
+	{
+	  gpu->stats.sleeps_claimed++;
+	  /* A handler that slept here itself (TaskWindow) comes back with
+	     the word set: look again. UnixLib's comes back at once: the
+	     word stays marked, so it is set when a job finishes, and the
+	     program asks again. */
+	  etna_service (gpu);
+	  if (etna_fence_done (gpu, seq))
+	    {
+	      sleep_unmark (gpu, file, slot);
+	      return 0;
+	    }
+	  if (ends)
+	    return -ETNA_EINTR;
+	}
+      plat_wait ();
+    }
 }
 
 /* Linux's etnaviv_gpu_wait_fence_interruptible. timeout 0: only test. */
@@ -506,6 +697,7 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
       b->last_seq = job->seq;
       if (bos[i].flags & ETNA_SUBMIT_BO_WRITE)
 	b->last_write_seq = job->seq;
+      etna_pub_bo (gpu, job->bos[i]);	/* (0.15) */
     }
   job->next = 0;
   if (gpu->tail)
@@ -595,6 +787,7 @@ etna_submit_kernel (struct etna_dev *gpu, int f, const u32 *stream, u32 words,
       b->last_seq = job->seq;
       if (writes & (1u << i))
 	b->last_write_seq = job->seq;
+      etna_pub_bo (gpu, job->bos[i]);	/* (0.15) */
     }
   job->next = 0;
   if (gpu->tail)

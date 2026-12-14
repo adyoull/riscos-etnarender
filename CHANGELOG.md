@@ -1,5 +1,73 @@
 # Changes
 
+## 0.15 (14 December 2026) - what V3DRender has that is worth having here
+
+The owner, comparing EtnaRender with V3DRender: "Do what's worth
+bringing over". Four things, each after V3DRender's design (and
+VC4Render's port of the first two), on etnaviv's terms.
+
+- **Waits that let other programs run (V3DRender 0.52-0.58).** A
+  program's GEM_WAIT, WAIT_FENCE and CPU_PREP that has to wait makes
+  OS_UpCall 6 with a poll word of its own (32 a file), marked as a
+  RISC3D driver's GPU wait the way V3DRender marks it (r2 "V3DR", r3 1
+  if a claim ends the request), so a TaskWindow, UnixLib's threads and
+  MWC can use the time. The word is set when any job finishes (from the
+  interrupt, with OS_SetCallBack), when the wait's deadline passes (the
+  ticker, every 5 cs) and when the file closes. Not claimed: the wait
+  goes on as before. Claimed with the "sleep" setting on: the request
+  ends with EINTR and libdrm asks again (riscos-mesa 27test11 on);
+  off (the default): the wait carries on. A wait made inside its own
+  file's UpCall ends at once with EINTR. The driver's own waits (the
+  present's slots, closing) never sleep.
+- **Memory kept and claimed ahead (V3DRender 0.25-0.51).** A freed
+  buffer's pages stay claimed from RISC OS and mapped where they are,
+  and a new buffer goes where kept pages of its kind are: no RISC OS
+  call. Kept: the "keep" setting between programs; for each running
+  program, what it has freed below its own peak (to a quarter of the
+  area); and what RESERVE asks for. More is claimed ahead ("ahead"), a
+  megabyte at a time from a callback the ticker asks for, while no
+  program has called for 5 cs, once a program has used the GPU. A
+  failed claim gives the kept pages back and tries once more.
+  RESERVE: V3DRender's 'R' 5 and RISC3D_Reserve (driver reason 10):
+  bytes, NOW, KEEP_ONLY; ready_kb back.
+- **Settings (RISC3D reason 8, flags bit 7).** keep (MB), ahead (MB),
+  sleep (0/1), with V3DRender's defaults by RAM (more than 1.5 GB: 32
+  and 32; else 16 and 8). `*EtnaRender sleep on|off`, `*EtnaRender
+  memory [<keep> [<ahead>]]`. The provisional error block is full: the
+  settings' two errors share &81D38E.
+- **Published fences (V3DRender 0.59).** 'R' 6 DRM_IOCTL_RISCOS_FENCES,
+  V3DRender's structure: an area "EtnaRender fences" every task can
+  read (user read-only), with the last finished job (etnaviv's fence)
+  and, for each file that asks, its BOs' { last_seq, last_write_seq } by
+  handle, written before SUBMIT returns and zeroed at the close. No sync
+  objects (etnaviv has none). A cached BO still needs its CPU_PREP.
+- **Imports (Linux's GEM_USERPTR; RISC3D_Import, driver reason 11).**
+  Linux's etnaviv supports userptr on every Vivante core, the GC2000's
+  MMU version 1 included (checked in etnaviv_gem.c), so the hardware
+  can. The program's page-aligned memory gets GPU addresses (a run of
+  the area's pages, never claimed) and the GPU's MMU points them at its
+  physical pages; GEM_INFO gives the program's own address. Cached
+  unless the program says not (import flag 1): cleaned at the import,
+  then CPU_PREP and CPU_FINI as for a cached BO; flags 2 and 4 (no CPU
+  writes, no CPU reads) skip that work. RISC OS has no pinning, so, as
+  V3DRender 0.23 and 0.60: Service_PagesUnsafe(64) holds jobs and waits
+  for the GPU's when an import's page is in the list, and
+  Service_PagesSafe(64) moves the MMU's entries; a close waits up to
+  2 s for the GPU's last use.
+- RISC3D flags now &1E9. *EtnaRender: "Memory kept", "Imports",
+  "Waits". Stats appended (13 words). The ticker runs every 5 cs while
+  the GPU is set up (it was once a second, only while counting). The
+  interrupt now makes OS_SetCallBack, which its veneer allows.
+- Kit 14: `Extras` (EtnaCheck extras, or extras-sleep): a wait's UpCall,
+  64 buffers made twice (the second from kept pages), RESERVE NOW,
+  fences read in user mode, an import cleared by the GPU. The kit's
+  requests are asked again after EINTR, as libdrm's.
+- Host tests: the pool, RESERVE, sleeping waits (claimed, EINTR,
+  nested, deadlines, close), fences, imports (refusals, the GPU writing
+  through, a page moved under a held job, the close that waits). The
+  emulator: settings, reserve, a claimed UpCall, claiming ahead from the
+  callback, fences, USERPTR and the page-move services.
+
 ## 0.14 (14 December 2026) - presents that don't wait; split frames straight to the screen
 
 riscos-mesa (`2026-12-14-mesa-etnarender-lock-present-asks.md`): ReelEGL's

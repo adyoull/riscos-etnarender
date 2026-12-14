@@ -12,6 +12,8 @@
 #define SIM_BAD_PA 0x4E200000u
 #define SIM_SCREEN_PA 0x30000000u	/* (0.06) the screen memory */
 #define SIM_SCREEN_BYTES 0x400000u	/* 4 MB */
+#define SIM_USER_PA 0x38000000u		/* (0.15) a program's memory, for imports */
+#define SIM_USER_BYTES 0x100000u	/* 1 MB */
 
 struct simgpu
 {
@@ -57,6 +59,15 @@ struct simgpu
   int rs_pixels;
   int rs_tiled_reads;			/* of which from a tiled source */
   int run_on_wait_only;			/* the GPU runs only in plat_wait, not when interrupts come back on */
+  /* (0.15) OS_UpCall 6 */
+  int sleep_claim;			/* plat_sleep says it was claimed */
+  int sleep_runs;			/* ... and the GPU runs in it */
+  int sleeps, wakes;
+  int no_pub;				/* plat_pub_area fails */
+  int udelay_runs;			/* (0.15) the GPU runs in plat_udelay */
+  uint8_t *user_mem;			/* (0.15) the program's memory (SIM_USER_BYTES), or 0 */
+  uint32_t user_pa[SIM_USER_BYTES / ETNA_PAGE];	/* a page's physical address if moved (0: SIM_USER_PA + offset) */
+  uint32_t pub_bytes;
   /* (0.07) the performance counters: free running, a domain's profile
      configuration field choosing which one its read register shows.
      Each job (its event) adds sim_pctr_step (read register, field,

@@ -193,6 +193,18 @@ loading); that works on the GC2000.
     cs with the request waiting. What isn't measured: the interrupt's
     time with interrupts off (at most 65,536 pixels of blocks; a
     1280 x 720 window's edges are about 5,000).
+21b. **(0.15) V3DRender's lessons, on the i.MX6.** Tested on the
+    build machine and in the emulator; for the ARMX6 (kit 14's Extras):
+    - OS_UpCall 6 from a GPU wait: made, and claimed in a TaskWindow
+      (extras-sleep), as on the Pi.
+    - Buffers made a second time from kept pages; RESERVE NOW's speed.
+    - The fences' area read from user mode.
+    - An import of the program's own memory (its application slot)
+      written by the GPU. Not tested by the kit: RISC OS moving an
+      import's page (Service_PagesUnsafe/Safe), which happens when a
+      dynamic area claims specific pages, as the driver's own claims
+      do. The handling is V3DRender's, which met it with the web
+      browser on the Pi.
 22. **A mode change while a present is on the GPU.** The present
     finishes its last job before mapping a moved screen, but a mode
     change itself doesn't wait for it: a job queued just before could

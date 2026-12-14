@@ -8,6 +8,7 @@
 #include <string.h>
 #include <kernel.h>
 #include <swis.h>
+#include <stdlib.h>
 #include "etnacheck.h"
 
 #define EtnaRender_Info  0xC3D80
@@ -125,4 +126,19 @@ sys_platform (unsigned *class_number)
   if (_swix (OS_ReadSysInfo, _INR (0, 1) | _OUT (0), 9, 7, &name) || !name)
     return "";
   return name;
+}
+
+/* (kit 14) */
+const char *
+sys_command (const char *command)
+{
+  _kernel_oserror *e = _swix (OS_CLI, _IN (0), command);
+  return e ? e->errmess : 0;
+}
+
+void *
+sys_user_memory (uint32_t bytes)
+{
+  uint8_t *p = malloc (bytes + 4096);
+  return p ? (void *) (((uintptr_t) p + 4095) & ~(uintptr_t) 4095) : 0;
 }

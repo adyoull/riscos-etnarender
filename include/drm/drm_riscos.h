@@ -46,6 +46,57 @@ struct drm_riscos_present
 /* the same with out_sync written back (EtnaRender) */
 #define DRM_IOCTL_RISCOS_PRESENT_FENCE	_IOC (_IOC_READ | _IOC_WRITE, DRM_RISCOS_IOCTL_BASE, 0x04, sizeof (struct drm_riscos_present))
 
+/* (EtnaRender 0.15) V3DRender's DRM_IOCTL_RISCOS_RESERVE (its 0.49), the
+   same number and structure: the program says how much buffer memory it
+   expects to make (bytes, in all), so the pages can be claimed from RISC
+   OS before it asks for them. Replaces the file's last statement; 0
+   withdraws it; it ends when the file is closed. NOW claims them before
+   returning; KEEP_ONLY keeps freed pages for the program up to bytes,
+   claiming nothing ahead. ready_kb (out): the KB claimed ahead now. */
+struct drm_riscos_reserve
+{
+  __u64 bytes;
+  __u32 flags;
+  __u32 ready_kb;
+};
+#define DRM_RISCOS_RESERVE_NOW 1u
+#define DRM_RISCOS_RESERVE_KEEP_ONLY 2u
+#define DRM_IOCTL_RISCOS_RESERVE \
+  _IOC (_IOC_READ | _IOC_WRITE, DRM_RISCOS_IOCTL_BASE, 0x05, sizeof (struct drm_riscos_reserve))
+
+/* (EtnaRender 0.15) V3DRender's DRM_IOCTL_RISCOS_FENCES (its 0.59), the
+   same number and structure: the file's fences published in memory
+   every task can read (a dynamic area, read-only to user mode), so a
+   program, or a thread on another core, can see a job is done without
+   a SWI. The area's address doesn't change while EtnaRender is loaded.
+   EtnaRender's (etnaviv has one queue and no sync objects):
+   - done (u32 at base + done_offset): the last job finished (an etnaviv
+     fence). A fence is done if (int32_t) (done - fence) >= 0.
+   - no syncobj entries (syncobj_count 0).
+   - BO entries (base + bo_offset, bo_count of them, bo_stride 8 bytes,
+     by handle - 1, so handle 1 is the first): u32 last_seq, the last job
+     to use the BO, and u32 last_write_seq, the last to write it (0:
+     none). Idle (GEM_WAIT) when last_seq is 0 or done; ready to read
+     when last_write_seq is. Zeroed when the handle is closed. Written as
+     each job is submitted, before SUBMIT returns.
+   Read the entry, then (after a DMB) done. A cached BO (ETNA_BO_CACHED)
+   still needs its GEM_CPU_PREP before the CPU reads it: that is where
+   its caches are made right. */
+struct drm_riscos_fences
+{
+  __u64 base;
+  __u32 done_offset;
+  __u32 syncobj_offset;
+  __u32 syncobj_count;
+  __u32 bo_offset;
+  __u32 bo_count;
+  __u32 bo_stride;
+  __u32 version;			/* 1 */
+  __u32 pad;
+};
+#define DRM_IOCTL_RISCOS_FENCES \
+  _IOC (_IOC_READ | _IOC_WRITE, DRM_RISCOS_IOCTL_BASE, 0x06, sizeof (struct drm_riscos_fences))
+
 /* DRM formats (drm_fourcc.h's) */
 #define DRM_FORMAT_XRGB8888 0x34325258u	/* bytes B, G, R, X */
 #define DRM_FORMAT_ARGB8888 0x34325241u	/* bytes B, G, R, A */

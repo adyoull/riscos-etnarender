@@ -23,7 +23,12 @@
    engine), out of step (the CPU's edges), from a tiled source, and 200
    presents timed. The Wimp is asked to redraw the area at the end.
 
-   Usage: EtnaCheck [hang | present | speed | split | platform] [-o file]   (appended to)
+   Usage: EtnaCheck [hang | present | speed | split | extras | extras-sleep | platform] [-o file]
+   (appended to)
+   With "extras" (kit 14, EtnaRender 0.15): a wait that makes OS_UpCall 6,
+   memory kept between buffers, RESERVE, published fences, and an import
+   of the program's own memory. "extras-sleep" the same with *EtnaRender
+   sleep on (a claimed UpCall then ends the wait with EINTR, asked again).
    With "split" (kit 13): how the GC2000 lays out a split (two-pipe) tiled
    surface: one the RS wrote, read back by the CPU, and parts of it read
    by the RS, as EtnaRender 0.13 does to present one.
@@ -57,12 +62,16 @@ enum { ST_JOBS, ST_IRQS, ST_IRQS_EMPTY, ST_EVENTS, ST_TIMEOUTS, ST_RESETS, ST_RE
        ST_PRESENT_GPU_RECTS, ST_PRESENT_CPU_PIXELS, ST_PRESENT_RESOLVES, ST_PRESENT_WAITS,
        ST_SCREEN_MAPS,
        ST_PRESENT_DIRECT = 73 /* 0.12 */,
-       ST_PRESENT_DEFERRED = 74 /* 0.13 on */, ST_PRESENT_DROPPED, ST_PRESENT_SPLIT };
+       ST_PRESENT_DEFERRED = 74 /* 0.13 on */, ST_PRESENT_DROPPED, ST_PRESENT_SPLIT,
+       ST_SLEEPS_ASKED = 77 /* 0.15 on */, ST_SLEEPS_CLAIMED, ST_NESTED_EINTR, ST_BO_FROM_POOL,
+       ST_PAGES_CLAIMED, ST_PAGES_RELEASED, ST_PAGES_AHEAD, ST_AHEAD_FAILS, ST_RESERVES,
+       ST_IMPORTS, ST_PAGE_MOVES, ST_PAGES_MOVED, ST_IMPORT_WAITS };
 
 static FILE *out;
 static int file, passed, failed;
 static const uint32_t *stats;
 static unsigned pixel_pipes, driver_version;
+static unsigned eintr;			/* (kit 14) requests asked again after EINTR */
 
 static void
 say (const char *fmt, ...)
@@ -96,7 +105,11 @@ static int
 io (uint32_t request, void *arg)
 {
   const char *err = 0;
-  int r = sys_ioctl (file, request, arg, &err);
+  int r;
+  /* (kit 14) asked again after EINTR, as libdrm does (EtnaRender 0.15:
+     a wait whose OS_UpCall 6 was claimed, with sleep on) */
+  while ((r = sys_ioctl (file, request, arg, &err)) == -4 && !err)
+    eintr++;
   if (err)
     {
       say ("  the SWI failed: %s\n", err);
@@ -1017,6 +1030,110 @@ split_test (void)
   split_surface ();
 }
 
+/* ---- (kit 14) "extras": EtnaRender 0.15's, from V3DRender ---- */
+
+static void
+extras_test (int sleep)
+{
+  say ("X EtnaRender 0.15's waits, memory, fences and imports%s\n",
+       sleep ? " (sleep on)" : "");
+  if (!result (driver_version >= 15, "EtnaRender 0.15 or later"))
+    return;
+  if (sleep)
+    result (!sys_command ("EtnaRender sleep on"), "*EtnaRender sleep on");
+
+  say ("X1 A wait that lets other tasks run (OS_UpCall 6)\n");
+  uint32_t *cpu = 0, h = new_bo (1920 * 1088 * 4, &cpu), fence = 0;
+  unsigned asked = stats[ST_SLEEPS_ASKED], claimed = stats[ST_SLEEPS_CLAIMED], e0 = eintr;
+  int ok = 1;
+  for (int i = 0; i < 10 && ok; i++)
+    ok = clear (h, 0, 1920, 1088, 0xff102030 + (unsigned) i, &fence) == 0;
+  int r = ok ? wait_fence (fence, 500) : -1;
+  say ("  UpCalls made %u, claimed %u (by a TaskWindow, say), asked again after EINTR %u\n",
+       stats[ST_SLEEPS_ASKED] - asked, stats[ST_SLEEPS_CLAIMED] - claimed, eintr - e0);
+  result (r == 0 && check_pixels (cpu, 1920 * 1088, 0xff102039, "the last clear"), "the clears finished, right");
+  result (stats[ST_SLEEPS_ASKED] > asked, "the wait made OS_UpCall 6");
+  close_bo (h);
+
+  say ("X2 Memory kept: 64 buffers of 256 KB made and freed, twice\n");
+  unsigned pool0 = stats[ST_BO_FROM_POOL], claim0 = stats[ST_PAGES_CLAIMED];
+  unsigned t[2];
+  uint32_t hs[64];
+  for (int pass = 0; pass < 2; pass++)
+    {
+      unsigned t0 = now_cs ();
+      uint32_t *dummy;
+      for (int i = 0; i < 64; i++)
+	hs[i] = new_bo (256 * 1024, &dummy);
+      t[pass] = now_cs () - t0;
+      for (int i = 0; i < 64; i++)
+	close_bo (hs[i]);
+      if (!pass)
+	say ("  first: %u cs, %u pages claimed\n", t[0], stats[ST_PAGES_CLAIMED] - claim0);
+    }
+  say ("  again: %u cs, %u buffers from kept pages\n", t[1], stats[ST_BO_FROM_POOL] - pool0);
+  result (stats[ST_BO_FROM_POOL] - pool0 >= 60, "the second time from kept pages");
+
+  say ("X3 RESERVE ('R' 5): 16 MB claimed now\n");
+  struct drm_riscos_reserve rs = { 16u << 20, DRM_RISCOS_RESERVE_NOW, 0 };
+  unsigned t0 = now_cs ();
+  r = io (DRM_IOCTL_RISCOS_RESERVE, &rs);
+  say ("  %u cs, %u KB ready (answered %d)\n", now_cs () - t0, (unsigned) rs.ready_kb, r);
+  result (r == 0 && rs.ready_kb >= 16384, "16 MB ready");
+  rs.bytes = 0, rs.flags = 0;
+  result (io (DRM_IOCTL_RISCOS_RESERVE, &rs) == 0, "withdrawn");
+
+  say ("X4 Published fences ('R' 6)\n");
+  struct drm_riscos_fences fs;
+  memset (&fs, 0, sizeof fs);
+  r = io (DRM_IOCTL_RISCOS_FENCES, &fs);
+  if (result (r == 0 && fs.base && fs.version == 1 && fs.bo_stride == 8, "the area's place"))
+    {
+      const volatile uint32_t *done = (const volatile uint32_t *) (uintptr_t) (fs.base + fs.done_offset);
+      h = new_bo (64 * 1024, &cpu);
+      const volatile uint32_t *e = (const volatile uint32_t *) (uintptr_t) (fs.base + fs.bo_offset + (h - 1) * 8);
+      r = clear (h, 0, 64, 256, 0x55aa55aa, &fence);
+      uint32_t seen = e[0], wseen = e[1];
+      say ("  the job's fence %u; its BO's entry %u, %u; done %u before the wait\n", (unsigned) fence,
+	   (unsigned) seen, (unsigned) wseen, (unsigned) *done);
+      result (r == 0 && seen == fence && wseen == fence, "the BO's entry, before SUBMIT returned");
+      result (wait_fence (fence, 300) == 0 && (int32_t) (*done - fence) >= 0, "done, read in user mode");
+      close_bo (h);
+      result (e[0] == 0 && e[1] == 0, "the entry zeroed at the close");
+    }
+
+  say ("X5 An import (GEM_USERPTR): the program's own memory, cleared by the GPU\n");
+  uint32_t *mem = sys_user_memory (64 * 1024);
+  if (result (mem != 0, "64 KB of the program's memory"))
+    {
+      for (int i = 0; i < 16384; i++)
+	mem[i] = 0x77777777;
+      struct drm_etnaviv_gem_userptr up = { (uintptr_t) mem, 64 * 1024, ETNA_USERPTR_READ | ETNA_USERPTR_WRITE, 0 };
+      r = io (IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up);
+      say ("  answered %d, handle %u\n", r, (unsigned) up.handle);
+      if (result (r == 0 && up.handle, "taken"))
+	{
+	  struct drm_etnaviv_gem_info gi = { up.handle, 0, 0 };
+	  result (io (IOC (RW, DRM_ETNAVIV_GEM_INFO, gi), &gi) == 0 && gi.offset == (uintptr_t) mem,
+		  "GEM_INFO gives the program's own address");
+	  r = clear (up.handle, 0, 64, 128, 0x13579bdf, &fence);
+	  r = r ? r : wait_fence (fence, 300);
+	  struct drm_etnaviv_gem_cpu_prep cp = { up.handle, ETNA_PREP_READ, in_cs (100) };
+	  io (IOC (_IOC_WRITE, DRM_ETNAVIV_GEM_CPU_PREP, cp), &cp);
+	  int px = check_pixels (mem, 64 * 128, 0x13579bdf, "the cleared half");
+	  int rest = check_pixels (mem + 64 * 128, 64 * 128, 0x77777777, "the other half");
+	  result (r == 0 && px && rest, "the GPU wrote the program's memory, and only where asked");
+	  struct drm_etnaviv_gem_cpu_fini cf = { up.handle, 0 };
+	  io (IOC (_IOC_WRITE, DRM_ETNAVIV_GEM_CPU_FINI, cf), &cf);
+	  close_bo (up.handle);
+	}
+    }
+  if (sleep)
+    sys_command ("EtnaRender sleep off");
+  say ("  imports %u, pages RISC OS moved under them %u\n", stats[ST_IMPORTS], stats[ST_PAGES_MOVED]);
+  counters ("at the end");
+}
+
 static uint32_t __attribute__ ((noinline))
 read_words (const volatile uint32_t *p, uint32_t n)
 {
@@ -1163,7 +1280,7 @@ speed_test (void)
 int
 main (int argc, char **argv)
 {
-  int hang = 0, platform = 0, presents = 0, speeds = 0, splits = 0;
+  int hang = 0, platform = 0, presents = 0, speeds = 0, splits = 0, extras = 0;
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
       hang = 1;
@@ -1173,6 +1290,10 @@ main (int argc, char **argv)
       speeds = 1;
     else if (!strcmp (argv[i], "split"))
       splits = 1;
+    else if (!strcmp (argv[i], "extras"))
+      extras = 1;
+    else if (!strcmp (argv[i], "extras-sleep"))
+      extras = 2;
     else if (!strcmp (argv[i], "platform"))
       platform = 1;
     else if (!strcmp (argv[i], "-o") && i + 1 < argc)
@@ -1189,7 +1310,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 13)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 14)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
@@ -1269,6 +1390,11 @@ main (int argc, char **argv)
   if (splits)
     {
       split_test ();
+      goto done;
+    }
+  if (extras)
+    {
+      extras_test (extras == 2);
       goto done;
     }
 
@@ -1369,7 +1495,7 @@ done:
     sys_close (file);
   say ("\n");
   sys_status ();
-  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : presents ? " present" : speeds ? " speed" : splits ? " split" : "",
+  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : presents ? " present" : speeds ? " speed" : splits ? " split" : extras ? " extras" : "",
        passed, failed);
   if (out)
     fclose (out);

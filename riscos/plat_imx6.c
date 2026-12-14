@@ -536,6 +536,12 @@ pa_of (const void *va)
   return r.r[0];
 }
 
+uint32_t
+plat_virt_pa (uintptr_t va)
+{
+  return pa_of ((const void *) va);
+}
+
 int
 plat_pages_claim (struct etna_dev *gpu, uint32_t first, uint32_t n, int cached)
 {
@@ -922,6 +928,80 @@ plat_wait (void)
     __asm__ volatile ("dsb sy\n\twfi" ::: "memory");
   if (s & 0x80)
     __asm__ volatile ("cpsid i" ::: "memory");
+}
+
+/* (0.15) UpCall_Sleep, r1 the poll word; r2 "V3DR" (&52443356), the
+   mark V3DRender made for a RISC3D driver's GPU wait (MWC serves
+   forwarded SWIs inside it; UnixLib claims only these for its threads);
+   r3 1 if a claim ends the request with EINTR (sleep on), 0 if the wait
+   just carries on. Claimed: r0 = 0. */
+#define OS_UpCall	0x33
+#define OS_SetCallBack	0x1B
+int
+plat_sleep (volatile uint32_t *word, int ends)
+{
+  regs r = {{ 6, (unsigned) word, 0x52443356u, (unsigned) ends }};
+  if (swix_regs (OS_UpCall, &r))
+    return 0;
+  return r.r[0] == 0;
+}
+
+/* (0.15) the published fences' area: an ordinary dynamic area, not
+   draggable, user mode may only read it (access 1), up to a header page
+   and a table for every file */
+static int pub_area;
+static uint8_t *pub_base;
+static uint32_t pub_size;
+#define PUB_MAX (ETNA_PUB_HEADER + ETNA_MAX_FILES * ETNA_PUB_FILE)
+
+void *
+plat_pub_area (uint32_t bytes)
+{
+  bytes = (bytes + 4095) & ~4095u;
+  if (bytes > PUB_MAX)
+    return 0;
+  if (!pub_area)
+    {
+      regs r = {{ 0, (unsigned) -1, bytes, (unsigned) -1, DA_FLAG_NOT_DRAGGABLE | 1,
+		  PUB_MAX, 0, 0, (unsigned) "EtnaRender fences" }};
+      if (swix_regs (OS_DynamicArea, &r))
+	return 0;
+      pub_area = (int) r.r[1];
+      pub_base = (uint8_t *) r.r[3];
+      pub_size = bytes;
+      memset (pub_base, 0, bytes);
+      return pub_base;
+    }
+  if (bytes > pub_size)
+    {
+      regs r = {{ (unsigned) pub_area, bytes - pub_size }};
+      if (swix_regs (0x2A, &r))		/* OS_ChangeDynamicArea */
+	return 0;
+      memset (pub_base + pub_size, 0, bytes - pub_size);
+      pub_size = bytes;
+    }
+  return pub_base;
+}
+
+void
+imx6_pub_free (void)
+{
+  if (!pub_area)
+    return;
+  regs r = {{ 1, (unsigned) pub_area }};
+  swix_regs (OS_DynamicArea, &r);
+  pub_area = 0;
+  pub_base = 0;
+  pub_size = 0;
+}
+
+/* (from the interrupt and the ticker too: both run in SVC mode with
+   SVC's r14 kept) */
+void
+plat_wake (void)
+{
+  regs r = {{ 0 }};
+  swix_regs (OS_SetCallBack, &r);
 }
 
 void *

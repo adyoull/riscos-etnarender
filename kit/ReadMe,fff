@@ -1,4 +1,4 @@
-EtnaRender test kit 13 (EtnaRender 0.14, 14 December 2026)
+EtnaRender test kit 14 (EtnaRender 0.15, 14 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -105,6 +105,15 @@ How the processor lays out a "split" picture (shared between its two
 pixel pipes, as Mesa draws them here): one it wrote is read back by
 the ARM and every pixel's place checked, then parts of it are read
 back by the processor from the places EtnaRender 0.13 uses.
+
+What Extras tests (kit 14)
+--------------------------
+What EtnaRender 0.15 took from the Raspberry Pi's driver: a wait for
+the processor that lets other programs run (in a task window, say);
+buffer memory kept between buffers, so the second lot is quicker; a
+program saying ahead how much memory it will want; fences a program can
+read without asking the driver; and the program's own memory used by
+the processor directly (an import).
 
 What Speed tests (kit 9)
 ------------------------

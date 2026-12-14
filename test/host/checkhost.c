@@ -39,7 +39,13 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
   sim_dev (gpu);
   if (etna_init (gpu))
     return "the core didn't start";
-  *version = getenv ("SIM_OLDMODULE") ? 4 : 14;	/* (kit 13: P4's split cases and P5c need 0.13 on) */
+  /* (kit 14) memory kept as the module's settings have it (on the
+     model's 32 MB area: 8 MB, and peaks up to a quarter); SIM_WAITS: the
+     GPU runs only while waited for, so waits wait */
+  gpu->pool_max = 2048;
+  gpu->keep_cap = gpu->area_pages / 4;
+  sim.run_on_wait_only = getenv ("SIM_WAITS") != 0;
+  *version = getenv ("SIM_OLDMODULE") ? 4 : 15;	/* (kit 13: P4's split cases and P5c need 0.13 on) */
   *model = gpu->identity.model;
   *revision = gpu->identity.revision;
   *hz = gpu->base_rate_core;
@@ -126,4 +132,26 @@ sys_platform (unsigned *class_number)
 {
   *class_number = 0;
   return "the build machine";
+}
+
+/* (kit 14) *EtnaRender sleep on|off and memory, as the module takes them */
+const char *
+sys_command (const char *command)
+{
+  if (!strcmp (command, "EtnaRender sleep on"))
+    gpu->sleep_on = 1;
+  else if (!strcmp (command, "EtnaRender sleep off"))
+    gpu->sleep_on = 0;
+  return 0;
+}
+
+/* the program's memory the model's GPU can reach (sim.user_mem) */
+void *
+sys_user_memory (uint32_t bytes)
+{
+  if (bytes > SIM_USER_BYTES)
+    return 0;
+  if (!sim.user_mem)
+    sim.user_mem = aligned_alloc (4096, SIM_USER_BYTES);
+  return sim.user_mem;
 }

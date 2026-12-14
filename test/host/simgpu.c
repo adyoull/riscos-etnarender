@@ -110,6 +110,19 @@ phys (uint32_t pa)
     return (uint8_t *) sim.cmd + (pa - SIM_CMD_PA);
   if (pa >= SIM_SCREEN_PA && pa < SIM_SCREEN_PA + SIM_SCREEN_BYTES && sim.screen_mem)
     return sim.screen_mem + (pa - SIM_SCREEN_PA);
+  /* (0.15) the program's memory, by its pages' physical addresses
+     (a moved page's new one is past the run: SIM_USER_PA + 1 MB on) */
+  if (pa >= SIM_USER_PA && pa < SIM_USER_PA + 2 * SIM_USER_BYTES && sim.user_mem)
+    {
+      uint32_t off = pa - SIM_USER_PA;
+      if (off >= SIM_USER_BYTES)		/* a moved page: where user_pa says */
+	for (uint32_t p = 0; p < SIM_USER_BYTES / ETNA_PAGE; p++)
+	  if (sim.user_pa[p] && (sim.user_pa[p] & ~(ETNA_PAGE - 1)) == (pa & ~(ETNA_PAGE - 1)))
+	    return sim.user_mem + p * ETNA_PAGE + pa % ETNA_PAGE;
+      if (off < SIM_USER_BYTES && !sim.user_pa[off / ETNA_PAGE])
+	return sim.user_mem + off;
+      return 0;				/* (an old page: no longer the program's) */
+    }
   return 0;
 }
 
@@ -679,6 +692,56 @@ etna_wr (struct etna_dev *gpu, uint32_t reg, uint32_t val)
 
 void plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes);
 
+/* (0.15) OS_UpCall 6: sim.sleep_claim says whether it is claimed; a
+   claim may run the GPU (sim.sleep_runs: as if other threads ran while
+   the job finished) */
+int
+plat_sleep (volatile uint32_t *word, int ends)
+{
+  (void) ends;
+  sim.sleeps++;
+  if (!sim.sleep_claim)
+    return 0;
+  if (sim.sleep_runs && sim_gpu_dev)
+    {
+      sim.now_cs++;
+      sim_poll (sim_gpu_dev);
+    }
+  (void) word;
+  return 1;
+}
+
+void
+plat_wake (void)
+{
+  sim.wakes++;
+}
+
+/* (0.15) a program's memory, for imports: sim.user_mem (SIM_USER_BYTES)
+   at physical SIM_USER_PA, each page at its own physical page unless
+   sim.user_pa[] says another (a page RISC OS moved) */
+uint32_t
+plat_virt_pa (uintptr_t va)
+{
+  if (!sim.user_mem || va < (uintptr_t) sim.user_mem || va >= (uintptr_t) sim.user_mem + SIM_USER_BYTES)
+    return 0;
+  uint32_t page = (uint32_t) ((va - (uintptr_t) sim.user_mem) / ETNA_PAGE);
+  return sim.user_pa[page] ? sim.user_pa[page] : SIM_USER_PA + page * ETNA_PAGE;
+}
+
+/* (0.15) the published fences' area: plain memory, up to the most */
+void *
+plat_pub_area (uint32_t bytes)
+{
+  static uint8_t *area;
+  if (sim.no_pub || bytes > ETNA_PUB_HEADER + ETNA_MAX_FILES * ETNA_PUB_FILE)
+    return 0;
+  if (!area)
+    area = calloc (1, ETNA_PUB_HEADER + ETNA_MAX_FILES * ETNA_PUB_FILE);
+  sim.pub_bytes = bytes > sim.pub_bytes ? bytes : sim.pub_bytes;
+  return area;
+}
+
 /* (0.13) as in the interrupt: the same checks */
 void
 plat_cache_clean_inval_irq (struct etna_dev *gpu, const void *p, uint32_t bytes)
@@ -698,6 +761,14 @@ plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)
 {
   (void) gpu;
   sim.cache_ops++;
+  /* (0.15) an import: the program's memory, whole pages */
+  if (sim.user_mem && (const uint8_t *) p >= sim.user_mem && (const uint8_t *) p < sim.user_mem + SIM_USER_BYTES)
+    {
+      uintptr_t u = (uintptr_t) ((const uint8_t *) p - sim.user_mem);
+      if (u % 4096 || bytes % 4096 || u + bytes > SIM_USER_BYTES)
+	bad ("a cache clean not over whole pages of the program's memory", (uint32_t) u);
+      return;
+    }
   uintptr_t off = (uintptr_t) ((const uint8_t *) p - sim.area);
   if (off % 4096 || bytes % 4096 || off / 4096 + bytes / 4096 > SIM_AREA_PAGES)
     bad ("a cache clean not over whole pages of the area", (uint32_t) off);
@@ -751,6 +822,8 @@ void
 plat_udelay (uint32_t us)
 {
   sim.delays += (int) us;
+  if (sim.udelay_runs && sim_gpu_dev)	/* (0.15) the GPU carries on meanwhile */
+    sim_poll (sim_gpu_dev);
 }
 
 uint32_t

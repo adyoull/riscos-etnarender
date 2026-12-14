@@ -34,4 +34,10 @@ const char *sys_screen (uint8_t **base, uint32_t *stride, uint32_t *width, uint3
    from the top left): 0, or an error message (no desktop, say) */
 const char *sys_redraw (uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 
+/* (kit 14) a * command (OS_CLI): 0, or an error message */
+const char *sys_command (const char *command);
+/* (kit 14) bytes of the program's own memory, page-aligned, for an
+   import (0 if there's none to have) */
+void *sys_user_memory (uint32_t bytes);
+
 #endif

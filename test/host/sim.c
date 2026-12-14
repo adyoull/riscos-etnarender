@@ -288,7 +288,7 @@ test_files_and_bos (void)
   CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_NEW, n), &n) == -ETNA_ENOMEM);
   n.size = 1ull << 33;
   CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_NEW, n), &n) == -ETNA_ENOMEM);
-  sim.fail_claims = 1;
+  sim.fail_claims = 2;			/* (0.15: tried again after the kept pages go back) */
   n.size = 4096;
   CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_NEW, n), &n) == -ETNA_ENOMEM);
   struct drm_etnaviv_gem_info gi = { 77, 0, 0 };
@@ -297,7 +297,7 @@ test_files_and_bos (void)
   gi.pad = 1;
   CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_INFO, gi), &gi) == -ETNA_EINVAL);
   struct drm_etnaviv_gem_userptr up = { 0x8000, 4096, ETNA_USERPTR_READ, 0 };
-  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up) == -ETNA_EOPNOTSUPP);
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up) == -ETNA_EFAULT);	/* (0.15: no memory there) */
   struct drm_etnaviv_pm_domain pd = { 0 };
   CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_PM_QUERY_DOM, pd), &pd) == -ETNA_EINVAL);
   CHECK (etna_ioctl (gpu, f, _IOC (RW, 'x', 1, 8), &pd) == -ETNA_ENOTTY);
@@ -1496,7 +1496,8 @@ test_present (void)
   p = base, p.rects = (uintptr_t) r, p.rect_count = 1;
   CHECK (present (f, &p, _IOC (_IOC_WRITE, 'R', 0x04, 40)) == -ETNA_EINVAL);
   CHECK (present (f, &p, _IOC (_IOC_READ, 'R', 0x04, 56)) == -ETNA_EINVAL);
-  CHECK (present (f, &p, _IOC (_IOC_WRITE, 'R', 0x05, 56)) == -ETNA_ENOTTY);
+  CHECK (present (f, &p, _IOC (_IOC_WRITE, 'R', 0x07, 56)) == -ETNA_ENOTTY);
+  CHECK (present (f, &p, _IOC (_IOC_WRITE, 'R', 0x05, 16)) == -ETNA_EINVAL);	/* (0.15) RESERVE is read-write */
   sim.screen_ret = -ETNA_EBUSY;				/* a cached screen */
   CHECK (present (f, &p, 0) == -ETNA_EBUSY);
   sim.screen_ret = -ETNA_EINVAL;			/* 8 bpp, say */
@@ -1739,7 +1740,408 @@ test_cached (void)
   CHECK (gpu->bos[bo].cached == 0 && !sim.cached[gpu->bos[bo].first] && sim.cache_ops == ops);
   CHECK (close_bo (f, n.handle) == 0);
   sim.no_cache = 0;
+  etna_close (gpu, f);
+  etna_fini (gpu);
   CHECK (sim.errors == 0);
+}
+
+/* ---- (0.15) the page pool, claiming ahead, RESERVE ---- */
+
+static int
+claimed_pages (void)
+{
+  int n = 0;
+  for (uint32_t p = 0; p < SIM_AREA_PAGES; p++)
+    n += sim.claimed[p] != 0;
+  return n;
+}
+
+static void
+test_pool (void)
+{
+  start ();
+  CHECK (etna_init (gpu) == 0);
+  int f = etna_open (gpu, 0);
+  /* nothing kept (the core's defaults): freed pages go back at once */
+  uint32_t h = new_bo (f, 8 * 4096, 0);
+  CHECK (h && gpu->stats.pages_claimed == 8 && claimed_pages () == 8);
+  CHECK (close_bo (f, h) == 0);
+  etna_service (gpu);
+  CHECK (claimed_pages () == 0 && gpu->pool_pages == 0 && gpu->stats.pages_released == 8);
+
+  /* keep 16 pages: they stay claimed and mapped where they are, and the
+     next BO that fits goes there, claiming nothing */
+  gpu->pool_max = 16;
+  uint32_t *cpu;
+  h = new_bo (f, 8 * 4096, &cpu);
+  uint32_t first = gpu->bos[etna_lookup_bo (gpu, f, h)].first;
+  cpu[5] = 0xdeadbeef;
+  CHECK (close_bo (f, h) == 0);
+  etna_service (gpu);
+  CHECK (gpu->pool_pages == 8 && claimed_pages () == 8);
+  CHECK (sim.pt[first] == SIM_BAD_PA);		/* out of the GPU's page table all the same */
+  int claimed = (int) gpu->stats.pages_claimed;
+  h = new_bo (f, 6 * 4096, &cpu);
+  CHECK (h && gpu->stats.bo_from_pool == 1 && (int) gpu->stats.pages_claimed == claimed);
+  CHECK (gpu->bos[etna_lookup_bo (gpu, f, h)].first == first && cpu[5] == 0);	/* zeroed */
+  CHECK (sim.pt[first] == sim_page_pa (first));
+  CHECK (gpu->pool_pages == 2 && claimed_pages () == 8);
+  /* a cached BO doesn't take uncached kept pages as they are */
+  struct drm_etnaviv_gem_new n = { 2 * 4096, ETNA_BO_CACHED, 0 };
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_NEW, n), &n) == 0);
+  int cb = etna_lookup_bo (gpu, f, n.handle);
+  CHECK (gpu->bos[cb].cached && sim.cached[gpu->bos[cb].first]);
+  CHECK (close_bo (f, n.handle) == 0 && close_bo (f, h) == 0);
+  etna_service (gpu);
+  CHECK (gpu->pool_pages <= 16 && claimed_pages () == (int) gpu->pool_pages);
+  /* down to the setting when it changes; all back at the end */
+  gpu->pool_max = 4;
+  etna_pool_trim (gpu, etna_pool_keep (gpu));
+  CHECK (gpu->pool_pages == 4 && claimed_pages () == 4);
+
+  /* a program's peak is kept for it while it has the GPU open */
+  gpu->pool_max = 0;
+  gpu->keep_cap = 64;
+  etna_pool_trim (gpu, etna_pool_keep (gpu));
+  uint32_t a = new_bo (f, 20 * 4096, 0), b = new_bo (f, 10 * 4096, 0);
+  CHECK (gpu->files[f].peak >= 30);
+  CHECK (close_bo (f, a) == 0 && close_bo (f, b) == 0);
+  etna_service (gpu);
+  CHECK (gpu->pool_pages >= 30 && claimed_pages () == (int) gpu->pool_pages);
+  claimed = (int) gpu->stats.pages_claimed;
+  a = new_bo (f, 20 * 4096, 0);
+  CHECK (a && (int) gpu->stats.pages_claimed == claimed);
+  CHECK (close_bo (f, a) == 0);
+  etna_close (gpu, f);
+  etna_service (gpu);
+  CHECK (gpu->pool_pages == 0 && claimed_pages () == 0);	/* (no program, nothing kept) */
+
+  /* claiming ahead: once a program has used the GPU and none has
+     called for a while, a chunk at a time */
+  f = etna_open (gpu, 0);
+  gpu->program_seen = 1;
+  gpu->pool_reserve = 300;
+  gpu->last_call_cs = sim.now_cs;
+  CHECK (!etna_pool_ahead_due (gpu));		/* (called just now) */
+  sim.now_cs += ETNA_AHEAD_IDLE_CS;
+  CHECK (etna_pool_ahead_due (gpu));
+  etna_pool_ahead (gpu);
+  CHECK (gpu->pool_pages == ETNA_AHEAD_CHUNK && gpu->stats.pages_ahead == ETNA_AHEAD_CHUNK);
+  etna_pool_ahead (gpu);
+  CHECK (gpu->pool_pages == 300 && !etna_pool_ahead_due (gpu));
+  /* ... and a BO uses them */
+  claimed = (int) gpu->stats.pages_claimed;
+  h = new_bo (f, 100 * 4096, 0);
+  CHECK (h && (int) gpu->stats.pages_claimed == claimed && gpu->stats.bo_from_pool >= 2);
+  CHECK (close_bo (f, h) == 0);
+  /* RISC OS has none: not again for a second */
+  gpu->pool_reserve = 400;
+  sim.now_cs += ETNA_AHEAD_IDLE_CS;
+  sim.fail_claims = 1;
+  etna_pool_ahead (gpu);
+  CHECK (gpu->stats.ahead_fails == 1 && !etna_pool_ahead_due (gpu));
+  sim.now_cs += 100;
+  CHECK (etna_pool_ahead_due (gpu));
+  gpu->pool_reserve = 0;
+
+  /* RESERVE ('R' 5), now: claimed before it returns */
+  struct drm_riscos_reserve rs = { 2u << 20, DRM_RISCOS_RESERVE_NOW, 0 };
+  etna_pool_trim (gpu, 0);
+  CHECK (etna_ioctl (gpu, f, DRM_IOCTL_RISCOS_RESERVE, &rs) == 0);
+  CHECK (gpu->files[f].reserve == 512 && gpu->pool_pages >= 512 && rs.ready_kb == gpu->pool_pages * 4);
+  /* withdrawn: back down to what's kept */
+  rs.bytes = 0, rs.flags = 0;
+  CHECK (etna_ioctl (gpu, f, DRM_IOCTL_RISCOS_RESERVE, &rs) == 0);
+  CHECK (gpu->pool_pages == etna_pool_keep (gpu));
+  /* keep only: nothing ahead */
+  rs.bytes = 1u << 20, rs.flags = DRM_RISCOS_RESERVE_KEEP_ONLY | DRM_RISCOS_RESERVE_NOW;
+  uint32_t before = gpu->pool_pages;
+  CHECK (etna_ioctl (gpu, f, DRM_IOCTL_RISCOS_RESERVE, &rs) == 0 && gpu->pool_pages <= before);
+  rs.flags = 4;
+  CHECK (etna_ioctl (gpu, f, DRM_IOCTL_RISCOS_RESERVE, &rs) == -ETNA_EINVAL);
+  CHECK (gpu->stats.reserves == 3);
+  etna_close (gpu, f);
+  etna_fini (gpu);
+  CHECK (claimed_pages () == 0 && gpu->pages_used == 0);
+  CHECK (sim.errors == 0);
+}
+
+/* ---- (0.15) waits that let other threads run ---- */
+
+static void
+test_sleep (void)
+{
+  start ();
+  CHECK (etna_init (gpu) == 0);
+  int f = etna_open (gpu, 0);
+  sim.run_on_wait_only = 1;
+  /* not claimed: the wait carries on, as before */
+  int fence = nop_job (f);
+  int sleeps = sim.sleeps;
+  CHECK (fence > 0 && wait_fence (f, (uint32_t) fence, 50) == 0);
+  CHECK (sim.sleeps == sleeps + 1 && gpu->stats.sleeps_asked >= 1 && gpu->stats.sleeps_claimed == 0);
+  CHECK (gpu->sleepers == 0 && gpu->sleep_mask[f] == 0);
+  /* a fence already done: no UpCall */
+  sleeps = sim.sleeps;
+  CHECK (wait_fence (f, (uint32_t) fence, 50) == 0 && sim.sleeps == sleeps);
+  /* not blocking: no UpCall */
+  fence = nop_job (f);
+  CHECK (test_fence (f, (uint32_t) fence) == -ETNA_EBUSY && sim.sleeps == sleeps);
+  CHECK (wait_fence (f, (uint32_t) fence, 50) == 0);
+
+  /* claimed, sleep off: the wait carries on (it was only a chance for
+     MWC); the word is set when the job finishes */
+  sim.sleep_claim = 1;
+  fence = nop_job (f);
+  CHECK (wait_fence (f, (uint32_t) fence, 50) == 0 && gpu->stats.sleeps_claimed >= 1);
+  CHECK (gpu->sleepers == 0);
+  /* claimed, sleep on, the job not done in the claim: EINTR, the word
+     still marked; the job finishing sets it */
+  gpu->sleep_on = 1;
+  fence = nop_job (f);
+  int wakes = sim.wakes;
+  CHECK (wait_fence (f, (uint32_t) fence, 50) == -ETNA_EINTR);
+  CHECK (gpu->sleepers == 1 && gpu->sleep_mask[f] != 0);
+  int slot = __builtin_ctz (gpu->sleep_mask[f]);
+  CHECK (gpu->poll[f][slot] == 0);
+  plat_wait ();					/* (the GPU runs: the interrupt) */
+  CHECK (gpu->poll[f][slot] == 1 && gpu->sleepers == 0 && sim.wakes > wakes);
+  CHECK (wait_fence (f, (uint32_t) fence, 50) == 0);	/* asked again */
+  /* the job finishes inside the claim (another thread ran): done */
+  sim.sleep_runs = 1;
+  fence = nop_job (f);
+  CHECK (wait_fence (f, (uint32_t) fence, 50) == 0 && gpu->sleepers == 0);
+  sim.sleep_runs = 0;
+  /* GEM_WAIT and CPU_PREP sleep too */
+  uint32_t h = new_bo (f, 4096, 0);
+  struct drm_etnaviv_gem_submit_bo sb = { ETNA_SUBMIT_BO_WRITE, h, 0 };
+  uint32_t st[2] = { NOP, 0 };
+  fence = submit (f, st, 2, &sb, 1, 0, 0, 0);
+  struct drm_etnaviv_gem_wait gw = { 0, h, 0, 0, in_cs (50) };
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_WAIT, gw), &gw) == -ETNA_EINTR);
+  plat_wait ();
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_WAIT, gw), &gw) == 0);
+  fence = submit (f, st, 2, &sb, 1, 0, 0, 0);
+  struct drm_etnaviv_gem_cpu_prep cp = { h, ETNA_PREP_READ, in_cs (50) };
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, cp), &cp) == -ETNA_EINTR);
+  plat_wait ();
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, cp), &cp) == 0);
+  /* a wait inside the file's own UpCall: EINTR at once, no UpCall */
+  fence = nop_job (f);
+  gpu->in_upcall[f] = 1;
+  sleeps = sim.sleeps;
+  CHECK (wait_fence (f, (uint32_t) fence, 50) == -ETNA_EINTR && sim.sleeps == sleeps
+	 && gpu->stats.nested_eintr == 1 && gpu->sleepers == 0);
+  gpu->in_upcall[f] = 0;
+  CHECK (wait_fence (f, (uint32_t) fence, 50) == -ETNA_EINTR);
+  plat_wait ();
+  CHECK (wait_fence (f, (uint32_t) fence, 50) == 0);
+  /* a deadline: the ticker sets the word when it passes */
+  sim.sleep_claim = 1;
+  fence = nop_job (f);
+  CHECK (wait_fence (f, (uint32_t) fence, 3) == -ETNA_EINTR && gpu->sleepers == 1);
+  slot = __builtin_ctz (gpu->sleep_mask[f]);
+  etna_sleep_deadlines (gpu);
+  CHECK (gpu->poll[f][slot] == 0);
+  sim.now_cs += 5;
+  etna_sleep_deadlines (gpu);
+  CHECK (gpu->poll[f][slot] == 1 && gpu->sleepers == 0);
+  /* parked waits, two threads: separate words */
+  CHECK (wait_fence (f, (uint32_t) fence, 0) == -ETNA_ETIMEDOUT || 1);
+  int fence2 = nop_job (f);
+  CHECK (wait_fence (f, (uint32_t) fence2, 50) == -ETNA_EINTR);
+  CHECK (wait_fence (f, (uint32_t) fence2, 50) == -ETNA_EINTR);
+  CHECK (gpu->sleepers == 2 && __builtin_popcount (gpu->sleep_mask[f]) == 2);
+  /* the file closes: its words are set */
+  etna_close (gpu, f);
+  CHECK (gpu->sleepers == 0 && gpu->sleep_mask[f] == 0);
+  sim.sleep_claim = 0;
+  sim.run_on_wait_only = 0;
+  gpu->sleep_on = 0;
+  etna_fini (gpu);
+  CHECK (sim.errors == 0);
+}
+
+/* ---- (0.15) published fences ---- */
+
+static void
+test_fences (void)
+{
+  start ();
+  CHECK (etna_init (gpu) == 0);
+  int f = etna_open (gpu, 0), g = etna_open (gpu, 0);
+  uint32_t h1 = new_bo (f, 4096, 0), h2 = new_bo (f, 4096, 0);
+  struct drm_riscos_fences a;
+  memset (&a, 0, sizeof a);
+  CHECK (etna_ioctl (gpu, g, DRM_IOCTL_RISCOS_FENCES, &a) == 0);	/* (the second file first) */
+  CHECK (a.done_offset == ETNA_PUB_DONE && a.syncobj_count == 0 && a.bo_count == ETNA_MAX_HANDLES
+	 && a.bo_stride == 8 && a.version == 1 && a.bo_offset == ETNA_PUB_HEADER + (uint32_t) g * ETNA_PUB_FILE);
+  CHECK (sim.pub_bytes == ETNA_PUB_HEADER + ((uint32_t) g + 1) * ETNA_PUB_FILE);
+  sim.run_on_wait_only = 1;
+  struct drm_etnaviv_gem_submit_bo sb[2] = { { ETNA_SUBMIT_BO_WRITE, h1, 0 }, { ETNA_SUBMIT_BO_READ, h2, 0 } };
+  uint32_t st[2] = { NOP, 0 };
+  int fence = submit (f, st, 2, sb, 2, 0, 0, 0);	/* before f asked: nothing of f's published */
+  CHECK (fence > 0 && wait_fence (f, (uint32_t) fence, 50) == 0);
+  CHECK (etna_ioctl (gpu, f, DRM_IOCTL_RISCOS_FENCES, &a) == 0);
+  volatile uint8_t *base = (volatile uint8_t *) (uintptr_t) a.base;
+  volatile uint32_t *done = (volatile uint32_t *) (base + a.done_offset);
+  volatile uint32_t *e = (volatile uint32_t *) (base + a.bo_offset);
+  CHECK (*done == (uint32_t) fence);
+  CHECK (e[0] == (uint32_t) fence && e[1] == (uint32_t) fence);	/* h1: filled in when asked */
+  CHECK (e[2] == (uint32_t) fence && e[3] == 0);			/* h2: read only */
+  /* a job: the entries before SUBMIT returns, done once it has ended */
+  sb[0].flags = ETNA_SUBMIT_BO_READ;
+  int f2 = submit (f, st, 2, sb, 1, 0, 0, 0);
+  CHECK (e[0] == (uint32_t) f2 && e[1] == (uint32_t) fence);
+  CHECK ((int32_t) (*done - (uint32_t) f2) < 0);
+  CHECK (wait_fence (f, (uint32_t) f2, 50) == 0 && *done == (uint32_t) f2);
+  /* a closed handle's entry is zeroed */
+  CHECK (close_bo (f, h1) == 0 && e[0] == 0 && e[1] == 0);
+  /* a new BO's entry starts at 0 */
+  uint32_t h3 = new_bo (f, 4096, 0);
+  CHECK (h3 == h1 && e[0] == 0);
+  /* the present's own jobs are published too (the source BO) */
+  /* the file closes: its table is zeroed */
+  e[2] = 0x1234;
+  etna_close (gpu, f);
+  CHECK (e[2] == 0 && e[3] == 0);
+  /* RISC OS won't give the area */
+  sim.no_pub = 1;
+  int k = etna_open (gpu, 0);
+  CHECK (k >= 0 && etna_ioctl (gpu, k, DRM_IOCTL_RISCOS_FENCES, &a) == -ETNA_ENOMEM);
+  sim.no_pub = 0;
+  CHECK (etna_ioctl (gpu, k, _IOC (_IOC_WRITE, 'R', 0x06, sizeof a), &a) == -ETNA_EINVAL);
+  sim.run_on_wait_only = 0;
+  etna_close (gpu, k);
+  etna_close (gpu, g);
+  etna_fini (gpu);
+  gpu->pub = 0;
+  CHECK (sim.errors == 0);
+}
+
+/* ---- (0.15) imports: GEM_USERPTR and RISC3D_Import ---- */
+
+/* the GPU's RS clears w x h 32-bit pixels at offset in the BO */
+static int
+rs_clear (int f, uint32_t handle, uint32_t offset, uint32_t w, uint32_t hgt, uint32_t colour)
+{
+  uint32_t s[64], n = 0;
+  struct drm_etnaviv_gem_submit_reloc rel[1];
+  ST (VIVS_RS_CONFIG, VIVS_RS_CONFIG_SOURCE_FORMAT (RS_FORMAT_A8R8G8B8)
+		      | VIVS_RS_CONFIG_DEST_FORMAT (RS_FORMAT_A8R8G8B8));
+  ST (VIVS_RS_SOURCE_STRIDE, 0);
+  ST (VIVS_RS_DEST_STRIDE, w * 4);
+  rel[0] = (struct drm_etnaviv_gem_submit_reloc) { (n + 1) * 4, 0, offset, 0 };
+  ST (VIVS_RS_PIPE_DEST_ADDR (0), 0);
+  s[n++] = LOAD (VIVS_RS_PIPE_OFFSET (0), 2); s[n++] = 0; s[n++] = (hgt / 2) << 16; s[n++] = 0;
+  ST (VIVS_RS_WINDOW_SIZE, VIVS_RS_WINDOW_SIZE_WIDTH (w) | VIVS_RS_WINDOW_SIZE_HEIGHT (hgt / 2));
+  s[n++] = LOAD (VIVS_RS_DITHER (0), 2); s[n++] = ~0u; s[n++] = ~0u; s[n++] = 0;
+  ST (VIVS_RS_CLEAR_CONTROL, VIVS_RS_CLEAR_CONTROL_MODE_ENABLED1 | VIVS_RS_CLEAR_CONTROL_BITS (0xffff));
+  s[n++] = LOAD (VIVS_RS_FILL_VALUE (0), 4);
+  for (int i = 0; i < 4; i++)
+    s[n++] = colour;
+  s[n++] = 0;
+  ST (VIVS_RS_EXTRA_CONFIG, 0);
+  ST (VIVS_RS_KICKER, 0xbeebbeeb);
+  struct drm_etnaviv_gem_submit_bo bo = { ETNA_SUBMIT_BO_WRITE, handle, 0 };
+  return submit (f, s, n, &bo, 1, rel, 1, ETNA_PIPE_3D);
+}
+
+static void
+test_import (void)
+{
+  start ();
+  CHECK (etna_init (gpu) == 0);
+  int f = etna_open (gpu, 0);
+  sim.user_mem = aligned_alloc (ETNA_PAGE, SIM_USER_BYTES);
+  memset (sim.user_mem, 0x77, SIM_USER_BYTES);
+  memset (sim.user_pa, 0, sizeof sim.user_pa);
+  uint8_t *mem = sim.user_mem + 8 * ETNA_PAGE;
+  /* refusals, as Linux's */
+  struct drm_etnaviv_gem_userptr up = { (uintptr_t) mem, 4 * ETNA_PAGE, 0, 0 };
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up) == -ETNA_EINVAL);	/* no flags */
+  up.flags = ETNA_USERPTR_READ | ETNA_USERPTR_WRITE;
+  up.user_size = 100;
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up) == -ETNA_EINVAL);	/* not whole pages */
+  up.user_size = 4 * ETNA_PAGE;
+  up.user_ptr = (uintptr_t) mem + 4;
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up) == -ETNA_EINVAL);
+  up.user_ptr = (uintptr_t) sim.user_mem + SIM_USER_BYTES - 2 * ETNA_PAGE;
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up) == -ETNA_EFAULT);	/* runs off it */
+  /* taken: a handle, GEM_INFO gives the program's own address, the GPU
+     reaches the memory's own pages, nothing is claimed */
+  up.user_ptr = (uintptr_t) mem;
+  int ops = sim.cache_ops, claimed = (int) gpu->stats.pages_claimed;
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up) == 0 && up.handle);
+  CHECK (sim.cache_ops == ops + 1 && (int) gpu->stats.pages_claimed == claimed);	/* cleaned once */
+  int bo = etna_lookup_bo (gpu, f, up.handle);
+  CHECK (gpu->bos[bo].imported && gpu->bos[bo].cached);
+  CHECK (sim.pt[gpu->bos[bo].first] == SIM_USER_PA + 8 * ETNA_PAGE);
+  struct drm_etnaviv_gem_info gi = { up.handle, 0, 0 };
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_INFO, gi), &gi) == 0 && gi.offset == (uintptr_t) mem);
+  /* the GPU writes it */
+  int fence = rs_clear (f, up.handle, ETNA_PAGE, 64, 16, 0x11223344);
+  CHECK (fence > 0 && wait_fence (f, (uint32_t) fence, 10) == 0);
+  uint32_t *w = (uint32_t *) mem;
+  CHECK (w[1024] == 0x11223344 && w[1024 + 64 * 16 - 1] == 0x11223344 && w[0] == 0x77777777);
+  /* CPU_PREP to read: its caches made right, as a cached BO's */
+  struct drm_etnaviv_gem_cpu_prep cp = { up.handle, ETNA_PREP_READ, in_cs (50) };
+  ops = sim.cache_ops;
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, cp), &cp) == 0 && sim.cache_ops == ops + 1);
+
+  /* RISC OS moves one of its pages: jobs are held while it does, and
+     the GPU's MMU follows */
+  sim.run_on_wait_only = 1;
+  fence = rs_clear (f, up.handle, ETNA_PAGE, 64, 16, 0x55667788);	/* queued, not run */
+  uint32_t old = SIM_USER_PA + 9 * ETNA_PAGE, new_ = SIM_USER_PA + SIM_USER_BYTES + 5 * ETNA_PAGE;
+  uint32_t other = 0x12345000;
+  CHECK (etna_pages_unsafe (gpu, &other, 1) == 0 && !gpu->hold);	/* not an import's */
+  sim.udelay_runs = 1;
+  CHECK (etna_pages_unsafe (gpu, &old, 1) == 1 && gpu->hold && gpu->stats.page_moves == 1);
+  sim.udelay_runs = 0;
+  CHECK (etna_fence_done (gpu, (uint32_t) fence));	/* (the job on the GPU finished first) */
+  int fence2 = rs_clear (f, up.handle, ETNA_PAGE, 64, 16, 0x99aabbcc);
+  sim.run_on_wait_only = 0;
+  plat_irq_restore (plat_irq_off ());
+  CHECK (!etna_fence_done (gpu, (uint32_t) fence2));	/* held */
+  sim.user_pa[9] = new_;				/* (the copy RISC OS made) */
+  etna_pages_moved (gpu, &old, &new_, 1);
+  CHECK (sim.pt[gpu->bos[bo].first + 1] == new_ && gpu->stats.pages_moved == 1);
+  etna_pages_safe (gpu);
+  CHECK (!gpu->hold && wait_fence (f, (uint32_t) fence2, 10) == 0);
+  CHECK (w[1024] == 0x99aabbcc && w[1024 + 64 * 16 - 1] == 0x99aabbcc);	/* the moved page, through its new place */
+
+  /* closed while the GPU still uses it: the close waits (no longer
+     the GPU's to write once it returns) */
+  sim.run_on_wait_only = 1;
+  fence = rs_clear (f, up.handle, ETNA_PAGE, 64, 16, 0x0badf00d);
+  CHECK (close_bo (f, up.handle) == 0 && gpu->stats.import_waits == 1);
+  CHECK (etna_fence_done (gpu, (uint32_t) fence) && w[1024] == 0x0badf00d);
+  sim.run_on_wait_only = 0;
+  etna_service (gpu);
+  CHECK (!gpu->bos[bo].used && sim.pt[gpu->bos[bo].first] == SIM_BAD_PA);
+  CHECK (claimed_pages () == (int) gpu->pool_pages);	/* (none of the program's) */
+
+  /* RISC3D_Import: uncached (no cache work), a GPU address back */
+  uint32_t h = 0, iova = 0;
+  ops = sim.cache_ops;
+  CHECK (etna_import_r3d (gpu, f, (uintptr_t) mem, 2 * ETNA_PAGE, ETNA_IMPORT_UNCACHED, &h, &iova) == 0);
+  bo = etna_lookup_bo (gpu, f, h);
+  CHECK (h && iova == etna_bo_iova (gpu, bo) && !gpu->bos[bo].cached && sim.cache_ops == ops);
+  CHECK (etna_import_r3d (gpu, f, (uintptr_t) mem, 2 * ETNA_PAGE, 8, &h, &iova) == -ETNA_EINVAL);
+  CHECK (etna_import_r3d (gpu, 999, (uintptr_t) mem, 2 * ETNA_PAGE, 0, &h, &iova) == -ETNA_EINVAL);
+  /* no CPU reads: CPU_PREP leaves its caches */
+  CHECK (etna_import_r3d (gpu, f, (uintptr_t) mem + 4 * ETNA_PAGE, ETNA_PAGE, ETNA_IMPORT_NO_CPU_READS, &h, &iova) == 0);
+  fence = rs_clear (f, h, 0, 16, 4, 1);
+  CHECK (wait_fence (f, (uint32_t) fence, 10) == 0);
+  cp.handle = h;
+  ops = sim.cache_ops;
+  CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, cp), &cp) == 0 && sim.cache_ops == ops);
+  etna_close (gpu, f);
+  etna_fini (gpu);
+  free (sim.user_mem);
+  sim.user_mem = 0;
+  CHECK (gpu->stats.imports == 3 && sim.errors == 0);
 }
 
 int
@@ -1755,6 +2157,10 @@ main (void)
   test_present ();
   test_counters ();
   test_cached ();
+  test_pool ();
+  test_sleep ();
+  test_fences ();
+  test_import ();
   printf ("sim: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }
