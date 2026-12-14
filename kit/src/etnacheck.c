@@ -23,7 +23,10 @@
    engine), out of step (the CPU's edges), from a tiled source, and 200
    presents timed. The Wimp is asked to redraw the area at the end.
 
-   Usage: EtnaCheck [hang | present | platform] [-o file]   (the file is appended to)
+   Usage: EtnaCheck [hang | present | speed | split | platform] [-o file]   (appended to)
+   With "split" (kit 13): how the GC2000 lays out a split (two-pipe) tiled
+   surface: one the RS wrote, read back by the CPU, and parts of it read
+   by the RS, as EtnaRender 0.13 does to present one.
    "platform" only prints what RISC OS calls the machine, and needs no
    module.
 
@@ -52,7 +55,9 @@ enum { ST_JOBS, ST_IRQS, ST_IRQS_EMPTY, ST_EVENTS, ST_TIMEOUTS, ST_RESETS, ST_RE
        ST_POLLED = 56 /* EtnaRender 0.02 on */,
        ST_PRESENTS = 60 /* 0.06 on */, ST_PRESENT_CHECKS, ST_PRESENT_REFUSED, ST_PRESENT_RECTS,
        ST_PRESENT_GPU_RECTS, ST_PRESENT_CPU_PIXELS, ST_PRESENT_RESOLVES, ST_PRESENT_WAITS,
-       ST_SCREEN_MAPS };
+       ST_SCREEN_MAPS,
+       ST_PRESENT_DIRECT = 73 /* 0.12 */,
+       ST_PRESENT_DEFERRED = 74 /* 0.13 on */, ST_PRESENT_DROPPED, ST_PRESENT_SPLIT };
 
 static FILE *out;
 static int file, passed, failed;
@@ -305,6 +310,11 @@ present_counters (void)
        (unsigned) stats[ST_PRESENT_GPU_RECTS], (unsigned) stats[ST_PRESENT_CPU_PIXELS],
        (unsigned) stats[ST_PRESENT_RESOLVES], (unsigned) stats[ST_PRESENT_WAITS],
        (unsigned) stats[ST_SCREEN_MAPS]);
+  if (driver_version >= 13)
+    say ("  (0.13) straight to the screen: %u rectangles tiled, %u split; edges copied when the\n"
+	 "  job ended: %u presents (%u dropped for a new screen mode)\n",
+	 (unsigned) stats[ST_PRESENT_DIRECT], (unsigned) stats[ST_PRESENT_SPLIT],
+	 (unsigned) stats[ST_PRESENT_DEFERRED], (unsigned) stats[ST_PRESENT_DROPPED]);
 }
 
 /* the screen's pixel, without the alpha byte (bit) */
@@ -437,6 +447,73 @@ present (uint32_t handle, uint32_t flags, uint32_t w, uint32_t h, uint32_t pad,
   return r;
 }
 
+/* one resolve: the states Mesa's etna_compile_rs_state gives, each
+   address with its own relocation (bo index, offset) */
+struct rsjob
+{
+  uint32_t config, sstride, dstride, window, offset1;
+  uint32_t src[2][2], dst[2][2];	/* [pipe] = { bo index, offset } */
+};
+
+static int
+rs_job (const struct rsjob *j, struct drm_etnaviv_gem_submit_bo *bos, uint32_t nbos, uint32_t *fence)
+{
+  uint32_t s[96], n = 0, nr = 0;
+  struct drm_etnaviv_gem_submit_reloc rel[4];
+  memset (rel, 0, sizeof rel);
+  s[n++] = LOAD (VIVS_RS_CONFIG, 1); s[n++] = j->config;
+  s[n++] = LOAD (VIVS_RS_SOURCE_STRIDE, 1); s[n++] = j->sstride;
+  s[n++] = LOAD (VIVS_RS_DEST_STRIDE, 1); s[n++] = j->dstride;
+  for (int p = 0; p < 2; p++)
+    {
+      s[n++] = LOAD (VIVS_RS_PIPE_SOURCE_ADDR (p), 1);
+      rel[nr].submit_offset = n * 4; rel[nr].reloc_idx = j->src[p][0];
+      rel[nr++].reloc_offset = j->src[p][1]; s[n++] = 0;
+      s[n++] = LOAD (VIVS_RS_PIPE_DEST_ADDR (p), 1);
+      rel[nr].submit_offset = n * 4; rel[nr].reloc_idx = j->dst[p][0];
+      rel[nr++].reloc_offset = j->dst[p][1]; s[n++] = 0;
+    }
+  s[n++] = LOAD (VIVS_RS_PIPE_OFFSET (0), 2);
+  s[n++] = 0; s[n++] = j->offset1; s[n++] = 0xdeadbeef;
+  s[n++] = LOAD (VIVS_RS_WINDOW_SIZE, 1); s[n++] = j->window;
+  s[n++] = LOAD (VIVS_RS_DITHER (0), 2); s[n++] = 0xffffffff; s[n++] = 0xffffffff; s[n++] = 0xdeadbeef;
+  s[n++] = LOAD (VIVS_RS_CLEAR_CONTROL, 1); s[n++] = VIVS_RS_CLEAR_CONTROL_MODE_DISABLED;
+  s[n++] = LOAD (VIVS_RS_EXTRA_CONFIG, 1); s[n++] = 0;
+  s[n++] = LOAD (VIVS_RS_KICKER, 1); s[n++] = 0xbeebbeeb;
+  return submit (s, n, bos, nbos, rel, nr, fence);
+}
+
+/* (kit 13) a patterned source in the split layout (32 bpp): written
+   linear by the CPU, then copied into the split layout by the RS as
+   Mesa would (dest multi, two pipes) */
+static uint32_t
+make_split_pattern (uint32_t w, uint32_t h)
+{
+  uint32_t hl = make_pattern (w, h, 0), *cpu = 0, hs = new_bo (w * h * 4, &cpu);
+  if (!hl || !hs || scr.bpp != 4 || (h & 7) || (w & 15))
+    return 0;
+  struct drm_etnaviv_gem_submit_bo bos[2] = { { ETNA_SUBMIT_BO_READ, hl, 0 }, { ETNA_SUBMIT_BO_WRITE, hs, 0 } };
+  struct rsjob j = {
+    .config = VIVS_RS_CONFIG_SOURCE_FORMAT (RS_FORMAT_A8R8G8B8) | VIVS_RS_CONFIG_DEST_FORMAT (RS_FORMAT_A8R8G8B8)
+	      | VIVS_RS_CONFIG_DEST_TILED,
+    .sstride = w * 4, .dstride = ((w * 4) << 2) | VIVS_RS_DEST_STRIDE_MULTI,
+    .window = VIVS_RS_WINDOW_SIZE_WIDTH (w) | VIVS_RS_WINDOW_SIZE_HEIGHT (h / 2),
+    .offset1 = VIVS_RS_PIPE_OFFSET_Y (h / 2),
+    .src = { { 0, 0 }, { 0, 0 } },
+    .dst = { { 1, 0 }, { 1, w * 4 * h / 2 } },
+  };
+  uint32_t fence = 0;
+  int r = rs_job (&j, bos, 2, &fence);
+  r = r ? r : wait_fence (fence, 300);
+  close_bo (hl);
+  if (r)
+    {
+      close_bo (hs);
+      return 0;
+    }
+  return hs;
+}
+
 /* the touched area, for the Wimp at the end */
 static uint32_t dirty_x0 = ~0u, dirty_y0 = ~0u, dirty_x1, dirty_y1;
 
@@ -460,15 +537,19 @@ present_one (const char *what, uint32_t x, uint32_t y, uint32_t flags, uint32_t 
 {
   say ("  %s: %u x %u of the 256 x 128 source from (%u, %u), at (%u, %u)%s, colour &%06X\n",
        what, (unsigned) rw, (unsigned) rh, (unsigned) sx, (unsigned) sy, (unsigned) x,
-       (unsigned) y, flags ? ", tiled 4 x 4" : "", (unsigned) (colour & 0xffffff));
+       (unsigned) y, flags & DRM_RISCOS_PRESENT_SRC_MULTI_PIPE ? ", split 4 x 4" : flags ? ", tiled 4 x 4" : "",
+       (unsigned) (colour & 0xffffff));
   if (x + rw >= scr.width || y + rh >= scr.height || !x || !y)
     {
       say ("  the screen is too small for it\n");
       return result (0, "the rectangle fits the screen");
     }
-  uint32_t handle = colour == PATTERN ? make_pattern (SRCW, SRCH, flags != 0)
+  int split = (flags & DRM_RISCOS_PRESENT_SRC_MULTI_PIPE) != 0;
+  uint32_t handle = split ? make_split_pattern (SRCW, SRCH)
+		    : colour == PATTERN ? make_pattern (SRCW, SRCH, flags != 0)
 		    : make_source (SRCW, SRCH, colour);
-  if (!result (handle != 0, colour == PATTERN ? "the patterned source written by the CPU"
+  if (!result (handle != 0, split ? "the patterned source, split by the RS"
+		: colour == PATTERN ? "the patterned source written by the CPU"
 		: "the source made and cleared by the GPU"))
     return 0;
   /* the ring of pixels around the rectangle, before */
@@ -486,6 +567,8 @@ present_one (const char *what, uint32_t x, uint32_t y, uint32_t flags, uint32_t 
     }
   unsigned gpu0 = driver_version >= 6 ? stats[ST_PRESENT_GPU_RECTS] : 0;
   unsigned cpu0 = driver_version >= 6 ? stats[ST_PRESENT_CPU_PIXELS] : 0;
+  unsigned def0 = driver_version >= 13 ? stats[ST_PRESENT_DEFERRED] : 0;
+  unsigned wait0 = driver_version >= 6 ? stats[ST_PRESENT_WAITS] : 0;
   struct drm_riscos_present_rect rect = { (int32_t) x, (int32_t) y, (int32_t) rw, (int32_t) rh, (int32_t) sx, (int32_t) sy };
   uint32_t fence = 0;
   dirty (x - 1, y - 1, rw + 2, rh + 2);
@@ -502,6 +585,10 @@ present_one (const char *what, uint32_t x, uint32_t y, uint32_t flags, uint32_t 
     say ("  by the GPU: %u rectangles; by the CPU: %u pixels\n",
 	 (unsigned) (stats[ST_PRESENT_GPU_RECTS] - gpu0),
 	 (unsigned) (stats[ST_PRESENT_CPU_PIXELS] - cpu0));
+  if (driver_version >= 13)
+    say ("  (0.13) the CPU's part %s\n", stats[ST_PRESENT_DEFERRED] != def0
+	 ? "staged by the GPU, copied when the job ended (the request didn't wait)"
+	 : stats[ST_PRESENT_WAITS] != wait0 ? "copied after waiting for the GPU" : "none, or copied at once");
   uint32_t want = scr_colour (colour), wrong = 0, fx = 0, fy = 0, got = 0;
   for (uint32_t j = 0; j < rh; j++)
     for (uint32_t i = 0; i < rw; i++)
@@ -582,6 +669,18 @@ present_test (void)
   ok &= present_one ("linear, patterned, ragged edges", 69, 571, 0, PATTERN, 5, 11, 243, 109);
   ok &= present_one ("tiled", 352, 96, DRM_RISCOS_PRESENT_SRC_TILED_4X4, 0xff0000, 0, 0,
 		     SRCW, SRCH);
+  /* (kit 13) split 4 x 4, as Mesa renders on the GC2000: EtnaRender 0.13
+     copies it straight to the screen from 16 x 8 places */
+  if (driver_version >= 13 && scr.bpp == 4 && pixel_pipes == 2)
+    {
+      uint32_t sp = DRM_RISCOS_PRESENT_SRC_TILED_4X4 | DRM_RISCOS_PRESENT_SRC_MULTI_PIPE;
+      /* (placed clear of the kit's own output window, which on the
+	 ARMX6's 1920 x 1200 desktop covers x 640-1280, y 318-858 and
+	 redraws over whatever is under it: kit 13's first run) */
+      ok &= present_one ("split, patterned, in step", 672, 192, sp, PATTERN, 16, 8, 224, 96);
+      ok &= present_one ("split, patterned, ragged edges", 373, 523, sp, PATTERN, 5, 11, 243, 109);
+      ok &= present_one ("split, patterned, out of step", 656, 40, sp, PATTERN, 5, 11, 243, 109);
+    }
   present_counters ();
 
   say ("P5 200 presents, 640 x 480\n");
@@ -674,6 +773,55 @@ present_test (void)
 	  close_bo (handle);
 	}
     }
+  /* (kit 13) ragged edges, timed: EtnaRender 0.13 has the GPU stage them
+     and copies them when the job has ended, so the request doesn't wait;
+     with Debug 4's flag 128 the request waits and the CPU copies them
+     from the tiles, as 0.06-0.12 did (riscos-mesa's ask) */
+  if (driver_version >= 13 && scr.width >= 64 + 640 && scr.height >= 64 + 480)
+    {
+      say ("P5c 100 presents of a 640 x 480 tiled source with ragged edges, each way\n");
+      uint32_t handle = make_source (640, 480, 0x00ff00), fence = 0;
+      if (result (handle != 0, "the source made and cleared by the GPU"))
+	{
+	  struct drm_riscos_present_rect rect = { 65, 67, 630, 470, 1, 3 };
+	  dirty (64, 64, 640, 480);
+	  for (int way = 0; way < 2; way++)
+	    {
+	      const char *e = sys_present_debug (way ? 128 : 0);
+	      if (e)
+		{
+		  say ("  %s\n", e);
+		  break;
+		}
+	      unsigned w0 = stats[ST_PRESENT_WAITS], d0 = stats[ST_PRESENT_DEFERRED];
+	      unsigned g0 = stats[ST_PRESENT_GPU_RECTS];
+	      unsigned t0 = now_cs ();
+	      int bad = 0;
+	      for (int i = 0; i < 100 && !bad; i++)
+		bad = present (handle, DRM_RISCOS_PRESENT_SRC_TILED_4X4, 640, 480, 480, &rect, 1, &fence);
+	      unsigned t1 = now_cs ();
+	      r = bad ? bad : fence ? wait_fence (fence, 1000) : 0;
+	      unsigned t = now_cs () - t0;
+	      say ("  %s: the requests %u cs, all done after %u cs; %u waits, %u staged\n",
+		   way ? "the CPU waiting (as before 0.13)" : "edges staged", t1 - t0, t,
+		   (unsigned) (stats[ST_PRESENT_WAITS] - w0), (unsigned) (stats[ST_PRESENT_DEFERRED] - d0));
+	      result (r == 0, "all finished");
+	      if (!way && stats[ST_PRESENT_GPU_RECTS] == g0)
+		say ("  (the GPU can't write this screen from this source: the CPU did it all)\n");
+	      else if (!way)
+		result (stats[ST_PRESENT_DEFERRED] - d0 == 100,
+			"every request's edges staged (a wait only for a free slot, 4 in flight)");
+	    }
+	  sys_present_debug (0);
+	  uint32_t want = scr_colour (0x00ff00), wrong = 0;
+	  for (uint32_t j = 0; j < 470; j++)
+	    for (uint32_t i = 0; i < 630; i++)
+	      wrong += scr_px (65 + i, 67 + j) != want;
+	  say ("  %u pixels not green afterwards (a window there redrawing itself would be some)\n",
+	       (unsigned) wrong);
+	  close_bo (handle);
+	}
+    }
   present_counters ();
 
   say ("P6 The desktop put back\n");
@@ -692,6 +840,182 @@ present_test (void)
    goes when a program reads its picture back. Each figure is the best
    of runs of at least 20 cs. */
 #define SPEED_BYTES (4u << 20)
+
+/* ---- (kit 13) "split": how the GC2000 lays out a split (two-pipe)
+   tiled surface, and how its resolve engine reads part of one ---- */
+
+static uint32_t
+split_val (uint32_t x, uint32_t y)
+{
+  return 0xff000000u | (y << 8) | x;
+}
+
+static uint32_t spw = 64, sph = 32;	/* the split surface, 32 bpp: 64 x 32, then 256 x 128 */
+#define SPW spw
+#define SPH sph
+#define SPS (spw * 4)
+
+/* a part of the split surface read back by the RS, as Mesa reads a
+   whole one but from offsets: o0, o1 added to the two halves' starts */
+static void
+split_read (const char *what, uint32_t hs, uint32_t hd, uint32_t *d, uint32_t x0, uint32_t y0,
+	    uint32_t w, uint32_t h, int dual, int multi, uint32_t o0, uint32_t o1)
+{
+  for (uint32_t i = 0; i < SPW * SPH; i++)
+    d[i] = 0x77777777;
+  struct drm_etnaviv_gem_submit_bo bos[2] = { { ETNA_SUBMIT_BO_READ, hs, 0 }, { ETNA_SUBMIT_BO_WRITE, hd, 0 } };
+  struct rsjob j = {
+    .config = VIVS_RS_CONFIG_SOURCE_FORMAT (RS_FORMAT_A8R8G8B8) | VIVS_RS_CONFIG_SOURCE_TILED
+	      | VIVS_RS_CONFIG_DEST_FORMAT (RS_FORMAT_A8R8G8B8),
+    .sstride = (SPS << 2) | (multi ? VIVS_RS_SOURCE_STRIDE_MULTI : 0),
+    .dstride = w * 4,
+    .window = VIVS_RS_WINDOW_SIZE_WIDTH (w) | VIVS_RS_WINDOW_SIZE_HEIGHT (dual ? h / 2 : h),
+    .offset1 = dual ? VIVS_RS_PIPE_OFFSET_Y (h / 2) : 0,
+    .src = { { 0, o0 }, { 0, o1 } },
+    .dst = { { 1, 0 }, { 1, 0 } },
+  };
+  uint32_t fence = 0;
+  int r = rs_job (&j, bos, 2, &fence);
+  r = r ? r : wait_fence (fence, 300);
+  uint32_t good = 0, shown = 0;
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++)
+      {
+	uint32_t v = d[y * w + x];
+	if (v == split_val (x0 + x, y0 + y))
+	  good++;
+	else if (shown < 6)
+	  {
+	    shown++;
+	    say ("    (%u,%u) has %s%u,%u\n", x0 + x, y0 + y, (v >> 24) == 0xff ? "" : "not a pixel: ",
+		 v & 0xff, (v >> 8) & 0xff);
+	  }
+      }
+  say ("  %s: %u of %u pixels right\n", what, good, w * h);
+  result (r == 0 && good == w * h, what);
+}
+
+static void
+split_surface (void)
+{
+  say ("S A split tiled surface, %u x %u (%u pixel pipes)\n", spw, sph, pixel_pipes);
+  uint32_t *l = 0, *sp = 0, *d = 0;
+  uint32_t hl = new_bo (SPS * SPH, &l), hs = new_bo (SPS * SPH, &sp), hd = new_bo (SPS * SPH, &d);
+  if (!result (hl && hs && hd && pixel_pipes == 2, "three buffers, two pixel pipes"))
+    return;
+  for (uint32_t y = 0; y < SPH; y++)
+    for (uint32_t x = 0; x < SPW; x++)
+      l[y * SPW + x] = split_val (x, y);
+  for (uint32_t i = 0; i < SPW * SPH; i++)
+    sp[i] = 0x77777777;
+  /* linear -> split, as Mesa writes one with the RS (dest multi) */
+  struct drm_etnaviv_gem_submit_bo bos[2] = { { ETNA_SUBMIT_BO_READ, hl, 0 }, { ETNA_SUBMIT_BO_WRITE, hs, 0 } };
+  struct rsjob j = {
+    .config = VIVS_RS_CONFIG_SOURCE_FORMAT (RS_FORMAT_A8R8G8B8) | VIVS_RS_CONFIG_DEST_FORMAT (RS_FORMAT_A8R8G8B8)
+	      | VIVS_RS_CONFIG_DEST_TILED,
+    .sstride = SPS, .dstride = (SPS << 2) | VIVS_RS_DEST_STRIDE_MULTI,
+    .window = VIVS_RS_WINDOW_SIZE_WIDTH (SPW) | VIVS_RS_WINDOW_SIZE_HEIGHT (SPH / 2),
+    .offset1 = VIVS_RS_PIPE_OFFSET_Y (SPH / 2),
+    .src = { { 0, 0 }, { 0, 0 } },
+    .dst = { { 1, 0 }, { 1, SPS * SPH / 2 } },
+  };
+  uint32_t fence = 0;
+  int r = rs_job (&j, bos, 2, &fence);
+  r = r ? r : wait_fence (fence, 300);
+  if (!result (r == 0, "linear to split by the RS"))
+    return;
+  /* where each 4 x 4 tile went: the first pixel of each 64 bytes, in
+     memory order, as x,y; and whether each holds a 4 x 4 block row by row */
+  uint32_t odd = 0, untouched = 0;
+  if (spw == 64)
+    say ("  the split surface's 64-byte pieces, in memory order (x,y of the first pixel):\n");
+  for (uint32_t t = 0; t < SPW * SPH / 16; t++)
+    {
+      const uint32_t *q = sp + t * 16;
+      if (!(t % 8) && spw == 64)
+	say ("   %4u:", t * 64);
+      if (q[0] == 0x77777777)
+	{
+	  untouched++;
+	  if (spw == 64)
+	    say (" ------");
+	}
+      else if (spw == 64)
+	say (" %2u,%-3u", q[0] & 0xff, (q[0] >> 8) & 0xff);
+      for (uint32_t k = 1; k < 16; k++)
+	if (q[k] != split_val ((q[0] & 0xff) + k % 4, ((q[0] >> 8) & 0xff) + k / 4))
+	  {
+	    odd++;
+	    break;
+	  }
+      if (t % 8 == 7 && spw == 64)
+	say ("\n");
+    }
+  say ("  %u pieces untouched, %u not a 4 x 4 block row by row\n", untouched, odd);
+  /* the whole surface back, as Mesa resolves one */
+  split_read ("the whole surface back (Mesa's resolve)", hs, hd, d, 0, 0, SPW, SPH, 1, 1, 0, SPS * SPH / 2);
+  /* the layout as found on the ARMX6 (13 Dec): 8 x 4 blocks shared out
+     like a chessboard, pipe ((x / 8) ^ (y / 4)) & 1; in each half, a band
+     of 8 rows takes stride x 4 bytes, and in it each 16 pixels across
+     take 4 tiles: the block from the band's first 4 rows, then the one
+     from its last 4 */
+  uint32_t fits = 0;
+  for (uint32_t y = 0; y < SPH; y++)
+    for (uint32_t x = 0; x < SPW; x++)
+      {
+	uint32_t half = ((x >> 3) ^ (y >> 2)) & 1;
+	uint32_t o = half * SPS * SPH / 2 + (y >> 3) * SPS * 4
+	  + (((x >> 4) * 4 + ((y >> 2) & 1) * 2 + ((x >> 2) & 1)) * 16 + (y & 3) * 4 + (x & 3)) * 4;
+	fits += sp[o / 4] == split_val (x, y);
+      }
+  say ("  %u of %u pixels where the layout puts them\n", fits, SPW * SPH);
+  result (fits == SPW * SPH, "the split layout as found");
+  /* parts read by the RS from offset (y / 8) x stride x 4 + (x / 4) x 64
+     into each half: x a multiple of 16, y of 8 */
+#define SPO(x, y) (((y) / 8) * SPS * 4 + ((x) / 4) * 64)
+  if (spw == 64)
+    {
+      split_read ("part (16,8) 32x8, dual", hs, hd, d, 16, 8, 32, 8, 1, 1, SPO (16, 8), SPS * SPH / 2 + SPO (16, 8));
+      split_read ("part (16,8) 32x8, one pipe", hs, hd, d, 16, 8, 32, 8, 0, 1, SPO (16, 8), SPS * SPH / 2 + SPO (16, 8));
+      split_read ("part (32,16) 16x16, dual", hs, hd, d, 32, 16, 16, 16, 1, 1, SPO (32, 16), SPS * SPH / 2 + SPO (32, 16));
+      split_read ("part (16,8) 48x4, one pipe", hs, hd, d, 16, 8, 48, 4, 0, 1, SPO (16, 8), SPS * SPH / 2 + SPO (16, 8));
+      split_read ("part (0,16) 64x12, one pipe", hs, hd, d, 0, 16, 64, 12, 0, 1, SPO (0, 16), SPS * SPH / 2 + SPO (0, 16));
+      split_read ("part (48,0) 16x24, dual", hs, hd, d, 48, 0, 16, 24, 1, 1, SPO (48, 0), SPS * SPH / 2 + SPO (48, 0));
+    }
+  else
+    {
+      /* (kit 13, the second run) the parts present 0.13 asked of the
+	 RS on the ARMX6 when two split cases failed: each way */
+      static const struct { uint32_t x, y, w, h; } part[] = {
+	{ 16, 8, 224, 96 }, { 16, 16, 224, 104 }, { 0, 8, 256, 112 }, { 0, 8, 256, 8 },
+	{ 240, 16, 16, 104 }, { 0, 16, 16, 104 }, { 16, 16, 224, 96 }, { 16, 16, 224, 8 },
+	{ 0, 0, 256, 128 }, { 224, 0, 32, 128 }, { 0, 64, 256, 64 }, { 128, 8, 128, 16 },
+      };
+      for (unsigned k = 0; k < sizeof part / sizeof part[0]; k++)
+	for (int dual = 1; dual >= 0; dual--)
+	  {
+	    char what[64];
+	    if (dual && (part[k].h & 7))
+	      continue;
+	    snprintf (what, sizeof what, "part (%u,%u) %ux%u, %s", part[k].x, part[k].y, part[k].w,
+		      part[k].h, dual ? "dual" : "one pipe");
+	    uint32_t o = SPO (part[k].x, part[k].y);
+	    split_read (what, hs, hd, d, part[k].x, part[k].y, part[k].w, part[k].h, dual, 1, o, SPS * SPH / 2 + o);
+	  }
+    }
+  close_bo (hl);
+  close_bo (hs);
+  close_bo (hd);
+}
+
+static void
+split_test (void)
+{
+  spw = 64, sph = 32;
+  split_surface ();
+  spw = 256, sph = 128;
+  split_surface ();
+}
 
 static uint32_t __attribute__ ((noinline))
 read_words (const volatile uint32_t *p, uint32_t n)
@@ -839,7 +1163,7 @@ speed_test (void)
 int
 main (int argc, char **argv)
 {
-  int hang = 0, platform = 0, presents = 0, speeds = 0;
+  int hang = 0, platform = 0, presents = 0, speeds = 0, splits = 0;
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
       hang = 1;
@@ -847,6 +1171,8 @@ main (int argc, char **argv)
       presents = 1;
     else if (!strcmp (argv[i], "speed"))
       speeds = 1;
+    else if (!strcmp (argv[i], "split"))
+      splits = 1;
     else if (!strcmp (argv[i], "platform"))
       platform = 1;
     else if (!strcmp (argv[i], "-o") && i + 1 < argc)
@@ -863,7 +1189,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 12)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 13)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
@@ -938,6 +1264,11 @@ main (int argc, char **argv)
   if (speeds)
     {
       speed_test ();
+      goto done;
+    }
+  if (splits)
+    {
+      split_test ();
       goto done;
     }
 
@@ -1038,7 +1369,7 @@ done:
     sys_close (file);
   say ("\n");
   sys_status ();
-  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : presents ? " present" : speeds ? " speed" : "",
+  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : presents ? " present" : speeds ? " speed" : splits ? " split" : "",
        passed, failed);
   if (out)
     fclose (out);

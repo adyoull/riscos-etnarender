@@ -1065,33 +1065,69 @@ test_present (void)
   CHECK (gpu->pt[(ETNA_SCREEN_IOVA - GPU_MEM_START) / ETNA_PAGE] == SIM_SCREEN_PA);
   CHECK (sim.errors == 0);
 
-  /* ragged: the GPU does the 16x4 blocks inside, the CPU the edges
-     (written with the top byte FF), after the GPU's job */
-  screen (320, 240, 1280, 4, 1, 0, 0);
-  r[0] = (struct drm_riscos_present_rect) { 19, 5, 50, 30, 3, 1 };
-  p = base, p.rects = (uintptr_t) r, p.rect_count = 1;
-  int copies = sim.rs_copies;
-  CHECK (present (f, &p, 0) == 0 && p.out_sync > 0);
-  CHECK (sim.rs_copies == copies + 1);
-  CHECK (etna_fence_done (gpu, p.out_sync));	/* (the CPU's part waited for it) */
-  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 1, 1));
-  /* source x 16..47, y 4..27 by the GPU: screen x 32..63, y 8..31 */
-  CHECK (top (32, 8) == 0x80 && top (63, 31) == 0x80);
-  CHECK (top (31, 8) == 0xff && top (64, 8) == 0xff && top (32, 7) == 0xff && top (32, 32) == 0xff);
-  CHECK (top (19, 5) == 0xff && top (68, 34) == 0xff);
-  CHECK (gpu->stats.present_cpu_pixels == 50 * 30 - 32 * 24);
+  /* ragged: the GPU does the 16x4 blocks inside, the CPU the edges.
+     (0.13) The job's RS copies the blocks round the edges into a slot's
+     BO too, and the CPU copies them on when the job has ended (the top
+     byte as the source has it); with Debug 4's flag 128, as 0.06-0.12:
+     the CPU waits for the job and copies them from the source (written
+     with the top byte FF). */
+  int copies;
+  for (int way = 0; way < 2; way++)
+    {
+      screen (320, 240, 1280, 4, 1, 0, 0);
+      r[0] = (struct drm_riscos_present_rect) { 19, 5, 50, 30, 3, 1 };
+      p = base, p.rects = (uintptr_t) r, p.rect_count = 1;
+      gpu->present_debug = way == 1 ? PRESENT_DBG_SYNC : 0;
+      copies = sim.rs_copies;
+      uint32_t px = gpu->stats.present_cpu_pixels, waits = gpu->stats.present_waits;
+      int staged = way == 0;
+      sim.run_on_wait_only = 1;
+      CHECK (present (f, &p, 0) == 0 && p.out_sync > 0);
+      uint32_t pieces = 0;
+      for (int e = 0; e < ETNA_EDGE_SLOTS; e++)
+	if (gpu->edges[e].pending && gpu->edges[e].seq == p.out_sync)
+	  pieces = gpu->edges[e].n;
+      CHECK (pieces == (staged ? 4u : 0u));
+      CHECK (gpu->stats.present_waits == waits + !staged);
+      CHECK (staged ? !etna_fence_done (gpu, p.out_sync) : etna_fence_done (gpu, p.out_sync));
+      CHECK (wait_fence (f, p.out_sync, 10) == 0);
+      sim.run_on_wait_only = 0;
+      CHECK (sim.rs_copies == copies + 1 + (int) pieces);
+      CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 1, 1));
+      /* source x 16..47, y 4..27 by the GPU: screen x 32..63, y 8..31 */
+      CHECK (top (32, 8) == 0x80 && top (63, 31) == 0x80);
+      uint32_t edge = staged ? 0x80 : 0xff;
+      CHECK (top (31, 8) == edge && top (64, 8) == edge && top (32, 7) == edge && top (32, 32) == edge);
+      CHECK (top (19, 5) == edge && top (68, 34) == edge);
+      CHECK (gpu->stats.present_cpu_pixels == px + 50 * 30 - 32 * 24);
+      gpu->present_debug = 0;
+    }
 
-  /* out of step (dst_x - src_x not a multiple of 16): the CPU alone, no job */
-  screen (320, 240, 1280, 4, 1, 0, 0);
-  r[0] = (struct drm_riscos_present_rect) { 20, 8, 64, 32, 0, 0 };
-  r[1] = (struct drm_riscos_present_rect) { 100, 102, 32, 16, 0, 0 };	/* rows out of step */
-  p = base, p.rects = (uintptr_t) r, p.rect_count = 2;
-  copies = sim.rs_copies;
-  jobs0 = gpu->stats.jobs;
-  CHECK (present (f, &p, 0) == 0 && p.out_sync == 0);
-  CHECK (sim.rs_copies == copies && gpu->stats.jobs == jobs0);
-  CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 2, 1));
-  CHECK (top (20, 8) == 0xff);
+  /* out of step (dst_x - src_x not a multiple of 16): (0.13) each
+     rectangle's blocks staged by the RS in a job, the CPU copying them
+     on when it ends (the top byte as the source has it, as the GPU's
+     own copies leave it); with Debug 4's flag 128, the CPU alone from
+     the source, no job (the top byte FF) */
+  for (int sync = 0; sync < 2; sync++)
+    {
+      screen (320, 240, 1280, 4, 1, 0, 0);
+      r[0] = (struct drm_riscos_present_rect) { 20, 8, 64, 32, 0, 0 };
+      r[1] = (struct drm_riscos_present_rect) { 100, 102, 32, 16, 0, 0 };	/* rows out of step */
+      p = base, p.rects = (uintptr_t) r, p.rect_count = 2;
+      copies = sim.rs_copies;
+      jobs0 = gpu->stats.jobs;
+      uint32_t def = gpu->stats.present_deferred;
+      gpu->present_debug = sync ? PRESENT_DBG_SYNC : 0;
+      CHECK (present (f, &p, 0) == 0);
+      if (sync)
+	CHECK (p.out_sync == 0 && sim.rs_copies == copies && gpu->stats.jobs == jobs0);
+      else
+	CHECK (p.out_sync && wait_fence (f, p.out_sync, 10) == 0 && sim.rs_copies == copies + 2
+	       && gpu->stats.present_deferred == def + 1);
+      CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 2, 1));
+      CHECK (top (20, 8) == (sync ? 0xff : 0x80));
+      gpu->present_debug = 0;
+    }
 
   /* clipped at every side, several rectangles; one wholly off */
   screen (320, 240, 1280, 4, 1, 0, 0);
@@ -1206,28 +1242,50 @@ test_present (void)
     { DRM_RISCOS_PRESENT_SRC_TILED_4X4 | DRM_RISCOS_PRESENT_SRC_MULTI_PIPE, 128, 72 },
   };
   /* (0.12) 4 x 4 tiled goes straight to the screen (one RS resolve from
-     the tiles, the CPU reading the tiles for the rest); the others, and
-     4 x 4 with Debug 4's flag 64, through the staging buffer */
-  for (unsigned k = 0; k < sizeof lay / sizeof lay[0] + 2; k++)
+     the tiles); (0.13) so does split 4 x 4, and the ragged edges and the
+     rectangle out of step are staged by the job's own RS copies and
+     copied when it has ended, with no wait. The others, 4 x 4 with
+     Debug 4's flag 64, through the staging buffer; and all of them
+     again with flag 128, the CPU waiting and reading the source itself
+     (from the tiles or split halves when direct) */
+  unsigned nl = sizeof lay / sizeof lay[0];
+  for (unsigned k = 0; k < nl + 2 + nl; k++)
     {
-      unsigned i = k < sizeof lay / sizeof lay[0] ? k : k - sizeof lay / sizeof lay[0];
-      int via_staging = k >= sizeof lay / sizeof lay[0] || lay[i].layout != DRM_RISCOS_PRESENT_SRC_TILED_4X4;
-      gpu->present_debug = k >= sizeof lay / sizeof lay[0] ? PRESENT_DBG_STAGING : 0;
+      unsigned i = k < nl ? k : k < nl + 2 ? k - nl : k - nl - 2;
+      uint32_t dbg = k < nl ? 0 : k < nl + 2 ? PRESENT_DBG_STAGING : PRESENT_DBG_SYNC;
+      int direct = !(dbg & PRESENT_DBG_STAGING)
+	&& (lay[i].layout == DRM_RISCOS_PRESENT_SRC_TILED_4X4
+	    || lay[i].layout == (DRM_RISCOS_PRESENT_SRC_TILED_4X4 | DRM_RISCOS_PRESENT_SRC_MULTI_PIPE));
+      int split = direct && (lay[i].layout & DRM_RISCOS_PRESENT_SRC_MULTI_PIPE);
+      int via_staging = !direct;
+      int sync = (dbg & PRESENT_DBG_SYNC) != 0;
+      gpu->present_debug = dbg;
       uint32_t ts = lay[i].pw * 4, *tc;
       uint32_t th = new_bo (f, ts * lay[i].ph, &tc);
       fill_source ((uint8_t *) tc, DRM_FORMAT_XBGR8888, lay[i].layout, ts, lay[i].ph, sw, sh);
       screen (320, 240, 1280, 4, 1, 0, 0);
       r[0] = (struct drm_riscos_present_rect) { 16, 4, (int32_t) sw, (int32_t) sh, 0, 0 };
-      r[1] = (struct drm_riscos_present_rect) { 200, 150, 40, 20, 5, 7 };	/* the CPU */
+      r[1] = (struct drm_riscos_present_rect) { 200, 150, 40, 20, 5, 7 };	/* out of step */
       p = base, p.handle = th, p.flags = lay[i].layout, p.uif_height_or_stride = ts, p.pad = lay[i].ph;
       p.rects = (uintptr_t) r, p.rect_count = 2;
       copies = sim.rs_copies;
       int tiled = sim.rs_tiled_reads;
-      uint32_t waits = gpu->stats.present_waits, direct = gpu->stats.present_direct;
-      sim.run_on_wait_only = 1;				/* (so the CPU's part must wait) */
+      uint32_t waits = gpu->stats.present_waits, d4 = gpu->stats.present_direct;
+      uint32_t ds = gpu->stats.present_split_direct, def = gpu->stats.present_deferred;
+      sim.run_on_wait_only = 1;				/* (so a CPU part would have to wait) */
       uint32_t res = gpu->stats.present_resolves;
-      CHECK (present (f, &p, 0) == 0 && p.out_sync && wait_fence (f, p.out_sync, 10) == 0);
-      CHECK (sim.rs_copies == copies + (via_staging ? 2 : 1) && sim.rs_tiled_reads == tiled + 1);
+      CHECK (present (f, &p, 0) == 0 && p.out_sync);
+      /* the edges' pieces staged for this job */
+      uint32_t pieces = 0;
+      for (int e = 0; e < ETNA_EDGE_SLOTS; e++)
+	if (gpu->edges[e].pending && gpu->edges[e].seq == p.out_sync)
+	  pieces = gpu->edges[e].n;
+      CHECK (sync ? pieces == 0 : pieces >= 1);
+      CHECK (gpu->stats.present_waits == waits + (sync ? 1u : 0u));
+      CHECK (gpu->stats.present_deferred == def + (sync ? 0u : 1u));
+      CHECK (wait_fence (f, p.out_sync, 10) == 0);
+      CHECK (sim.rs_copies == copies + (via_staging ? 2 : 1) + (int) pieces);
+      CHECK (sim.rs_tiled_reads == tiled + 1 + (direct ? (int) pieces : 0));
       sim.run_on_wait_only = 0;
       if (via_staging)
 	{
@@ -1235,15 +1293,42 @@ test_present (void)
 	  CHECK (gpu->bos[gpu->staging_bo].last_write_seq == p.out_sync);
 	}
       else
-	CHECK (gpu->stats.present_resolves == res && gpu->stats.present_direct == direct + 1);
-      CHECK (gpu->stats.present_waits == waits + 1);
+	CHECK (gpu->stats.present_resolves == res && gpu->stats.present_direct == d4 + !split
+	       && gpu->stats.present_split_direct == ds + split);
+      for (int e = 0; e < ETNA_EDGE_SLOTS; e++)
+	CHECK (!gpu->edges[e].pending);
       CHECK (screen_ok ((uint8_t *) tc, p.format, lay[i].layout, ts, lay[i].ph, sw, sh, r, 2, 1));
       CHECK (sim.errors == 0);
       if (failures)
-	printf ("  (layout %x %ux%u%s)\n", lay[i].layout, lay[i].pw, lay[i].ph, via_staging ? ", staging" : "");
+	printf ("  (layout %x %ux%u%s)\n", lay[i].layout, lay[i].pw, lay[i].ph,
+		via_staging ? ", staging" : sync ? ", CPU waits" : "");
       close_bo (f, th);
     }
   gpu->present_debug = 0;
+
+  /* (0.13) more presents in flight than slots: the fifth finds none
+     free and waits for the oldest's job (its edges land), then stages
+     its own in that slot */
+  {
+    screen (320, 240, 1280, 4, 1, 0, 0);
+    r[0] = (struct drm_riscos_present_rect) { 19, 5, 50, 30, 3, 1 };
+    p = base, p.rects = (uintptr_t) r, p.rect_count = 1;
+    uint32_t def = gpu->stats.present_deferred, waits = gpu->stats.present_waits;
+    sim.run_on_wait_only = 1;
+    for (int k = 0; k < ETNA_EDGE_SLOTS + 1; k++)
+      CHECK (present (f, &p, 0) == 0 && p.out_sync);
+    CHECK (gpu->stats.present_deferred == def + ETNA_EDGE_SLOTS + 1 && gpu->stats.present_waits == waits + 1);
+    int still = 0;
+    for (int e = 0; e < ETNA_EDGE_SLOTS; e++)
+      still += gpu->edges[e].pending;
+    CHECK (still >= 1);			/* (the fifth's to come) */
+    CHECK (wait_fence (f, p.out_sync, 10) == 0);
+    for (int e = 0; e < ETNA_EDGE_SLOTS; e++)
+      CHECK (!gpu->edges[e].pending);
+    sim.run_on_wait_only = 0;
+    CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 1, 1));
+    CHECK (sim.errors == 0);
+  }
 
   /* order: the present runs after the program's drawing (one queue),
      and CPU_PREP to write the source waits for it */
@@ -1424,7 +1509,9 @@ test_present (void)
   r[1] = (struct drm_riscos_present_rect) { 16, 4, 0, 40, 0, 0 };
   p = base, p.rects = (uintptr_t) r, p.rect_count = 2;
   copies = sim.rs_copies;
-  CHECK (present (f, &p, 0) == 0 && p.out_sync == 0 && sim.rs_copies == copies);
+  /* (0.13) its blocks staged by the RS, copied when the job ends */
+  CHECK (present (f, &p, 0) == 0 && p.out_sync && wait_fence (f, p.out_sync, 10) == 0
+	 && sim.rs_copies == copies + 1);
   CHECK (screen_ok ((uint8_t *) cpu, p.format, 0, stride, 0, sw, sh, r, 2, 1));
   r[0] = (struct drm_riscos_present_rect) { 330, 4, 15, 40, 0, 0 };
   screen (320, 240, 1280, 4, 1, 0, 0);

@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 12		/* 0.12 */
+#define VERSION 14		/* 0.14 */
 #define SWI_BASE 0xC3D80
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -682,6 +682,12 @@ mod_service (regs *r)
 	if (dev->files[f].used && dev->files[f].owner && dev->files[f].owner == r->r[2])
 	  etna_close (dev, f);
       break;
+    case 0x4D:				/* (0.13) Service_PreModeChange */
+      /* presents' edges still to come were for this screen: dropped
+	 (the program's next frame draws the new one) */
+      if (inited)
+	etna_present_edges_drop (dev);
+      break;
     case 0x45:				/* Service_PreReset: no more interrupts */
       if (inited)
 	gpu_write (dev, VIVS_HI_INTR_ENBL, 0);
@@ -709,7 +715,10 @@ mod_final (int fatal)
   ticker (0);				/* (0.07) */
   deregister_risc3d ();
   if (dev && inited)
-    etna_fini (dev);
+    {
+      etna_present_edges_drop (dev);	/* (0.13) nothing copied to the screen from here on */
+      etna_fini (dev);
+    }
   inited = 0;
   if (vector_claimed)
     {
@@ -1477,6 +1486,13 @@ mod_command (int index, const char *tail, int argc)
   line ("  pixels by the CPU:   ", s->present_cpu_pixels);
   line ("  tiled, resolved:     ", s->present_resolves);
   line ("  tiled, to the screen:", s->present_direct);	/* (0.12) */
+  line ("  split, to the screen:", s->present_split_direct);	/* (0.13) */
+  write0 ("  edges when GPU done: ");	/* (0.13) */
+  write_dec (s->present_deferred);
+  write0 (" presents (");
+  write_dec (s->present_deferred_dropped);
+  write0 (" dropped for a new screen mode)");
+  newline ();
   line ("  waits for the GPU:   ", s->present_waits);
   write0 ("  screen mapped:       ");
   write_dec (s->screen_maps);

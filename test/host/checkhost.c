@@ -39,7 +39,7 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
   sim_dev (gpu);
   if (etna_init (gpu))
     return "the core didn't start";
-  *version = getenv ("SIM_OLDMODULE") ? 4 : 12;	/* (kit 12: P5b needs 0.12) */
+  *version = getenv ("SIM_OLDMODULE") ? 4 : 14;	/* (kit 13: P4's split cases and P5c need 0.13 on) */
   *model = gpu->identity.model;
   *revision = gpu->identity.revision;
   *hz = gpu->base_rate_core;

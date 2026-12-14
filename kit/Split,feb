@@ -1,0 +1,9 @@
+| Split: after Check has passed (kit 13). How the GC2000 lays out a split
+| (two-pipe) tiled picture, as Mesa draws them: one the processor wrote,
+| read back by the ARM, and parts of it read back by the processor, as
+| EtnaRender 0.13 does to present one. Takes a few seconds. Appends to
+| Results.
+RMEnsure EtnaRender 0.14 Error Run Check first
+WimpSlot -min 12000K -max 12000K
+Run <Obey$Dir>.EtnaCheck split -o <Obey$Dir>.Results
+EtnaRender { >> <Obey$Dir>.Results }

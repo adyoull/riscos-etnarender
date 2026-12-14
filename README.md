@@ -6,14 +6,15 @@ in the DualLite and Solo), written after Linux's etnaviv driver. It is a
 GPU driver for [RISC3D](https://github.com/adyoull/riscos-risc3d), as
 V3DRender is for the Raspberry Pi 4.
 
-**Status: 0.12, 13 December 2026. Runs on real hardware.** Tested on
+**Status: 0.14, 14 December 2026. Runs on real hardware.** Tested on
 an R-Comp ARMX6 (i.MX6 Quad, GC2000 rev 5108, RISC OS 5.31) with
 riscos-mesa's etnaviv (Mesa 26.1.6) through RISC3D: OpenGL 2.1, OpenGL
 ES 2.0 and 1.1 programs draw on the GPU (ClassiCube, YSFlight,
 ioquake3, the riscos-mesa tests), windows are presented by the GPU, and
-the test kit passes (Check 22/22, HangTest 14/14, Present 53/53, Speed
-18/18). glbench on the GPU is 1.5 to 6.7 times faster than software
-Mesa; its game scene goes from 20 to 103 frames a second.
+the test kit passes (kit 13: Check 22/22, Present 72/72, Split 47/47;
+kit 12: HangTest 14/14, Speed 18/18). glbench on the GPU is 1.5 to 6.7
+times faster than software Mesa; its game scene goes from 20 to 103
+frames a second.
 
 Since the first runs:
 - 0.07: the present (a frame copied to the screen by the GPU's resolve
@@ -26,6 +27,11 @@ Since the first runs:
   hangs programs met (about one in 200 jobs before, none since).
 - 0.12: a tiled frame goes straight to the screen in one pass (a
   640 x 480 present in 2.6 ms).
+- 0.13/0.14: a present no longer waits for the GPU: the job's own
+  copies stage the ragged edges, and the CPU copies them on when the
+  job ends (100 ragged 640 x 480 presents in 52 cs against 89). Mesa's
+  split (two-pipe) frames go straight to the screen too; the GC2000's
+  split layout was found on the ARMX6.
 
 The SWI chunk (&C3D80) and error block (&81D380) are still provisional
 (the allocation from ROOL is awaited). `docs/UNPROVEN.md` lists what the
@@ -48,7 +54,7 @@ The module refuses to start anywhere but on an i.MX6, without touching
 hardware that might not be there, because RISC3D's one package carries
 every GPU driver and loads the first that starts.
 
-## What is in 0.12
+## What is in 0.14
 
 - Identifying the core, reset, clock gating and set-up: Linux's
   functions, with Linux's text (`core/etna_hw.c`).
@@ -66,8 +72,10 @@ every GPU driver and loads the first that starts.
   register write, as Linux's mb() and writel() (the PL310 holds writes
   to uncached memory otherwise).
 - The present: a program's frame (linear or Mesa's tiled layouts) copied
-  to the screen's visible rectangles by the resolve engine, with the
-  CPU doing edges the engine can't (`core/etna_present.c`). Through
+  to the screen's visible rectangles by the resolve engine, 4x4 tiled
+  and split frames straight from their tiles; the edges the engine
+  can't place staged by it and copied by the CPU when the job ends, so
+  the request doesn't wait (`core/etna_present.c`). Through
   RISC3D_Present (driver reason 9) or V3DRender's 'R' 4 request.
 - The GPU's performance counters (RISC3D_Counters: 47 events, Linux's
   names) and statistics (`struct r3d_stats`), for !RISC3DStats.
@@ -82,7 +90,7 @@ every GPU driver and loads the first that starts.
   `Force`, `Early`, `NoRISC3D`, `Log <file>`; or `EtnaRender$Options`,
   `EtnaRender$Log`.
 
-Not in 0.12: MMU version 2 (so no i.MX8M; the i.MX6 QuadPlus if its
+Not in 0.14: MMU version 2 (so no i.MX8M; the i.MX6 QuadPlus if its
 core turns out to have it), the 2D (GC320) and vector (GC355) cores, a
 GPU copy at any screen position or scaled (that needs the 3D engine or
 the GC320), RISC3D_Reserve and RISC3D_Import (driver reasons 10 and
@@ -91,11 +99,12 @@ PRIME. See `docs/INTERFACE.md`.
 
 ## The test kit
 
-`out/EtnaRenderTest.zip` (kit 12): `Check` (the GPU's first tests and
+`out/EtnaRenderTest.zip` (kit 13): `Check` (the GPU's first tests and
 six performance counters), `HangTest` (a job that never ends is found
 and the GPU reset), `Present` (copies to the screen checked pixel by
 pixel, and timed), `Speed` (the ARM reading and writing GPU buffers;
-what a job costs). Each appends to `Results`; see the kit's ReadMe.
+what a job costs), `Split` (the GC2000's split layout, and the RS
+reading parts of it). Each appends to `Results`; see the kit's ReadMe.
 
 ## Building and testing
 
@@ -104,7 +113,7 @@ what a job costs). Each appends to `Results`; see the kit's ReadMe.
 `build.sh` builds and runs, on the build machine:
 
 - `out/sim`: the core against a simulated GC2000 whose front end really
-  reads the command stream (`test/host/simgpu.c`): 960 checks, with the
+  reads the command stream (`test/host/simgpu.c`): 1,148 checks, with the
   address and undefined-behaviour checkers on.
 - `out/checkhost`: the kit's EtnaCheck against the same simulation,
   with a two-pipe and (`SIM_GC880=1`) a one-pipe core, and

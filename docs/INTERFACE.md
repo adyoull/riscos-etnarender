@@ -180,18 +180,35 @@ struct drm_riscos_present
   - the GPU copies the whole 16 x 4 blocks of the source inside it,
     when the rectangle is *in step*: `dst_x - src_x` a multiple of 16
     and `dst_y - src_y` a multiple of 4;
-  - the CPU copies the rest (its ragged edges; all of a rectangle out of
-    step), after the GPU's job has finished.
+  - the rest (its ragged edges; all of a rectangle out of step) is
+    copied by the CPU. (0.13) The same job's RS copies the blocks round
+    those pixels into a staging BO of the driver's (one of four slots,
+    linear, in the screen's format), and the CPU copies them on to the
+    screen when the job has ended: from the GPU's interrupt, or wherever
+    the driver next finds the job done. The request doesn't wait for it.
+    When all four slots are waiting (a program presenting faster than
+    the GPU copies), the request waits for the oldest one's job first.
+    More than 96 pieces, or more than 65,536 pixels of blocks, in one
+    present: as before 0.13 (the request waits for the job, then the CPU
+    copies from the source). EtnaRender_Debug 4 flag 128
+    (PRESENT_DBG_SYNC) always does that.
   - So EGL gets an all-GPU present by putting its frame on the screen
     in step and in whole blocks. A window at any position is still
-    right, with the edges or all of it done by the CPU.
+    right; from 0.13 its present still doesn't hold the program up.
 - **Tiled sources.** (0.12) A 4x4 tiled source (flags 0x100 alone;
   layout 5) is resolved by the RS straight from the tiles to the screen,
-  each in-step rectangle in one pass; the CPU reads the ragged edges
-  from the tiles. Supertiled and split sources (layouts 6-8) are first
-  resolved whole (the padded frame) into a raster staging buffer of the
-  driver's, as Mesa programs it, and the copies come from there.
-  `*EtnaRender` counts both ("tiled, to the screen", "tiled, resolved").
+  each in-step rectangle in one pass. (0.13) So is a split 4x4 source at
+  32 bpp (flags 0x500; layout 7), from 16 x 8 places (the rows a
+  multiple of 8 in the source): both halves are read from the same
+  offset. Kit 13's probe found the GC2000's split layout: 8 x 4 blocks
+  shared between the two halves like a chessboard (half `((x / 8) ^
+  (y / 4)) & 1`); in each half a band of 8 rows takes `stride x 4`
+  bytes, and in it each 16 pixels across take four tiles, the band's
+  top block then its bottom one. Supertiled sources (layouts 6, 8) and
+  16 bpp split ones are first resolved whole (the padded frame) into a
+  raster staging buffer of the driver's, as Mesa programs it, and the
+  copies come from there. `*EtnaRender` counts each way ("tiled, to the
+  screen", "split, to the screen", "tiled, resolved").
 - **Pixels.** The GPU copies only between the same depth: 32 bpp to a
   32 bpp screen without alpha (R and B swapped by the RS when the orders
   differ), RGB565 to a 5:6:5 TRGB screen. The GPU leaves the top byte
@@ -219,8 +236,11 @@ struct drm_riscos_present
     with `DRM_ETNAVIV_WAIT_FENCE` (pipe 0), or 0 when there was no GPU
     part (done by the time the call returns). With the write-only
     request nothing is written back. `in_sync` must be 0.
-  - A present with a CPU part returns after the GPU's part has finished
-    and the CPU's is done. One that is all GPU returns at once.
+  - (0.13) A present returns once its job is queued; by the time its
+    fence has passed, the CPU's part is on the screen too. Only one that
+    falls back (above) returns after the GPU's part has finished and the
+    CPU's is done. A mode change (Service_PreModeChange) drops edges
+    still to come: the program's next frame draws the new screen.
 - **Return values:** 0; `rect_count` 0 is a check (of the screen, and
   the source if `handle` isn't 0) that copies nothing: 0 if a present
   would be taken. `-ENOTTY` not offered; `-EOPNOTSUPP` `VSYNC`;
@@ -230,8 +250,10 @@ struct drm_riscos_present
   `-EFAULT` rectangles with no pointer; `-ETIMEDOUT` the GPU's part
   didn't finish within 6 s (the CPU's part is then not done).
 - `*EtnaRender` shows presents, checks, refusals, rectangles, how many
-  the GPU copied, pixels the CPU copied, tiled resolves, waits and the
-  screen's mapping.
+  the GPU copied, pixels the CPU copied, tiled resolves, tiled and
+  split rectangles straight to the screen, presents whose edges were
+  copied when the job ended (and any dropped), waits and the screen's
+  mapping.
 
 ### Through RISC3D: driver reason 9 (RISC3D 0.16)
 
@@ -292,7 +314,7 @@ EtnaRender_Debug (&C3D85), for the kit only:
 | 0 | r1 = GPU address -> r0 = its page table entry |
 | 1 | -> r0 memory base, r1 command memory's GPU address, r2 page table PA, r3 bad page PA |
 | 3 | (0.05) r1 = file: that file's next job of 8 bytes or more is made to loop for ever (its first two words become a LINK to themselves), so that the hang watch and reset can be tested. r1 = 0 takes it back. A lone STALL doesn't hang a GC2000 |
-| 4 | (0.07) r1 = how presents are done, for testing on hardware (0: as they should be) -> r1 the old value. 1 the RS writes a BO the screen's size, the CPU copies it to the screen; 2 the screen through the linear window, not the MMU; 4 no dual-pipe split; 8 pipe 1's addresses not loaded; 16 no flush, stall and TS_MEM_CONFIG first; 32 no stall at the end; (0.12) 64 a 4x4 tiled source through the staging buffer, as 0.06-0.11 |
+| 4 | (0.07) r1 = how presents are done, for testing on hardware (0: as they should be) -> r1 the old value. 1 the RS writes a BO the screen's size, the CPU copies it to the screen; 2 the screen through the linear window, not the MMU; 4 no dual-pipe split; 8 pipe 1's addresses not loaded; 16 no flush, stall and TS_MEM_CONFIG first; 32 no stall at the end; (0.12) 64 a 4x4 tiled source (0.13: and a split one) through the staging buffer, as 0.06-0.11; (0.13) 128 the ragged edges copied before the request returns, as 0.06-0.12 |
 
 ## Mesa versions
 

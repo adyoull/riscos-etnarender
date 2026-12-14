@@ -176,6 +176,7 @@ recover (struct etna_dev *gpu, struct etna_job *guilty, int all)
 	}
     }
   etna_pctr_program (gpu);		/* (0.07) the reset set the counters back */
+  etna_present_edges (gpu);		/* (0.13) (failed jobs' too: what they staged) */
   etna_pump (gpu);
   plat_irq_restore (s);
 }
@@ -195,6 +196,9 @@ etna_service (struct etna_dev *gpu)
       etna_poll (gpu);
       plat_irq_restore (s);
     }
+
+  /* (0.13) presents' ragged edges whose jobs were found ended */
+  etna_present_edges (gpu);
 
   /* (0.07) the performance counters' totals */
   if (gpu->pctr.n)

@@ -217,6 +217,37 @@ struct etna_stats
   uint32_t cache_finis;			/* GEM_CPU_FINIs that did */
   uint32_t cache_skips;			/* (0.11) CPU_FINIs after a read-only CPU_PREP: nothing to clean */
   uint32_t present_direct;		/* (0.12) rectangles resolved from a tiled source straight to the screen */
+  /* 0.13 */
+  uint32_t present_deferred;		/* presents whose ragged edges were copied when their job ended */
+  uint32_t present_deferred_dropped;	/* such edges dropped (the mode changed first) */
+  uint32_t present_split_direct;	/* rectangles resolved from a split source straight to the screen */
+};
+
+/* (0.13) A present's ragged edges, copied by the CPU once its job has
+   ended (in the interrupt, or wherever the driver next finds the job
+   done) instead of the request waiting for it. The job's own RS copies
+   put the blocks round each edge into the slot's BO (linear, the
+   screen's format), so the program may draw into its frame again at
+   once; each piece is then a plain copy from there to the screen. */
+#define ETNA_EDGE_SLOTS 4
+#define ETNA_EDGE_PIECES 96
+#define ETNA_EDGE_MAX_PIXELS 65536u	/* in all a present's pieces' blocks: about 1 ms of copying, interrupts off */
+struct etna_edge_piece
+{
+  uint32_t dst;				/* byte offset on the screen */
+  uint32_t src, src_stride;		/* byte offset in the slot's BO, and its rows */
+  uint32_t roff;			/* where the blocks start in the BO */
+  uint16_t bytes, rows;
+  uint16_t rx, ry, rw, rh;		/* the blocks copied into the BO (source pixels) */
+};
+struct etna_edges
+{
+  int bo;				/* 0: none yet */
+  volatile uint8_t pending;		/* waiting for job seq */
+  uint32_t seq;
+  uint8_t *screen;			/* the screen's top left, a CPU address */
+  uint32_t screen_stride, used, n, log2bpp;
+  struct etna_edge_piece p[ETNA_EDGE_PIECES];
 };
 
 /* (0.06) The screen, as the platform finds it on each present. */
@@ -318,6 +349,7 @@ struct etna_dev
   uint32_t last_present_seq;		/* the last present's job */
   uint32_t present_debug;		/* (0.07) EtnaRender_Debug 4: PRESENT_DBG_* */
   int debug_bo;				/* (0.07) PRESENT_DBG_TO_BO's stand-in screen */
+  struct etna_edges edges[ETNA_EDGE_SLOTS];	/* (0.13) */
 
   /* (0.08) the performance counters */
   struct etna_pctr pctr;
@@ -331,7 +363,8 @@ struct etna_dev
 #define PRESENT_DBG_NO_PIPE1	8u	/* pipe 1's addresses not loaded (Mesa's way) */
 #define PRESENT_DBG_NO_LEAD	16u	/* no flush, stall and TS_MEM_CONFIG first */
 #define PRESENT_DBG_NO_TAIL	32u	/* no FE<-PE stall at the end */
-#define PRESENT_DBG_STAGING	64u	/* (0.12) tiled 4 x 4 through the staging buffer, as 0.06-0.11 */
+#define PRESENT_DBG_STAGING	64u	/* (0.12) tiled 4 x 4 (0.13: and split) through the staging buffer, as 0.06-0.11 */
+#define PRESENT_DBG_SYNC	128u	/* (0.13) the ragged edges copied before the request returns, as 0.06-0.12 */
 
 /* Errors are Linux's errno values, negated. */
 #define ETNA_ENOENT 2
@@ -439,10 +472,16 @@ struct etna_present_src
 struct etna_present_rect { int32_t dst_x, dst_y, width, height, src_x, src_y; };
 /* rects: n of them (0: only a check that a present would be taken), in
    screen pixels, clipped to the screen and the source. -> *fence: the
-   GPU's part's etnaviv fence, 0 if none (the CPU's part, if any, is
-   done on return). 0 or -errno. */
+   GPU's part's etnaviv fence, 0 if none. (0.13) The CPU's part, if
+   any, is done on return, or (when the GPU can stage it) by the time
+   the fence has passed. 0 or -errno. */
 int etna_present (struct etna_dev *gpu, int file, const struct etna_present_src *src,
 		  const struct etna_present_rect *rects, uint32_t n, uint32_t *fence);
+/* (0.13) the ragged edges of presents whose jobs have ended, copied (any
+   context: interrupts are turned off inside); and all of them dropped,
+   copied by nobody (a mode change; the module going) */
+void etna_present_edges (struct etna_dev *gpu);
+void etna_present_edges_drop (struct etna_dev *gpu);
 int etna_present_ioctl (struct etna_dev *gpu, int file, struct drm_riscos_present *p);
 /* (0.06) RISC3D's proposed present (driver reason 9: include/risc3d/
    r3d_present.h): the block's first size bytes (4 to 64) at p. Writes

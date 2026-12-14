@@ -29,7 +29,7 @@ module_start:
 	.word	flags - module_start
 
 title:	.asciz	"EtnaRender"
-help:	.asciz	"EtnaRender\t0.12 (13 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
+help:	.asciz	"EtnaRender\t0.14 (14 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
 swi_names:
 	.asciz	"EtnaRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
 	.align	2
@@ -64,11 +64,13 @@ flags:	.word	1				@ 32-bit compatible
 
 	.word	0				@ (no fast table)
 @ Service_PreReset (&45), Service_WimpCloseDown (&53),
-@ Service_ModulePostInit (&DA: RISC3D has arrived)
+@ Service_ModulePostInit (&DA: RISC3D has arrived),
+@ (0.13) Service_PreModeChange (&4D)
 service:
 	teq	r1, #0x53
 	teqne	r1, #0x45
 	teqne	r1, #0xDA
+	teqne	r1, #0x4D
 	movne	pc, lr
 	b	cm_service
 

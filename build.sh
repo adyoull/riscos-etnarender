@@ -40,12 +40,17 @@ tail -1 out/obj/checkhost-hang.txt
 # (kit 6) the present test against the model screen: the GPU's copy,
 # the CPU's (out of step, ragged edges), a tiled source, every step
 # passed; and on a 16 bpp screen (the CPU converting)
+# (kit 13: 10 rectangles at 32 bpp, the 3 split ones included; 7 at
+# 16 bpp, where the split layout isn't presented straight; P5c each way)
 for v in "" SIM_SCREEN16=1; do
+  n=10; [ -n "$v" ] && n=7
   env $v out/checkhost present > out/obj/checkhost-present.txt || { cat out/obj/checkhost-present.txt; exit 1; }
   grep -q "^EtnaCheck present: [0-9]* passed, 0 failed" out/obj/checkhost-present.txt \
     && grep -q "the probe answered 0" out/obj/checkhost-present.txt \
-    && [ "$(grep -c "passed: every pixel of the rectangle has the colour" out/obj/checkhost-present.txt)" = 7 ] \
-    && [ "$(grep -c "passed: the pixels just outside each edge unchanged" out/obj/checkhost-present.txt)" = 7 ] \
+    && [ "$(grep -c "passed: every pixel of the rectangle has the colour" out/obj/checkhost-present.txt)" = "$n" ] \
+    && [ "$(grep -c "passed: the pixels just outside each edge unchanged" out/obj/checkhost-present.txt)" = "$n" ] \
+    && { [ -n "$v" ] || grep -q "passed: every request's edges staged" out/obj/checkhost-present.txt; } \
+    && grep -q "the CPU waiting (as before 0.13): the requests" out/obj/checkhost-present.txt \
     && grep -q "straight to the screen: 100 in" out/obj/checkhost-present.txt \
     && grep -q "through the staging buffer (as before 0.12): 100 in" out/obj/checkhost-present.txt \
     && grep -q "passed: the last one is on the screen" out/obj/checkhost-present.txt \
@@ -130,7 +135,7 @@ cp "out/EtnaRender,ffa" out/obj/
 # nothing looked. An empty Obey file runs without a word.)
 ver=$(sed -n 's/^#define VERSION \([0-9]*\).*/\1/p' riscos/module.c)
 vs=$(printf "0.%02d" "$ver")		# (0.10: two digits)
-for f in kit/Check,feb kit/CheckForce,feb kit/HangTest,feb kit/Present,feb kit/Speed,feb; do
+for f in kit/Check,feb kit/CheckForce,feb kit/HangTest,feb kit/Present,feb kit/Speed,feb kit/Split,feb; do
   grep -q "EtnaCheck" "$f" && grep -q "RMEnsure EtnaRender $vs " "$f" \
     || { echo "kit: $f is empty or names another version than $vs"; exit 1; }
 done
@@ -140,15 +145,15 @@ kit=$(sed -n '1s/^EtnaRender test kit \([0-9]*\) .*/\1/p' kit/ReadMe,fff)
 grep -q "hardware test kit $kit)" kit/src/etnacheck.c || { echo "kit: EtnaCheck's banner names another kit than $kit"; exit 1; }
 if grep -n "^| (0\.[0-9][0-9])" kit/*,feb | grep -v "($vs)"; then echo "kit: an Obey comment names an older version"; exit 1; fi
 python3 tools/mkkit.py out/EtnaRenderTest.zip EtnaRenderTest kit/ReadMe,fff kit/Check,feb \
-  kit/CheckForce,feb kit/HangTest,feb kit/Present,feb kit/Speed,feb "out/obj/EtnaCheck,ff8" "out/obj/EtnaRender,ffa"
+  kit/CheckForce,feb kit/HangTest,feb kit/Present,feb kit/Speed,feb kit/Split,feb "out/obj/EtnaCheck,ff8" "out/obj/EtnaRender,ffa"
 python3 - out/EtnaRenderTest.zip <<'PY'
 import sys, zipfile
 z = zipfile.ZipFile(sys.argv[1])
 empty = [i.filename for i in z.infolist() if not i.filename.endswith("/") and i.file_size < 100]
 names = sorted(i.filename.split("/")[-1] for i in z.infolist() if not i.filename.endswith("/"))
-if empty or names != ["Check", "CheckForce", "EtnaCheck", "EtnaRender", "HangTest", "Present", "ReadMe", "Speed"]:
+if empty or names != ["Check", "CheckForce", "EtnaCheck", "EtnaRender", "HangTest", "Present", "ReadMe", "Speed", "Split"]:
     sys.exit("kit: the zip isn't right: empty %s, files %s" % (empty, names))
-print("kit: eight files, none empty")
+print("kit: nine files, none empty")
 PY
 ls -la "out/EtnaRender,ffa" out/EtnaRenderTest.zip
 # (delivered kits are numbered at delivery)

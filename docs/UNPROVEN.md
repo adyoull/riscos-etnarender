@@ -167,9 +167,16 @@ loading); that works on the GC2000.
 19. **The tiled resolve.** 4x4 tiles are Mesa's layout, modelled exactly;
     SETTLED on the ARMX6 (kit 12's patterned sources, resolved straight
     to the screen from 0.12, right pixel by pixel).
-    Supertiled and split layouts are modelled with the model's own
-    arrangement (Mesa has no CPU formula): the host test checks the
-    states and addresses, not the pixels' order on a real GC2000.
+    Split 4x4: SETTLED on the ARMX6 (kit 13, 14 Dec 2026). The probe
+    had the RS write a split surface as Mesa does, read it with the CPU
+    (every pixel of a 64 x 32 and a 256 x 128 surface where the layout
+    in docs/INTERFACE.md puts it), and read 30 parts back with the RS
+    from 16 x 8 places, dual and single pipe, all right. 0.14's split
+    presents passed in step, ragged and out of step. The model now uses
+    that layout. Supertiled and split supertiled are still the model's
+    own arrangement: the host test checks the states and addresses,
+    not the pixels' order on a real GC2000. Split at 16 bpp isn't
+    known, so it still goes through the staging buffer.
 20. **SWAP_RB** between 32-bit formats is Mesa's; the GPU's top byte is
     the source's (X8R8G8B8 to A8R8G8B8 might set it to FF, but Mesa never
     asks the RS to convert, so it isn't relied on: alpha screens go by
@@ -178,6 +185,14 @@ loading); that works on the GC2000.
     put R at the top at 16 bpp as at 32, and bit 7 to mean 5:6:5. A
     C64K screen showing red and blue swapped would mean the opposite
     (V3DRender met this once).
+21a. **(0.13) The ragged edges copied from the interrupt.** SETTLED on
+    the ARMX6 (kit 13 with 0.14): staged by the job's RS, cleaned and
+    invalidated with the range ARMop and copied in the interrupt, right
+    pixel by pixel in every ragged and out-of-step case of P3 and P4.
+    100 back-to-back ragged 640 x 480 presents: 52 cs staged against 89
+    cs with the request waiting. What isn't measured: the interrupt's
+    time with interrupts off (at most 65,536 pixels of blocks; a
+    1280 x 720 window's edges are about 5,000).
 22. **A mode change while a present is on the GPU.** The present
     finishes its last job before mapping a moved screen, but a mode
     change itself doesn't wait for it: a job queued just before could

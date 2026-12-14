@@ -1,5 +1,59 @@
 # Changes
 
+## 0.14 (14 December 2026) - presents that don't wait; split frames straight to the screen
+
+riscos-mesa (`2026-12-14-mesa-etnarender-lock-present-asks.md`): ReelEGL's
+scaled 1280 x 720 picture through 0.12's present runs at 20 pictures a
+second. Its window isn't on the 16 x 4 grid, so the CPU copies about
+5,000 edge pixels a present, and 0.12 waited for the whole GPU job (about
+25 ms) before copying them: every present was synchronous, and 29test17's
+"no wait after the present" couldn't take effect.
+
+- **Ask 1 done: the edges without holding the request.** The present's
+  job now also has the RS copy the 16 x 4 (split: 16 x 8) blocks round
+  each ragged edge, and all of a rectangle out of step, into a staging
+  BO of the driver's (four slots, cached where the platform offers it).
+  When the job ends, the CPU cleans and invalidates that BO and copies
+  the pieces on to the screen: from the GPU's interrupt (no SWI: the
+  range ARMop directly, plat_cache_clean_inval_irq), from the service
+  routine's look, or from a reset. The request returns once the job is
+  queued. With all four slots waiting the request waits for the oldest
+  one's job (so a program is held back by at most four presents, its
+  edges still staged). Over 96 pieces or 65,536 pixels of blocks: as
+  before. EtnaRender_Debug 4 flag 128 (PRESENT_DBG_SYNC) keeps 0.12's
+  way. A present that has to copy from the source itself first waits
+  for any earlier present's edges still to come, so they land in order.
+  Service_PreModeChange drops edges still to come; so does the module's
+  end. Stats appended: present_deferred, present_deferred_dropped,
+  present_split_direct. *EtnaRender: "split, to the screen:" and "edges
+  when GPU done:".
+- **Ask 2 done: a split source straight to the screen.** A split 4 x 4
+  source at 32 bpp (flags 0x500, layout 7) is resolved from 16 x 8
+  places in the source by the RS, both halves from the same offset
+  (src_off, cpu_tiled 2). The layout was found on the ARMX6 by kit 13's
+  probe (8 x 4 blocks shared like a chessboard between the halves; in
+  each half an 8-row band takes stride x 4 bytes; each 16 pixels across
+  take four tiles, the band's top block then its bottom one): every
+  pixel of a 64 x 32 and a 256 x 128 surface the RS wrote, and 30 parts
+  read back by the RS, dual and single pipe. 16 bpp split and
+  supertiled sources still go through the staging buffer; flag 64 sends
+  split there too.
+- 0.13 was this without the wait for the oldest slot (a request finding
+  all four waiting fell back to 0.12's way: 20 of P5c's 100). It ran
+  kit 13 on the ARMX6 once (Check 22/22, Present 67/72: the two split
+  cases that failed were under the kit's own output window, which
+  redraws over them) and was not delivered.
+- Kit 13: `Split` (the probe); Present P4 adds split sources in step,
+  ragged and out of step (placed clear of the kit's own output window,
+  which on the ARMX6 covers x 640-1280, y 318-858), and P5c times 100
+  ragged 640 x 480 presents with the edges staged and with the request
+  waiting. On the ARMX6 with 0.14: Check 22/22, Present 72/72 (P5c:
+  52 cs against 89, all 100 staged), Split 47/47 (with 0.13 loaded: the probe doesn't use the present).
+- The host model's split layout is now the one found (it was the
+  model's own guess), and it writes split surfaces as the kit makes
+  them; tests for both ways of every present, running out of slots,
+  and the edges copied from the emulator's interrupt.
+
 ## Documents (13 December 2026, after 0.12)
 
 - README: the status now (0.12, runs on the ARMX6 with riscos-mesa's

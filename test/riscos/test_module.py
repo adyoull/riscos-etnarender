@@ -1203,7 +1203,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 12 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 14 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1695,7 +1695,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.12: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.14: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2221,19 +2221,42 @@ def presents():
     pte = m.word(pt["base"] + ((0xF0000000 - 0x80000000) >> 12) * 4)
     check(pte == SCREEN_PA, "the screen mapped at &F0000000 (&%08x)" % pte)
 
-    # ragged: the edges by the CPU, after the GPU's job
+    # ragged: (0.13) the GPU the middle, and the blocks round the edges
+    # into a slot's BO in the same job; the CPU copies the edges on from
+    # there when the job ends (in the interrupt), so the request doesn't
+    # wait (top byte the source's everywhere). With Debug 4 flag 128, as
+    # 0.06-0.12: the CPU waits, then copies them from the source (FF).
     m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
     rect = (35, 18, 60, 30, 3, 2)
+    c0 = m.rs_copies
     r, sync = present(rects=[rect])
-    check(r == 0 and sync > 0 and m.rs_copies == 2, "ragged: a GPU part (%d)" % r)
+    check(r == 0 and sync > 0 and wait_fence(mod, f, sync, 50) == 0, "ragged: a job (%d)" % r)
+    check(m.rs_copies == c0 + 4, "... the middle and three edges' blocks by the GPU (%d)" % (m.rs_copies - c0))
+    check(screen_ok(rect, (35, 18, 95, 48)), "... edges copied when it ended, from what the GPU staged")
+    out, e = mod.swi(5, {0: 4, 1: 128})
+    m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+    c0 = m.rs_copies
+    r, sync = present(rects=[rect])
+    check(e is None and r == 0 and sync > 0 and m.rs_copies == c0 + 1, "flag 128: a GPU part only (%d)" % r)
     check(wait_fence(mod, f, sync) == 0, "... already finished (the CPU waited for it)")
     check(screen_ok(rect, (48, 20, 80, 48)), "... edges by the CPU (top byte FF), the middle by the GPU")
 
-    # out of step: the CPU alone
+    # out of step: flag 128, the CPU alone; (0.13) otherwise the RS stages
+    # its blocks and the CPU copies them on when the job ends
     m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
     rect = (37, 16, 40, 20, 0, 0)
-    check(present(rects=[rect]) == (0, 0) and m.rs_copies == 2, "out of step: no job")
+    c0 = m.rs_copies
+    check(present(rects=[rect]) == (0, 0) and m.rs_copies == c0, "out of step, flag 128: no job")
     check(screen_ok(rect), "... the CPU copied it")
+    mod.swi(5, {0: 4, 1: 0})
+    m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+    r, sync = present(rects=[rect])
+    rw = wait_fence(mod, f, sync, 50) if sync else -1
+    check(r == 0 and sync > 0 and m.rs_copies == c0 + 1 and rw == 0, "out of step: staged by the GPU (%d, %d, %d, %s)" % (r, sync, m.rs_copies - c0, m.gpu_errors[:3]))
+    check(screen_ok(rect, (37, 16, 77, 36)), "... copied when it ended")
+    m.output = ""
+    mod.command("EtnaRender")
+    check("  edges when GPU done: 2 presents (0 dropped" in m.output, "*EtnaRender counts them")
 
     # a tiled source: (0.12) straight to the screen, one RS resolve from
     # the tiles; with Debug 4 flag 64, resolved into the staging buffer
@@ -2248,20 +2271,29 @@ def presents():
     m.uc.mem_write(tcpu, bytes(tiled))
     m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
     rect = (16, 8, sw, sh, 0, 0)
+    c0 = m.rs_copies
     r, sync = present(flags=0x100, rects=[rect], handle=th, st=ts, pad=sh)
     check(r == 0 and wait_fence(mod, f, sync, 50) == 0, "a tiled source (%d)" % r)
-    check(m.rs_copies == 3 and not m.gpu_errors, "... one resolve, straight to the screen: %s" % m.gpu_errors[:3])
+    check(m.rs_copies == c0 + 1 and not m.gpu_errors, "... one resolve, straight to the screen: %s" % m.gpu_errors[:3])
     check(screen_ok(rect, (16, 8, 16 + sw, 8 + sh)), "... the frame untiled on the screen")
     m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
-    rect = (35, 18, 60, 30, 3, 2)                 # ragged: the CPU reads the tiles for the edges
+    rect = (35, 18, 60, 30, 3, 2)                 # ragged: the edges' blocks staged from the tiles
+    c0 = m.rs_copies
     r, sync = present(flags=0x100, rects=[rect], handle=th, st=ts, pad=sh)
-    check(r == 0 and wait_fence(mod, f, sync, 50) == 0 and m.rs_copies == 4, "a tiled source, ragged (%d)" % r)
+    check(r == 0 and wait_fence(mod, f, sync, 50) == 0 and m.rs_copies == c0 + 4, "a tiled source, ragged (%d)" % r)
+    check(screen_ok(rect, (35, 18, 95, 48)), "... the middle and the edges' blocks from the tiles by the GPU")
+    mod.swi(5, {0: 4, 1: 128})
+    m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
+    c0 = m.rs_copies
+    r, sync = present(flags=0x100, rects=[rect], handle=th, st=ts, pad=sh)
+    check(r == 0 and wait_fence(mod, f, sync, 50) == 0 and m.rs_copies == c0 + 1, "... flag 128 (%d)" % r)
     check(screen_ok(rect, (48, 20, 80, 48)), "... edges by the CPU from the tiles, the middle by the GPU")
     out, e = mod.swi(5, {0: 4, 1: 64})            # EtnaRender_Debug 4: through the staging buffer
     m.uc.mem_write(SCREEN_LOG, b"\x5A" * SCREEN_BYTES)
     rect = (16, 8, sw, sh, 0, 0)
+    c0 = m.rs_copies
     r, sync = present(flags=0x100, rects=[rect], handle=th, st=ts, pad=sh)
-    check(e is None and r == 0 and wait_fence(mod, f, sync, 50) == 0 and m.rs_copies == 6 and not m.gpu_errors,
+    check(e is None and r == 0 and wait_fence(mod, f, sync, 50) == 0 and m.rs_copies == c0 + 2 and not m.gpu_errors,
           "... flag 64: a resolve and a copy: %s" % m.gpu_errors[:3])
     check(screen_ok(rect, (16, 8, 16 + sw, 8 + sh)), "... the frame untiled on the screen")
     mod.swi(5, {0: 4, 1: 0})

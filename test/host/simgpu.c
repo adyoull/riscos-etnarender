@@ -151,11 +151,27 @@ fe_ptr (uint32_t addr)
    address), each laid out as the frame would be. So a test of the
    supertile and split cases checks the driver's arithmetic and register
    programming against Mesa's, not the hardware's memory layout. */
+static uint32_t
+split_in_half (uint32_t stride, uint32_t bpp, uint32_t x, uint32_t y)
+{
+  return (y >> 3) * stride * 4 + ((x >> 4) * 4 + ((y >> 2) & 1) * 2 + ((x >> 2) & 1)) * 16 * bpp
+    + ((y & 3) * 4 + (x & 3)) * bpp;
+}
+
 uint32_t
 sim_layout_offset (uint32_t layout, uint32_t stride, uint32_t padded_h,
 		   uint32_t bpp, uint32_t x, uint32_t y)
 {
   uint32_t base = 0;
+  if ((layout & DRM_RISCOS_PRESENT_SRC_MULTI_PIPE) && !(layout & DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64))
+    {
+      /* (0.13) split 4 x 4, as kit 13's probe found the GC2000 lays it
+	 out: 8 x 4 blocks shared like a chessboard between the halves; in
+	 each, a band of 8 rows takes stride x 4 bytes, each 16 pixels
+	 across 4 tiles (the band's top block, then its bottom one) */
+      base = (((x >> 3) ^ (y >> 2)) & 1) * stride * padded_h / 2;
+      return base + split_in_half (stride, bpp, x, y);
+    }
   if (layout & DRM_RISCOS_PRESENT_SRC_MULTI_PIPE)
     {
       if (y >= padded_h / 2)
@@ -200,7 +216,11 @@ rs_copy (void)
     return bad ("RS copy: format not modelled", config);
   if ((config & VIVS_RS_CONFIG_SWAP_RB) && bpp != 4)
     return bad ("RS copy: swap on 16 bits (not modelled)", config);
-  if ((config & VIVS_RS_CONFIG_DEST_TILED) || (dstride & (VIVS_RS_DEST_STRIDE_TILING | VIVS_RS_DEST_STRIDE_MULTI)))
+  /* (kit 13) a split 4 x 4 destination, as Mesa writes one (the kit
+     makes its split sources so): the layout as found on the GC2000 */
+  int dsplit = (config & VIVS_RS_CONFIG_DEST_TILED) && (dstride & VIVS_RS_DEST_STRIDE_MULTI)
+    && !(dstride & VIVS_RS_DEST_STRIDE_TILING) && !(config & VIVS_RS_CONFIG_SOURCE_TILED);
+  if (!dsplit && ((config & VIVS_RS_CONFIG_DEST_TILED) || (dstride & (VIVS_RS_DEST_STRIDE_TILING | VIVS_RS_DEST_STRIDE_MULTI))))
     return bad ("RS copy: tiled destination (not modelled)", dstride);
   if (config & (VIVS_RS_CONFIG_DOWNSAMPLE_X | VIVS_RS_CONFIG_DOWNSAMPLE_Y | VIVS_RS_CONFIG_FLIP))
     return bad ("RS copy: downsample or flip (not modelled)", config);
@@ -221,6 +241,12 @@ rs_copy (void)
 	return bad ("RS copy: tiled stride not 4 rows", ss);
       ss >>= 2;
     }
+  if (dsplit)
+    {
+      if (ds & 3)
+	return bad ("RS copy: split stride not 4 rows", ds);
+      ds >>= 2;
+    }
   uint32_t off1 = two ? sim.state[VIVS_RS_PIPE_OFFSET (1) / 4] : 0;
   uint32_t y1 = off1 >> 16;
   int pipes = two && y1 ? 2 : 1;
@@ -230,7 +256,11 @@ rs_copy (void)
     return bad ("RS copy: dual pipe mode on a height not a multiple of 8 (Mesa never asks it)", height * 2);
   if (pipes == 2 && y1 != height)
     return bad ("RS copy: pipe 1 doesn't start where pipe 0 ends", off1);
-  if (multi && pipes != 2)
+  /* (0.13) a split 4 x 4 source: each pixel from its half's address,
+     placed by its window position (kit 13: single pipe mode reads it
+     too); split supertiled stays the model's own, dual pipe only */
+  int split4 = multi && layout == DRM_RISCOS_PRESENT_SRC_TILED_4X4;
+  if (multi && !split4 && pipes != 2)
     return bad ("RS copy: split source in single pipe mode", sstride);
   if ((height * pipes) & 3)
     return bad ("RS copy: height not a multiple of 4", height);
@@ -254,12 +284,23 @@ rs_copy (void)
 	for (uint32_t x = 0; x < width; x++)
 	  {
 	    uint32_t so = sim_layout_offset (layout, ss, 0, bpp, x, sy0 + y);
-	    uint8_t *sp = sim_gpu_ptr (src + so, 0);
-	    uint8_t *dp = sim_gpu_ptr (dst0 + (ybase + y) * ds + x * bpp, 1);
+	    uint32_t sa = src;
+	    if (split4)
+	      {
+		uint32_t wy = ybase + y;
+		sa = sim.state[VIVS_RS_PIPE_SOURCE_ADDR (((x >> 3) ^ (wy >> 2)) & 1) / 4];
+		so = split_in_half (ss, bpp, x, wy);
+	      }
+	    uint8_t *sp = sim_gpu_ptr (sa + so, 0);
+	    uint32_t da = dst0 + (ybase + y) * ds + x * bpp;
+	    if (dsplit)
+	      da = sim.state[VIVS_RS_PIPE_DEST_ADDR (((x >> 3) ^ ((ybase + y) >> 2)) & 1) / 4]
+		   + split_in_half (ds, bpp, x, ybase + y);
+	    uint8_t *dp = sim_gpu_ptr (da, 1);
 	    if (!sp)
-	      return bad ("RS copy: read through an unmapped page", src + so);
+	      return bad ("RS copy: read through an unmapped page", sa + so);
 	    if (!dp)
-	      return bad ("RS copy: write through an unmapped page", dst0 + (ybase + y) * ds + x * bpp);
+	      return bad ("RS copy: write through an unmapped page", da);
 	    if (bpp == 2)
 	      dp[0] = sp[0], dp[1] = sp[1];
 	    else if (config & VIVS_RS_CONFIG_SWAP_RB)
@@ -634,6 +675,15 @@ etna_wr (struct etna_dev *gpu, uint32_t reg, uint32_t val)
       sim.pc = sim.regs[VIVS_FE_COMMAND_ADDRESS / 4];
     }
   sim.regs[reg / 4] = val;
+}
+
+void plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes);
+
+/* (0.13) as in the interrupt: the same checks */
+void
+plat_cache_clean_inval_irq (struct etna_dev *gpu, const void *p, uint32_t bytes)
+{
+  plat_cache_clean_inval (gpu, p, bytes);
 }
 
 int

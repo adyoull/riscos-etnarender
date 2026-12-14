@@ -1,4 +1,4 @@
-EtnaRender test kit 12 (EtnaRender 0.12, 13 December 2026)
+EtnaRender test kit 13 (EtnaRender 0.14, 14 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -84,7 +84,8 @@ P3 Rectangles not lined up with the processor's grid (copied by the
 P4 A picture in the processor's own (tiled) layout, checked; then
    (kit 12) patterned pictures, tiled and linear, in step and with
    ragged edges, checked pixel by pixel (each pixel must come from the
-   right place)
+   right place); (kit 13) and split ones (the two-pipe layout Mesa
+   draws in on this processor), in step, ragged and out of step
 P5 200 presents of 640 x 480, timed. The area is made green first: a
    pixel still green afterwards is one the processor didn't write. A
    window under the area that redraws itself meanwhile paints over the
@@ -92,7 +93,18 @@ P5 200 presents of 640 x 480, timed. The area is made green first: a
 P5b (kit 12) 100 presents of a 640 x 480 tiled picture, timed two ways:
    straight to the screen (EtnaRender 0.12) and through a staging
    buffer (as before)
+P5c (kit 13) 100 presents of a 640 x 480 tiled picture with ragged
+   edges, timed two ways: the edges staged by the processor and copied
+   when its job ends, so the request doesn't wait (EtnaRender 0.13),
+   and the ARM waiting and copying them (as before)
 P6 The desktop asked to redraw where the rectangles were
+
+What Split tests (kit 13)
+-------------------------
+How the processor lays out a "split" picture (shared between its two
+pixel pipes, as Mesa draws them here): one it wrote is read back by
+the ARM and every pixel's place checked, then parts of it are read
+back by the processor from the places EtnaRender 0.13 uses.
 
 What Speed tests (kit 9)
 ------------------------

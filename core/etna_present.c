@@ -62,7 +62,7 @@ struct psrc
   uint32_t layout;			/* F_TILED, F_SUPER, F_MULTI */
   uint32_t padded_w, padded_h;		/* tiled: the source's padded size */
   uint32_t src_stride;			/* the program's BO's own stride */
-  uint32_t cpu_tiled;			/* (0.12) the CPU reads the BO itself in 4 x 4 tiles */
+  uint32_t cpu_tiled;			/* (0.12) the CPU reads the BO itself: 1 in 4 x 4 tiles, (0.13) 2 split */
 };
 
 /* (0.12) a source pixel's byte offset: linear, or in Mesa's 4 x 4 tiled
@@ -73,8 +73,19 @@ src_off (const struct psrc *s, int32_t x, int32_t y)
 {
   if (!s->cpu_tiled)
     return (size_t) y * s->stride + ((size_t) x << s->log2bpp);
-  return (size_t) (y >> 2) * s->stride * 4 + ((size_t) (x >> 2) << (s->log2bpp + 4))
-	 + ((size_t) ((y & 3) * 4 + (x & 3)) << s->log2bpp);
+  size_t in_tile = (size_t) ((y & 3) * 4 + (x & 3)) << s->log2bpp;
+  if (s->cpu_tiled == 1)
+    return (size_t) (y >> 2) * s->stride * 4 + ((size_t) (x >> 2) << (s->log2bpp + 4)) + in_tile;
+  /* (0.13) split, as kit 13's probe found the GC2000 lays it out (13
+     Dec 2026: every pixel of a 64 x 32 surface the RS wrote, and parts
+     read back): 8 x 4 blocks shared between the two halves like a
+     chessboard; in each half a band of 8 rows takes stride x 4 bytes,
+     and in it each 16 pixels across take 4 tiles, the block from the
+     band's first 4 rows and then the one from its last 4. So from x a
+     multiple of 16 and y of 8, both halves start at the same offset. */
+  size_t half = (size_t) (((x >> 3) ^ (y >> 2)) & 1) * s->stride * s->padded_h / 2;
+  return half + (size_t) (y >> 3) * s->stride * 4
+    + ((size_t) ((x >> 4) * 4 + ((y >> 2) & 1) * 2 + ((x >> 2) & 1)) << (s->log2bpp + 4)) + in_tile;
 }
 
 /* Clip one rectangle to the screen and to the source. 0: nothing left. */
@@ -276,6 +287,14 @@ etna_present_fini (struct etna_dev *gpu)
   if (gpu->debug_bo)
     etna_bo_put (gpu, gpu->debug_bo);
   gpu->debug_bo = 0;
+  /* (0.13) the edges' slots: anything still to come dropped */
+  etna_present_edges_drop (gpu);
+  for (int k = 0; k < ETNA_EDGE_SLOTS; k++)
+    {
+      if (gpu->edges[k].bo)
+	etna_bo_put (gpu, gpu->edges[k].bo);
+      gpu->edges[k].bo = 0;
+    }
 }
 
 /* ---- the CPU's part ---- */
@@ -467,6 +486,175 @@ check_screen (struct etna_dev *gpu, struct etna_screen *scr)
   return 0;
 }
 
+/* ---- (0.13) the ragged edges, staged by the GPU ---- */
+
+/* A slot free for a present's edges. With all of them waiting (a
+   program presenting faster than the GPU copies), the oldest one's job
+   is waited for: the edges stay staged, and the program is held back
+   no more than a queue of ETNA_EDGE_SLOTS presents. 0 if that wait
+   fails (the job hung): the caller then waits and copies itself. */
+static struct etna_edges *
+edge_slot (struct etna_dev *gpu)
+{
+  for (int pass = 0; pass < 2; pass++)
+    {
+      for (int k = 0; k < ETNA_EDGE_SLOTS; k++)
+	if (!gpu->edges[k].pending)
+	  return &gpu->edges[k];
+      etna_present_edges (gpu);	/* (some may have ended) */
+    }
+  struct etna_edges *old = &gpu->edges[0];
+  for (int k = 1; k < ETNA_EDGE_SLOTS; k++)
+    if ((int32_t) (gpu->edges[k].seq - old->seq) < 0)
+      old = &gpu->edges[k];
+  uint32_t t = plat_time_cs () + ETNA_HARD_TIMEOUT_CS + 100;
+  struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
+  gpu->stats.present_waits++;
+  if (etna_wait_fence (gpu, old->seq, &ts))
+    return 0;
+  etna_present_edges (gpu);
+  return old->pending ? 0 : old;
+}
+
+/* One piece: the source's pixels (px, py) pw x ph, to the screen at (dx,
+   dy), from the blocks (rx, ry) rw x rh round them (16 x bh aligned),
+   which the RS copies into the slot's BO. 0: no room, or those blocks
+   aren't all in the source. */
+static int
+edge_add (struct etna_edges *eg, const struct psrc *s, const struct etna_screen *scr,
+	  int32_t rx, int32_t ry, int32_t rw, int32_t rh, int32_t px, int32_t py,
+	  int32_t pw, int32_t ph, int32_t dx, int32_t dy, uint64_t src_bytes, uint32_t *total)
+{
+  if (pw <= 0 || ph <= 0)
+    return 1;
+  if (eg->n >= ETNA_EDGE_PIECES || rw <= 0 || rh <= 0 || rw > 8192 || rh > 8192
+      || *total + (uint32_t) (rw * rh) > ETNA_EDGE_MAX_PIXELS)
+    return 0;
+  if (s->layout)
+    {
+      /* tiled (or the staging buffer): within the padding */
+      if ((u32) (rx + rw) > s->padded_w || (u32) (ry + rh) > s->padded_h)
+	return 0;
+    }
+  else if ((uint64_t) (ry + rh - 1) * s->stride + ((uint64_t) (rx + rw) << s->log2bpp) > src_bytes)
+    return 0;				/* (a linear frame's last row, unpadded) */
+  struct etna_edge_piece *q = &eg->p[eg->n++];
+  u32 rstride = (u32) rw << s->log2bpp;
+  q->rx = (uint16_t) rx;
+  q->ry = (uint16_t) ry;
+  q->rw = (uint16_t) rw;
+  q->rh = (uint16_t) rh;
+  q->roff = eg->used;
+  q->src_stride = rstride;
+  q->src = eg->used + (u32) (py - ry) * rstride + ((u32) (px - rx) << s->log2bpp);
+  q->dst = (u32) dy * scr->stride + ((u32) dx << s->log2bpp);
+  q->bytes = (uint16_t) ((u32) pw << s->log2bpp);
+  q->rows = (uint16_t) ph;
+  eg->used += rstride * (u32) rh;
+  *total += (uint32_t) (rw * rh);
+  return 1;
+}
+
+/* A rectangle's pieces: the strips round what the GPU copied (inner),
+   or all of it (out of step, or too small to have whole blocks) */
+static int
+edge_plan (struct etna_edges *eg, const struct psrc *s, const struct etna_screen *scr,
+	   const struct prect *c, int inner, int32_t x0, int32_t x1, int32_t y0, int32_t y1,
+	   int32_t bh, uint64_t src_bytes, uint32_t *total)
+{
+  int32_t ax0 = (int32_t) ALIGN_DOWN ((u32) c->sx, 16), ax1 = (int32_t) ALIGN ((u32) (c->sx + c->w), 16);
+  int32_t ay0 = (int32_t) ALIGN_DOWN ((u32) c->sy, bh), ay1 = (int32_t) ALIGN ((u32) (c->sy + c->h), bh);
+  if (!inner)
+    return edge_add (eg, s, scr, ax0, ay0, ax1 - ax0, ay1 - ay0, c->sx, c->sy, c->w, c->h,
+		     c->dx, c->dy, src_bytes, total);
+  int ok = 1;
+  int32_t ox = c->dx - c->sx, oy = c->dy - c->sy;
+  if (y0 > c->sy)			/* the top */
+    ok = ok && edge_add (eg, s, scr, ax0, ay0, ax1 - ax0, y0 - ay0, c->sx, c->sy, c->w, y0 - c->sy,
+			 c->dx, c->dy, src_bytes, total);
+  if (y1 < c->sy + c->h)		/* the bottom */
+    ok = ok && edge_add (eg, s, scr, ax0, y1, ax1 - ax0, ay1 - y1, c->sx, y1, c->w, c->sy + c->h - y1,
+			 c->dx, y1 + oy, src_bytes, total);
+  if (x0 > c->sx)			/* the left */
+    ok = ok && edge_add (eg, s, scr, ax0, y0, x0 - ax0, y1 - y0, c->sx, y0, x0 - c->sx, y1 - y0,
+			 c->dx, y0 + oy, src_bytes, total);
+  if (x1 < c->sx + c->w)		/* the right */
+    ok = ok && edge_add (eg, s, scr, x1, y0, ax1 - x1, y1 - y0, x1, y0, c->sx + c->w - x1, y1 - y0,
+			 x1 + ox, y0 + oy, src_bytes, total);
+  return ok;
+}
+
+/* the slot's BO, big enough (cached where the platform offers it: the
+   CPU only reads it, after cleaning and invalidating it) */
+static int
+edge_bo (struct etna_dev *gpu, struct etna_edges *eg)
+{
+  uint32_t need = ALIGN (eg->used, ETNA_PAGE);
+  if (eg->bo && gpu->bos[eg->bo].npages * ETNA_PAGE >= need)
+    return 0;
+  if (eg->bo)
+    etna_bo_put (gpu, eg->bo);		/* (jobs that use it hold it) */
+  eg->bo = 0;
+  if (need < 64 * 1024)
+    need = 64 * 1024;
+  int ret = etna_bo_create (gpu, need, ETNA_BO_CACHED, &eg->bo);
+  if (ret)
+    eg->bo = 0;
+  return ret;
+}
+
+void
+etna_present_edges (struct etna_dev *gpu)
+{
+  unsigned is = plat_irq_off ();
+  for (;;)
+    {
+      /* the oldest whose job has ended */
+      struct etna_edges *e = 0;
+      for (int k = 0; k < ETNA_EDGE_SLOTS; k++)
+	{
+	  struct etna_edges *g = &gpu->edges[k];
+	  if (g->pending && etna_fence_done (gpu, g->seq) && (!e || (int32_t) (g->seq - e->seq) < 0))
+	    e = g;
+	}
+      if (!e)
+	break;
+      if (e->bo && gpu->bos[e->bo].used)
+	{
+	  const uint8_t *b = etna_bo_cpu (gpu, e->bo);
+	  if (gpu->bos[e->bo].cached)
+	    plat_cache_clean_inval_irq (gpu, b, ALIGN (e->used, ETNA_PAGE));
+	  uint32_t px = 0;
+	  for (u32 k = 0; k < e->n; k++)
+	    {
+	      const struct etna_edge_piece *q = &e->p[k];
+	      uint8_t *d = e->screen + q->dst;
+	      const uint8_t *sp = b + q->src;
+	      for (u32 y = 0; y < q->rows; y++, d += e->screen_stride, sp += q->src_stride)
+		memcpy (d, sp, q->bytes);
+	      px += ((u32) q->bytes >> e->log2bpp) * q->rows;
+	    }
+	  gpu->stats.present_cpu_pixels += px;
+	  plat_barrier ();
+	}
+      e->pending = 0;
+    }
+  plat_irq_restore (is);
+}
+
+void
+etna_present_edges_drop (struct etna_dev *gpu)
+{
+  unsigned is = plat_irq_off ();
+  for (int k = 0; k < ETNA_EDGE_SLOTS; k++)
+    if (gpu->edges[k].pending)
+      {
+	gpu->edges[k].pending = 0;
+	gpu->stats.present_deferred_dropped++;
+      }
+  plat_irq_restore (is);
+}
+
 int
 etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
 	      const struct etna_present_rect *rects, uint32_t n, uint32_t *fence)
@@ -560,9 +748,18 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
      the ragged edges from the tiles. A pass over the frame fewer than
      resolving into the staging buffer and copying from there
      (riscos-mesa's ask). PRESENT_DBG_STAGING keeps the old way. */
-  int direct = s.layout == F_TILED && gpu_ok && !(dbg & PRESENT_DBG_STAGING);
+  /* (0.13) A split source (two pixel pipes' halves, as Mesa renders
+     on the GC2000) goes straight to the screen too, from 16 x 8 places:
+     both halves from the same offset (src_off). 32 bpp only, the depth
+     its layout was found at; 16 bpp is resolved into the staging
+     buffer as before. */
+  int split = s.layout == (F_TILED | F_MULTI) && s.bpp == 4;
+  int direct = (s.layout == F_TILED || split) && gpu_ok && !(dbg & PRESENT_DBG_STAGING);
+  if (!direct)
+    split = 0;
   if (direct)
-    s.cpu_tiled = 1;
+    s.cpu_tiled = split ? 2 : 1;
+  const int32_t bh = split ? 8 : 4;	/* a block's rows in the source */
   /* a tiled source: resolved into the staging buffer first */
   int staging = 0;
   if (s.layout && !direct)
@@ -610,6 +807,24 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
       njobs++;
     }
   uint32_t src_iova = staging ? etna_bo_iova (gpu, staging) : etna_bo_iova (gpu, s.bo);
+  u32 src_layout = direct ? s.layout : 0;
+
+  /* (0.13) The ragged edges: the job's RS copies the blocks round them
+     into a slot's BO, and the CPU copies them on from there when the
+     job has ended, so the request doesn't wait (riscos-mesa's ask). As
+     before (the CPU waiting for the job, then reading the source) when
+     there is no free slot, too much to stage, or PRESENT_DBG_SYNC. */
+  struct etna_edges *eg = 0;
+  if (gpu_ok && !(dbg & (PRESENT_DBG_SYNC | PRESENT_DBG_TO_BO)))
+    eg = edge_slot (gpu);
+  uint32_t eg_px = 0;
+  if (eg)
+    {
+      eg->n = 0;
+      eg->used = 0;
+      eg->log2bpp = s.log2bpp;
+    }
+  uint64_t src_bytes = (uint64_t) gpu->bos[staging ? staging : s.bo].npages * ETNA_PAGE;
   int cpu_part = 0;
   for (u32 i = 0; i < n; i++)
     {
@@ -618,35 +833,72 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
 	continue;
       gpu->stats.present_rects++;
       int32_t x0 = (int32_t) ALIGN ((u32) c.sx, 16), x1 = (int32_t) ALIGN_DOWN ((u32) (c.sx + c.w), 16);
-      int32_t y0 = (int32_t) ALIGN ((u32) c.sy, 4), y1 = (int32_t) ALIGN_DOWN ((u32) (c.sy + c.h), 4);
-      if (gpu_ok && !((u32) (c.dx - c.sx) & 15) && !((u32) (c.dy - c.sy) & 3) && x1 > x0 && y1 > y0)
+      int32_t y0 = (int32_t) ALIGN ((u32) c.sy, bh), y1 = (int32_t) ALIGN_DOWN ((u32) (c.sy + c.h), bh);
+      int inner = gpu_ok && !((u32) (c.dx - c.sx) & 15) && !((u32) (c.dy - c.sy) & 3) && x1 > x0 && y1 > y0;
+      if (inner)
 	{
 	  struct rs r = {
 	    .format = format, .swap_rb = swap,
-	    .src = src_iova + (u32) src_off (&s, x0, y0), .src_layout = direct ? F_TILED : 0,
-	    .src_stride = s.stride,
+	    .src = src_iova + (u32) src_off (&s, x0, y0), .src_layout = src_layout,
+	    .src_stride = s.stride, .src_padded_h = s.padded_h,
 	    .dst = screen_iova + (u32) (c.dy + y0 - c.sy) * scr.stride + ((u32) (c.dx + x0 - c.sx) << s.log2bpp),
 	    .dst_stride = scr.stride,
 	    .width = (u32) (x1 - x0), .height = (u32) (y1 - y0),
 	  };
 	  rs_copy (gpu, sm, &r);
 	  gpu->stats.present_gpu_rects++;
-	  if (direct)
+	  if (split)
+	    gpu->stats.present_split_direct++;
+	  else if (direct)
 	    gpu->stats.present_direct++;
 	  njobs++;
-	  if (x0 != c.sx || x1 != c.sx + c.w || y0 != c.sy || y1 != c.sy + c.h)
-	    cpu_part = 1;
+	  if (x0 == c.sx && x1 == c.sx + c.w && y0 == c.sy && y1 == c.sy + c.h)
+	    continue;
 	}
-      else
-	cpu_part = 1;
+      cpu_part = 1;
+      if (eg && !edge_plan (eg, &s, &scr, &c, inner, x0, x1, y0, y1, bh, src_bytes, &eg_px))
+	eg = 0;
+    }
+
+  /* (0.13) the edges' blocks into the slot's BO, in the same job */
+  int deferred = 0;
+  if (cpu_part && eg && eg->n && !edge_bo (gpu, eg))
+    {
+      uint32_t eiova = etna_bo_iova (gpu, eg->bo);
+      for (u32 k = 0; k < eg->n; k++)
+	{
+	  const struct etna_edge_piece *q = &eg->p[k];
+	  struct rs r = {
+	    .format = format, .swap_rb = swap,
+	    .src = src_iova + (u32) src_off (&s, q->rx, q->ry), .src_layout = src_layout,
+	    .src_stride = s.stride, .src_padded_h = s.padded_h,
+	    .dst = eiova + q->roff, .dst_stride = q->src_stride,
+	    .width = q->rw, .height = q->rh,
+	  };
+	  rs_copy (gpu, sm, &r);
+	  njobs++;
+	}
+      deferred = 1;
     }
   if (njobs)
     {
       /* (the job's end waits for the copies to be done) */
       if (!(dbg & PRESENT_DBG_NO_TAIL))
 	stall (sm, SYNC_RECIPIENT_FE, SYNC_RECIPIENT_PE);
-      int bos[3] = { s.bo, staging, 0 };
-      u32 nb = staging ? 2 : 1, wr = staging ? 2u : 0u;
+      int bos[4] = { s.bo, 0, 0, 0 };
+      u32 nb = 1, wr = 0;
+      if (staging)
+	{
+	  bos[nb] = staging;
+	  wr |= 1u << nb;
+	  nb++;
+	}
+      if (deferred)
+	{
+	  bos[nb] = eg->bo;
+	  wr |= 1u << nb;
+	  nb++;
+	}
       if (dbg & PRESENT_DBG_TO_BO)
 	{
 	  bos[nb] = gpu->debug_bo;
@@ -662,11 +914,29 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
       gpu->stats.present_frames_gpu++;	/* (0.07) */
     }
 
+  if (deferred)
+    {
+      /* (0.13) copied when the job has ended: perhaps already */
+      eg->seq = seq;
+      eg->screen = scr.cpu;
+      eg->screen_stride = scr.stride;
+      unsigned is = plat_irq_off ();
+      eg->pending = 1;
+      plat_irq_restore (is);
+      gpu->stats.present_deferred++;
+      etna_present_edges (gpu);
+      cpu_part = 0;
+    }
+
   if (cpu_part)
     {
       /* after the GPU: this job, or the program's last that wrote the
-	 source */
+	 source; and (0.13) any earlier present's edges still to come,
+	 which must land first */
       uint32_t wait = seq ? seq : gpu->bos[s.bo].last_write_seq;
+      for (int k = 0; k < ETNA_EDGE_SLOTS; k++)
+	if (gpu->edges[k].pending && (int32_t) (gpu->edges[k].seq - wait) > 0)
+	  wait = gpu->edges[k].seq;
       uint32_t t = plat_time_cs () + ETNA_HARD_TIMEOUT_CS + 100;
       struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
       if (etna_wait_fence (gpu, wait, 0))
@@ -676,6 +946,7 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
 	  if (ret)
 	    goto out;
 	}
+      etna_present_edges (gpu);
       const uint8_t *src = etna_bo_cpu (gpu, staging ? staging : s.bo);
       for (u32 i = 0; i < n; i++)
 	{
@@ -683,7 +954,7 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
 	  if (!clip (&rects[i], scr.width, scr.height, s.width, s.height, &c))
 	    continue;
 	  int32_t x0 = (int32_t) ALIGN ((u32) c.sx, 16), x1 = (int32_t) ALIGN_DOWN ((u32) (c.sx + c.w), 16);
-	  int32_t y0 = (int32_t) ALIGN ((u32) c.sy, 4), y1 = (int32_t) ALIGN_DOWN ((u32) (c.sy + c.h), 4);
+	  int32_t y0 = (int32_t) ALIGN ((u32) c.sy, bh), y1 = (int32_t) ALIGN_DOWN ((u32) (c.sy + c.h), bh);
 	  int32_t ox = c.dx - c.sx, oy = c.dy - c.sy;
 	  uint32_t n = 0;
 	  if (gpu_ok && !((u32) ox & 15) && !((u32) oy & 3) && x1 > x0 && y1 > y0)

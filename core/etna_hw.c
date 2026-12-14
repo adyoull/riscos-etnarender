@@ -970,6 +970,8 @@ irq_work (struct etna_dev *gpu, int polled)
       job->done = 1;
       gpu->event_bitmap &= ~(1u << event);
     }
+  /* (0.13) presents' ragged edges, now their jobs have ended */
+  etna_present_edges (gpu);
   /* the next job waiting goes on the GPU (Linux: the scheduler's work) */
   etna_pump (gpu);
   return 1;

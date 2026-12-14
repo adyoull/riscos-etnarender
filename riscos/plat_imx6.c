@@ -629,6 +629,24 @@ plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)
 }
 
 void
+plat_cache_clean_inval_irq (struct etna_dev *gpu, const void *p, uint32_t bytes)
+{
+  (void) gpu;
+  if (!plat_cache_ok () || !bytes)
+    return;
+  if (bytes >= cache_threshold)
+    {
+      armop_clean_inval_all ();
+      imx6_cache_wholes++;
+    }
+  else
+    {
+      armop_clean_inval_range (p, (const char *) p + bytes);
+      imx6_cache_ranges++;
+    }
+}
+
+void
 plat_pages_release (struct etna_dev *gpu, uint32_t first, uint32_t n)
 {
   (void) gpu;
