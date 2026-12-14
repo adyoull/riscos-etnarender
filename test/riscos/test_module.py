@@ -39,6 +39,7 @@ CCM_LOG = 0x62000000
 GPC_LOG = 0x63000000
 OCOTP_LOG = 0x64000000          # (0.07) the fuses (temperature calibration)
 HAL_CLEAR = RETURN + 0x100      # a HAL routine: counts, returns
+HAL_COUNTER = RETURN + 0x120    # (0.16) HAL_CounterRead: a 1 MHz count down from 9999
 ARMOP_RANGE = RETURN + 0x200    # (0.09) Cache_CleanInvalidateRange: records r0, r1, returns
 ARMOP_THRESHOLD = RETURN + 0x208  # Cache_RangeThreshold: 1 MB
 ARMOP_ALL = RETURN + 0x210      # Cache_CleanInvalidateAll: counts, returns
@@ -145,6 +146,9 @@ class IMX6(Machine):
         uc.mem_write(HAL_CLEAR, struct.pack("<I", 0xE12FFF1E))     # BX lr
         self.hal_clears = 0
         uc.hook_add(1 << 2, self._code, begin=HAL_CLEAR, end=HAL_CLEAR)  # UC_HOOK_CODE
+        uc.mem_write(HAL_COUNTER, struct.pack("<I", 0xE12FFF1E))   # BX lr (r0 set by the hook)
+        self.counter, self.counter_reads = 9999, 0
+        uc.hook_add(1 << 2, self._counter, begin=HAL_COUNTER, end=HAL_COUNTER)
         # (0.09) the kernel's cache ARMops (OS_MMUControl 2)
         uc.mem_write(ARMOP_RANGE, struct.pack("<II", 0xE12FFF1E, 0))
         uc.mem_write(ARMOP_THRESHOLD, struct.pack("<II", 0xE3A00601, 0xE12FFF1E))  # MOV r0,#&100000; BX lr
@@ -500,6 +504,12 @@ class IMX6(Machine):
     def _code(self, uc, address, size, ud):
         self.hal_clears += 1
 
+    def _counter(self, uc, address, size, ud):
+        """(0.16) HAL_CounterRead: 7 ticks (microseconds) a look"""
+        self.counter_reads += 1
+        self.counter = (self.counter - 7) % 10000
+        uc.reg_write(REGS[0], self.counter)
+
     def _armop(self, uc, address, size, ud):
         if address == ARMOP_RANGE:
             self.cache_ranges.append((uc.reg_read(REGS[0]), uc.reg_read(REGS[1])))
@@ -765,11 +775,19 @@ class IMX6(Machine):
             return
         if base == 0x7A:                          # OS_Hardware
             if r[8] == 1:
-                check(r[9] == 3, "OS_Hardware 1 looks up HAL_IRQClear")
+                check(r[9] in (3, 21), "OS_Hardware 1 looks up HAL_IRQClear or (0.16) HAL_CounterRead")
+                if r[9] == 21:
+                    if getattr(self, "no_counter", False):
+                        return self._fail(number, 0x1E6, "No such HAL routine")
+                    out(0, HAL_COUNTER)
+                    out(1, 0x5C5C5C5C)
+                    return
                 if getattr(self, "no_hal_clear", False):
                     return self._fail(number, 0x1E6, "No such HAL routine")
                 out(0, HAL_CLEAR)
                 out(1, 0x5B5B5B5B)
+            elif r[9] in (19, 20):                # (0.16) HAL_CounterRate, HAL_CounterPeriod
+                out(0, getattr(self, "counter_rate", 1000000) if r[9] == 19 else 10000)
             else:
                 self.hal_calls.append((r[9], r[0]))
             return
@@ -1269,7 +1287,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 15 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 16 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1763,7 +1781,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.15: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.16: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -1914,6 +1932,27 @@ def first_use():
         check("Interrupt\tcouldn't be claimed (polled)\n" in m.cstr(hw), "... and the hardware text")
         m.fe_auto = True
         check(mod.finalise() is None and not m.hal_calls, "... goes without touching the HAL")
+
+    # (0.16) no fine clock: the HAL has no counter, or its numbers don't
+    # agree; submits go on untimed and *EtnaRender says so
+    for attr, value, why in (("no_counter", True, "no HAL_CounterRead"),
+                             ("counter_rate", 999999, "a rate that isn't the period's 100 times")):
+        setattr(IMX6, attr, value)
+        try:
+            m, mod, err = load("FirstUse")
+        finally:
+            delattr(IMX6, attr)
+        out, e = mod.swi(1, {0: 0})
+        f = out[0]
+        r, fence = submit(mod, f, [NOP, 0])
+        m.run_fe()
+        check(r == 0 and wait_fence(mod, f, fence) == 0, "(0.16) %s: a job all the same" % why)
+        m.output = ""
+        mod.command("EtnaRender")
+        check("Submits timed:         none (the HAL gives no fine clock)" in m.output, "... *EtnaRender says so")
+        check(m.counter_reads <= 1, "... the counter not read for submits (%d)" % m.counter_reads)
+        m.fe_auto = True
+        mod.finalise()
 
     # a RISC OS that clamps the area and doesn't know the call to lift it
     m, mod, err = load("NoWFI")
@@ -2531,6 +2570,13 @@ def presents():
     m.output = ""
     mod.command("EtnaRender")
     check("Memory kept:" in m.output and "Waits:                 sleep off: " in m.output, "*EtnaRender: memory and waits")
+    # (0.16) the submits' steps, timed by the HAL's counter
+    check(m.counter_reads > 0, "(0.16) the HAL's counter is read")
+    check("Submits timed:         " in m.output and "  us each:             " in m.output
+          and " + copy in " in m.output and " + check " in m.output,
+          "*EtnaRender: the submits' times (%s)" % [l for l in m.output.splitlines() if "ubmit" in l or "us each" in l])
+    timed = [l for l in m.output.splitlines() if l.startswith("Submits timed:")][0]
+    check(int(timed.split(":")[1].split(",")[0]) > 0, "... some submits timed (%s)" % timed)
     check(mod.command("EtnaRender", "memory 8 4", 3) is None and "kept for programs: 8 MB; claimed ahead: 4 MB" in m.output,
           "*EtnaRender memory 8 4")
     check(mod.command("EtnaRender", "sleep on", 2) is None, "*EtnaRender sleep on")

@@ -2,7 +2,7 @@
 | let other programs run, memory kept and claimed ahead, published
 | fences, and an import of the program's own memory. Takes a few
 | seconds. Appends to Results.
-RMEnsure EtnaRender 0.15 Error Run Check first
+RMEnsure EtnaRender 0.16 Error Run Check first
 WimpSlot -min 12000K -max 12000K
 Run <Obey$Dir>.EtnaCheck extras -o <Obey$Dir>.Results
 EtnaRender { >> <Obey$Dir>.Results }

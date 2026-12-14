@@ -1,4 +1,4 @@
-EtnaRender test kit 14 (EtnaRender 0.15, 14 December 2026)
+EtnaRender test kit 15 (EtnaRender 0.16, 14 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -126,6 +126,12 @@ buffer, so its read speed limits it. Then: the graphics processor
 clears half of a picture the ARM wrote, and the ARM must see the clear
 and its own half (this checks the cached buffer's cache cleaning), and
 what a job costs, submitted and waited for one at a time.
+
+Kit 15 adds the cost of a submit the size Mesa sends (32 KB of commands,
+30 buffers, about 300 addresses to fill in), and where the driver's time
+goes (EtnaRender 0.16 times each step): S1 one at a time, S2 back to
+back (so the driver waits for room), S3 the same size with nothing to
+fill in.
 
 If test 4 says "FAILED: its interrupt arrived"
 ---------------------------------------------

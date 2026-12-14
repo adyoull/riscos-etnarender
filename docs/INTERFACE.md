@@ -413,6 +413,18 @@ RISC3D 0.14's shape, V3DRender's keys:
 - GEM_CLOSE (and the file's close) waits up to 2 s for the GPU's last
   use of an import before the memory is the program's alone again.
 
+## Where a submit's time goes (0.16)
+
+`*EtnaRender` shows "Submits timed: N, on average B bytes, b BOs, a
+addresses" and "us each: T = taking a job + waiting for room + BOs +
+copy in + check + addresses + copy out + queue", averages over the
+submits timed (the wait for room averaged over them all, so the steps add
+up to what a submit costs inside the driver). The statistics (RISC3D's
+`struct r3d_stats` words, EtnaRender's own): 90 submits timed, 91-98 the
+steps' microseconds in that order, 99-100 the bytes (low, high), 101 BOs,
+102 addresses. Timed by the HAL's counter; "none (the HAL gives no fine
+clock)" if it has none.
+
 ## Mesa versions
 
 The requests Mesa's etnaviv driver makes are the same in 26.1.6 and

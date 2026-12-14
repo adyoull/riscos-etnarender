@@ -36,6 +36,12 @@ uint32_t plat_virt_pa (uintptr_t va);
 
 void plat_udelay (uint32_t us);		/* at least this long; interrupts off too */
 uint32_t plat_time_cs (void);		/* a monotonic centisecond clock */
+/* (0.16) A fine clock for timing short steps: a count that goes up,
+   plat_ticks_per_ms of them a millisecond, wrapping (differences of
+   less than a centisecond are right; longer ones are not: use
+   plat_time_cs for those). plat_ticks_per_ms 0: there is none. */
+uint32_t plat_ticks (void);
+uint32_t plat_ticks_per_ms (void);
 void plat_barrier (void);		/* the CPU's writes are in memory (Linux's mb) */
 unsigned plat_irq_off (void);
 void plat_irq_restore (unsigned state);

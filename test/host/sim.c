@@ -2019,6 +2019,44 @@ test_fences (void)
   CHECK (sim.errors == 0);
 }
 
+/* ---- (0.16) a submit's steps timed ---- */
+
+static void
+test_submit_timing (void)
+{
+  start ();
+  CHECK (etna_init (gpu) == 0);
+  int f = etna_open (gpu, 0);
+  uint32_t h1 = new_bo (f, 4096, 0);
+  struct etna_stats *st = &gpu->stats;
+  struct drm_etnaviv_gem_submit_bo sb[1] = { { ETNA_SUBMIT_BO_WRITE, h1, 0 } };
+  uint32_t nops[4] = { NOP, 0, NOP, 0 };
+  /* each step is one tick of the model's clock: a microsecond */
+  int fence = submit (f, nops, 4, sb, 1, 0, 0, 0);
+  CHECK (fence > 0 && wait_fence (f, (uint32_t) fence, 50) == 0);
+  CHECK (st->sub_timed == 1);
+  CHECK (st->sub_us_service == 1 && st->sub_us_room == 0 && st->sub_us_lookup == 1
+	 && st->sub_us_copy_in == 1 && st->sub_us_check == 1 && st->sub_us_relocs == 1
+	 && st->sub_us_copy_out == 1 && st->sub_us_queue == 1);
+  CHECK (st->sub_bytes_lo == 16 && st->sub_bytes_hi == 0 && st->sub_bos == 1 && st->sub_relocs == 0);
+  /* the bytes carry into the high word */
+  st->sub_bytes_lo = 0xFFFFFFF8u;
+  fence = submit (f, nops, 4, 0, 0, 0, 0, 0);
+  CHECK (fence > 0 && st->sub_bytes_lo == 8 && st->sub_bytes_hi == 1 && st->sub_timed == 2);
+  /* a refused submit isn't counted */
+  uint32_t bad[2] = { 0xFFFFFFFFu, 0 };
+  CHECK (submit (f, bad, 2, 0, 0, 0, 0, 0) < 0 && st->sub_timed == 2);
+  /* no fine clock: nothing timed, the submit as before */
+  sim.no_ticks = 1;
+  fence = submit (f, nops, 4, 0, 0, 0, 0, 0);
+  CHECK (fence > 0 && st->sub_timed == 2);
+  sim.no_ticks = 0;
+  CHECK (wait_fence (f, (uint32_t) fence, 50) == 0);
+  etna_close (gpu, f);
+  etna_fini (gpu);
+  CHECK (sim.errors == 0);
+}
+
 /* ---- (0.15) imports: GEM_USERPTR and RISC3D_Import ---- */
 
 /* the GPU's RS clears w x h 32-bit pixels at offset in the BO */
@@ -2160,6 +2198,7 @@ main (void)
   test_pool ();
   test_sleep ();
   test_fences ();
+  test_submit_timing ();
   test_import ();
   printf ("sim: %d checks, %d failed\n", checks, failures);
   return failures != 0;

@@ -550,11 +550,25 @@ submit_reloc (struct etna_dev *gpu, struct etna_job *job, u32 *ptr, u32 size,
   return 0;
 }
 
+/* (0.16) fine-clock ticks as microseconds (a 64-bit multiply, no
+   64-bit division: the module has no library for that) */
+static uint32_t
+ticks_us (uint32_t ticks, uint32_t per_ms)
+{
+  uint32_t mul = (1000u << 20) / per_ms;	/* microseconds a tick, << 20 */
+  return (uint32_t) (((uint64_t) ticks * mul) >> 20);
+}
+
 /* Linux's etnaviv_ioctl_gem_submit */
 int
 etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
 {
   int ret;
+  /* (0.16) the time of each step, for the statistics */
+  uint32_t per_ms = plat_ticks_per_ms ();
+  uint32_t tk[8] = { 0 };
+  if (per_ms)
+    tk[0] = plat_ticks ();
 
   if (args->pipe >= ETNA_MAX_PIPES)
     return -ETNA_EINVAL;
@@ -619,6 +633,11 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
 	job_free (gpu, job);
       return ret;
     }
+  /* (a wait longer than a centisecond is timed by the centiseconds,
+     as the fine clock only times shorter steps right) */
+  uint32_t room_cs = waited ? plat_time_cs () - t0 : 0;
+  if (per_ms)
+    tk[1] = plat_ticks ();
   job->file = (int16_t) f;
   job->exec_state = (uint8_t) args->exec_state;
 
@@ -655,20 +674,28 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
       etna_bo_get (gpu, bo);
       job->bos[job->nbos++] = (uint16_t) bo;
     }
+  if (per_ms)
+    tk[2] = plat_ticks ();
 
   /* the stream: copied, checked, its addresses filled in, and only then
      put where the GPU will read it */
   u32 *stream = gpu->scratch;
   memcpy (stream, uptr (args->stream), args->stream_size);
+  if (per_ms)
+    tk[3] = plat_ticks ();
   if (!etnaviv_cmd_validate_one (gpu, stream, args->stream_size / 4, relocs, args->nr_relocs))
     {
       gpu->stats.stream_refused++;
       ret = -ETNA_EINVAL;
       goto fail;
     }
+  if (per_ms)
+    tk[4] = plat_ticks ();
   ret = submit_reloc (gpu, job, stream, args->stream_size / 4, relocs, args->nr_relocs);
   if (ret)
     goto fail;
+  if (per_ms)
+    tk[5] = plat_ticks ();
   memcpy (job->cmdbuf.vaddr, stream, args->stream_size);
   /* (the word of padding before the link back, if the stream is an odd
      number of words: Linux leaves what was there) */
@@ -687,6 +714,9 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
       job->cmdbuf.vaddr[1] = etnaviv_cmdbuf_get_va (gpu, &job->cmdbuf);
       gpu->hang_next = 0;
     }
+
+  if (per_ms)
+    tk[6] = plat_ticks ();
 
   /* Linux's etnaviv_sched_push_job and submit_attach_object_fences */
   unsigned s = plat_irq_off ();
@@ -710,6 +740,29 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
 
   args->fence_fd = -1;
   args->fence = job->seq;
+
+  /* (0.16) the steps' times */
+  if (per_ms)
+    {
+      struct etna_stats *st = &gpu->stats;
+      tk[7] = plat_ticks ();
+      st->sub_timed++;
+      if (waited)
+	st->sub_us_room += room_cs >= 2 ? room_cs * 10000u : ticks_us (tk[1] - tk[0], per_ms);
+      else
+	st->sub_us_service += ticks_us (tk[1] - tk[0], per_ms);
+      st->sub_us_lookup += ticks_us (tk[2] - tk[1], per_ms);
+      st->sub_us_copy_in += ticks_us (tk[3] - tk[2], per_ms);
+      st->sub_us_check += ticks_us (tk[4] - tk[3], per_ms);
+      st->sub_us_relocs += ticks_us (tk[5] - tk[4], per_ms);
+      st->sub_us_copy_out += ticks_us (tk[6] - tk[5], per_ms);
+      st->sub_us_queue += ticks_us (tk[7] - tk[6], per_ms);
+      uint32_t lo = st->sub_bytes_lo + args->stream_size;
+      st->sub_bytes_hi += lo < st->sub_bytes_lo;
+      st->sub_bytes_lo = lo;
+      st->sub_bos += args->nr_bos;
+      st->sub_relocs += args->nr_relocs;
+    }
   return 0;
 
 fail:

@@ -65,7 +65,10 @@ enum { ST_JOBS, ST_IRQS, ST_IRQS_EMPTY, ST_EVENTS, ST_TIMEOUTS, ST_RESETS, ST_RE
        ST_PRESENT_DEFERRED = 74 /* 0.13 on */, ST_PRESENT_DROPPED, ST_PRESENT_SPLIT,
        ST_SLEEPS_ASKED = 77 /* 0.15 on */, ST_SLEEPS_CLAIMED, ST_NESTED_EINTR, ST_BO_FROM_POOL,
        ST_PAGES_CLAIMED, ST_PAGES_RELEASED, ST_PAGES_AHEAD, ST_AHEAD_FAILS, ST_RESERVES,
-       ST_IMPORTS, ST_PAGE_MOVES, ST_PAGES_MOVED, ST_IMPORT_WAITS };
+       ST_IMPORTS, ST_PAGE_MOVES, ST_PAGES_MOVED, ST_IMPORT_WAITS,
+       ST_SUB_TIMED = 90 /* 0.16 on */, ST_SUB_SERVICE, ST_SUB_ROOM, ST_SUB_LOOKUP, ST_SUB_COPY_IN,
+       ST_SUB_CHECK, ST_SUB_RELOCS, ST_SUB_COPY_OUT, ST_SUB_QUEUE, ST_SUB_BYTES_LO, ST_SUB_BYTES_HI,
+       ST_SUB_BOS, ST_SUB_RELOCS_N };
 
 static FILE *out;
 static int file, passed, failed;
@@ -1277,6 +1280,126 @@ speed_test (void)
     say ("  %u jobs in %u cs: %u us a submit\n", n, t, t ? t * 10000 / n : 0);
 }
 
+/* (kit 15) What a submit the size of Mesa's costs, and where it goes
+   (EtnaRender 0.16's timing): a 32 KB stream like a frame's share of
+   draws (about 230 bytes and 2 addresses a draw), with 30 BOs listed,
+   as riscos-mesa saw in 0 A.D. Nothing is drawn: the states are the
+   colour and depth addresses and the viewport, loaded over and over. */
+#define SC_BOS 30
+#define SC_BLOCK 52			/* words: 2 addresses, 6 loads of 6 */
+
+static uint32_t sc_stream[8192];
+static struct drm_etnaviv_gem_submit_reloc sc_relocs[8192 / SC_BLOCK * 2];
+
+static uint32_t
+sc_build (int with_addresses, uint32_t *nrelocs)
+{
+  uint32_t n = 0, r = 0;
+  while (n + SC_BLOCK <= 8192)
+    {
+      uint32_t at = n;
+      if (with_addresses)
+	{
+	  sc_stream[n++] = LOAD (0x1430, 1);	/* PE_COLOR_ADDR */
+	  sc_relocs[r].submit_offset = n * 4;
+	  sc_relocs[r].reloc_idx = (at / SC_BLOCK) % SC_BOS;
+	  sc_relocs[r].reloc_offset = 0;
+	  sc_relocs[r++].flags = 0;
+	  sc_stream[n++] = 0;
+	  sc_stream[n++] = LOAD (0x1410, 1);	/* PE_DEPTH_ADDR */
+	  sc_relocs[r].submit_offset = n * 4;
+	  sc_relocs[r].reloc_idx = (at / SC_BLOCK + 7) % SC_BOS;
+	  sc_relocs[r].reloc_offset = 4096;
+	  sc_relocs[r++].flags = 0;
+	  sc_stream[n++] = 0;
+	}
+      else
+	for (int i = 0; i < 2; i++)
+	  {
+	    sc_stream[n++] = OP_NOP;
+	    sc_stream[n++] = 0;
+	  }
+      for (int l = 0; l < 6; l++)
+	{
+	  sc_stream[n++] = LOAD (0x0A00, 6);	/* PA_VIEWPORT_SCALE_X on */
+	  for (int i = 0; i < 6; i++)
+	    sc_stream[n++] = 0;
+	  sc_stream[n++] = 0;			/* (to 8 bytes) */
+	}
+    }
+  *nrelocs = r;
+  return n;
+}
+
+static void
+sc_run (const char *what, uint32_t words, struct drm_etnaviv_gem_submit_bo *bos, uint32_t nbos,
+	uint32_t nrelocs, int wait_each)
+{
+  uint32_t before[13], fence = 0;
+  for (int i = 0; i < 13; i++)
+    before[i] = stats[ST_SUB_TIMED + i];
+  unsigned t0 = now_cs (), n = 0;
+  int ok = 1;
+  while (ok && now_cs () - t0 < 150 && n < 2000)
+    {
+      ok = submit (sc_stream, words, bos, nbos, nbos ? sc_relocs : 0, nrelocs, &fence) == 0;
+      if (ok && wait_each)
+	ok = wait_fence (fence, 200) == 0;
+      n++;
+    }
+  ok = ok && wait_fence (fence, 500) == 0;
+  unsigned t = now_cs () - t0;
+  if (!result (ok, what))
+    return;
+  uint32_t d[13];
+  for (int i = 0; i < 13; i++)
+    d[i] = stats[ST_SUB_TIMED + i] - before[i];
+  uint32_t m = d[0] ? d[0] : 1;
+#define US(i) ((d[i] + m / 2) / m)
+  say ("  %u submits in %u cs: %u us each as the program saw it%s\n", n, t, t * 10000 / n,
+       wait_each ? ", with its wait" : "");
+  say ("  the driver's time, us each: %u = taking a job %u + waiting for room %u + BOs %u\n",
+       US (1) + US (2) + US (3) + US (4) + US (5) + US (6) + US (7) + US (8), US (1), US (2), US (3));
+  say ("    + copy in %u + check %u + addresses %u + copy out %u + queue %u\n",
+       US (4), US (5), US (6), US (7), US (8));
+#undef US
+}
+
+static void
+submit_cost_test (void)
+{
+  say ("Submit cost (kit 15): Mesa-sized streams, 32 KB\n");
+  if (driver_version < 16)
+    {
+      say ("  (needs EtnaRender 0.16: skipped)\n");
+      return;
+    }
+  struct drm_etnaviv_gem_submit_bo bos[SC_BOS];
+  uint32_t handles[SC_BOS];
+  int ok = 1;
+  for (int i = 0; i < SC_BOS; i++)
+    {
+      uint32_t *cpu = 0;
+      handles[i] = new_bo_flags (65536, ETNA_BO_WC, &cpu);
+      ok = ok && handles[i];
+      bos[i].flags = ETNA_SUBMIT_BO_READ | ETNA_SUBMIT_BO_WRITE;
+      bos[i].handle = handles[i];
+      bos[i].presumed = 0;
+    }
+  if (result (ok, "30 buffers of 64 KB"))
+    {
+      uint32_t nrelocs, words = sc_build (1, &nrelocs);
+      say ("  a stream of %u bytes, %u addresses, %u BOs\n", words * 4, nrelocs, SC_BOS);
+      sc_run ("S1 Mesa-sized submits, each waited for", words, bos, SC_BOS, nrelocs, 1);
+      sc_run ("S2 Mesa-sized submits, back to back", words, bos, SC_BOS, nrelocs, 0);
+      words = sc_build (0, &nrelocs);
+      sc_run ("S3 the same size with no addresses or BOs, each waited for", words, 0, 0, 0, 1);
+    }
+  for (int i = 0; i < SC_BOS; i++)
+    if (handles[i])
+      close_bo (handles[i]);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -1310,7 +1433,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 14)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 15)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
@@ -1385,6 +1508,7 @@ main (int argc, char **argv)
   if (speeds)
     {
       speed_test ();
+      submit_cost_test ();		/* (kit 15) */
       goto done;
     }
   if (splits)

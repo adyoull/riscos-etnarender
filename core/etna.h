@@ -248,6 +248,20 @@ struct etna_stats
   uint32_t page_moves;			/* times RISC OS moved pages an import used */
   uint32_t pages_moved;			/* ... pages */
   uint32_t import_waits;		/* imports closed while the GPU used them: waited */
+  /* 0.16: where a program's SUBMIT's time goes, in microseconds (by
+     the platform's fine clock: none of these move without one) */
+  uint32_t sub_timed;			/* submits timed (the ones that were queued) */
+  uint32_t sub_us_service;		/* looking at the GPU and taking a job, when there was room */
+  uint32_t sub_us_room;			/* ... the same in submits that had to wait for room */
+  uint32_t sub_us_lookup;		/* finding the BOs (and refusing one listed twice) */
+  uint32_t sub_us_copy_in;		/* copying the stream from the program */
+  uint32_t sub_us_check;		/* checking it (Linux's etnaviv_cmd_validate_one) */
+  uint32_t sub_us_relocs;		/* filling in its addresses */
+  uint32_t sub_us_copy_out;		/* putting it where the GPU reads it */
+  uint32_t sub_us_queue;		/* fences, the BOs' marks, and starting it */
+  uint32_t sub_bytes_lo, sub_bytes_hi;	/* the streams' bytes (64 bits) */
+  uint32_t sub_bos;			/* BOs listed */
+  uint32_t sub_relocs;			/* addresses filled in */
 };
 
 /* (0.13) A present's ragged edges, copied by the CPU once its job has

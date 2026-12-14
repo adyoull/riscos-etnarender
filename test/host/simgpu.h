@@ -27,6 +27,8 @@ struct simgpu
   int irqs_on;				/* the CPU's interrupts */
   int irq_dead;				/* the GPU's interrupt never reaches the CPU */
   uint32_t now_cs;
+  uint32_t ticks;		/* (0.16) the fine clock */
+  int no_ticks;			/* (0.16) as if there were none */
   /* counts */
   int resets, starts, events, flushes_mmu, flushes_cache, pipe_selects, rs_kicks, links;
   int steps, waits_seen, ends, logs, delays;

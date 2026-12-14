@@ -832,6 +832,20 @@ plat_time_cs (void)
   return sim.now_cs;
 }
 
+/* (0.16) the model's fine clock: sim.ticks, moved on by each look, so
+   every step takes a tick */
+uint32_t
+plat_ticks (void)
+{
+  return sim.ticks++;
+}
+
+uint32_t
+plat_ticks_per_ms (void)
+{
+  return sim.no_ticks ? 0 : 1000;
+}
+
 void
 plat_barrier (void)
 {

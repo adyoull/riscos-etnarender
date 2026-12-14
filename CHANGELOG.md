@@ -1,5 +1,32 @@
 # Changes
 
+## 0.16 (14 December 2026) - where a submit's time goes
+
+riscos-mesa, measuring 0 A.D. on the ARMX6, found 17 submits a frame
+costing 1.1-1.5 ms each (15-20 ms a frame of the A9's time) and asked
+where that goes.
+
+- **Each step of a SUBMIT is timed,** by the HAL's counter
+  (HAL_CounterRead, entry 21, found with OS_Hardware 1 and called
+  directly; its period and rate, entries 20 and 19, must agree or there
+  is no fine clock and nothing is timed). The steps: looking at the GPU
+  and taking a job (or, in a submit that had to wait for command memory,
+  that wait), finding the BOs, copying the stream in, checking it
+  (Linux's validator), filling in its addresses, copying it to where the
+  GPU reads it, and queueing it. Totals in microseconds, with the bytes,
+  BOs and addresses, are statistics words 90-102 and two new lines of
+  `*EtnaRender` ("Submits timed", "us each": the averages). A refused
+  submit isn't counted.
+- The module now has its own `__aeabi_idiv0` and `__aeabi_ldiv0`
+  (libgcc's call raise(), which a module hasn't): the averages divide.
+- `*Help EtnaRender` describes `sleep` and `memory` (0.15 added them
+  without saying).
+- Kit 15: Speed adds "Submit cost": a 32 KB stream like a frame's share
+  of Mesa's draws (30 BOs, 314 addresses), S1 one at a time, S2 back to
+  back (the driver waits for room), S3 the same size with nothing to fill
+  in, with the driver's time for each step.
+- Not yet run on the ARMX6.
+
 ## 0.15 (14 December 2026) - what V3DRender has that is worth having here
 
 The owner, comparing EtnaRender with V3DRender: "Do what's worth

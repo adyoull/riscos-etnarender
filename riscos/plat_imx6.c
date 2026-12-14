@@ -590,6 +590,78 @@ imx6_cache_init (void)
   imx6_cache_kernel_threshold = cache_threshold;
   if (!cache_threshold || cache_threshold > (16u << 20))
     cache_threshold = 1u << 20;
+  imx6_ticks_init ();
+}
+
+/* ---- (0.16) the fine clock: the HAL's counter ----
+
+   HAL_CounterRead (entry 21) counts down from HAL_CounterPeriod - 1
+   (entry 20) to 0 once a centisecond, at HAL_CounterRate (entry 19)
+   ticks a second; the routines are found once with OS_Hardware 1 and
+   called directly. plat_ticks turns the count into one that goes up and
+   wraps at the period's multiple below 2^32, so a difference of less
+   than a centisecond is right whatever wraps between. If the HAL gives
+   none of these, or their numbers don't agree, there is no fine clock. */
+
+#define HAL_CounterRate 19
+#define HAL_CounterPeriod 20
+#define HAL_CounterRead 21
+unsigned call_hal (unsigned arg, void *routine, unsigned sb);
+static void *hal_counter_read;
+static unsigned hal_counter_sb, hal_counter_period, hal_ticks_ms;
+static uint32_t ticks_last, ticks_base;
+
+static unsigned
+hal_value (unsigned entry)
+{
+  regs r = {{ 0, 0, 0, 0, 0, 0, 0, 0, 0, entry }};	/* OS_Hardware 0 */
+  if (swix_regs (OS_Hardware, &r))
+    return 0;
+  return r.r[0];
+}
+
+void
+imx6_ticks_init (void)
+{
+  regs h = {{ 0, 0, 0, 0, 0, 0, 0, 0, 1, HAL_CounterRead }};	/* OS_Hardware 1 */
+  hal_ticks_ms = 0;
+  if (swix_regs (OS_Hardware, &h) || !h.r[0])
+    return;
+  unsigned period = hal_value (HAL_CounterPeriod);
+  unsigned rate = hal_value (HAL_CounterRate);
+  if (period < 100 || period > (1u << 24) || rate != period * 100)
+    return;
+  hal_counter_read = (void *) h.r[0];
+  hal_counter_sb = h.r[1];
+  hal_counter_period = period;
+  hal_ticks_ms = period / 10;
+  ticks_last = call_hal (0, hal_counter_read, hal_counter_sb);
+  ticks_base = 0;
+}
+
+uint32_t
+plat_ticks_per_ms (void)
+{
+  return hal_ticks_ms;
+}
+
+/* The counter's ticks so far, as a count going up: each look adds what
+   went by since the last (one wrap of the period at most can be seen,
+   so looks must come at least once a centisecond for longer spans to
+   be right: they are only used for steps shorter than that). Interrupts
+   off for the look, as the interrupt's own calls may look too. */
+uint32_t
+plat_ticks (void)
+{
+  if (!hal_ticks_ms)
+    return 0;
+  unsigned s = plat_irq_off ();
+  uint32_t c = call_hal (0, hal_counter_read, hal_counter_sb);
+  uint32_t gone = c <= ticks_last ? ticks_last - c : ticks_last + hal_counter_period - c;
+  ticks_last = c;
+  ticks_base += gone;
+  plat_irq_restore (s);
+  return ticks_base;
 }
 
 /* (0.11) *EtnaRender cache <KB>: from what size the whole cache is

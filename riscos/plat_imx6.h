@@ -54,6 +54,7 @@ uint32_t imx6_cache_threshold (int set, uint32_t bytes);	/* (0.11) */
 extern uint32_t imx6_cache_kernel_threshold;
 extern uint32_t imx6_barrier_armop;	/* (0.10) barriers by the DSB_ReadWrite ARMop */	/* (0.06) the present found the screen's address again */
 
+void imx6_ticks_init (void);
 void imx6_pub_free (void);		/* (0.15) the published fences' area goes */
 
 #endif

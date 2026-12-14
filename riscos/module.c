@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 15		/* 0.15 */
+#define VERSION 16		/* 0.16 */
 #define SWI_BASE 0xC3D80
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -95,7 +95,7 @@ void irq_entry (void);
 void ticker_entry (void);
 void callback_entry (void);		/* (0.15) */
 void driver_entry (void);
-void call_hal (unsigned arg, void *routine, unsigned sb);
+unsigned call_hal (unsigned arg, void *routine, unsigned sb);	/* (0.16) r0 back */
 
 static struct etna_dev *dev;
 static void *private_word;
@@ -138,6 +138,77 @@ ERROR_BLOCK (err_reason, 0x81D38E, "RISC3D asked EtnaRender for something it doe
 ERROR_BLOCK (err_setting, 0x81D38E, "EtnaRender has no setting of that name");
 ERROR_BLOCK (err_range, 0x81D38E, "That value is outside the setting's range");
 ERROR_BLOCK (err_syntax, 0x81D38F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | sleep on|off | memory [<keep MB> [<ahead MB>]]]");
+
+/* (0.16) libgcc's division by zero would call raise(), which a module
+   hasn't: the division routines (used from 0.16, for averages and the
+   fine clock) call these instead, and give 0 */
+int __aeabi_idiv0 (int r);
+long long __aeabi_ldiv0 (long long r);
+int
+__aeabi_idiv0 (int r)
+{
+  (void) r;
+  return 0;
+}
+
+long long
+__aeabi_ldiv0 (long long r)
+{
+  (void) r;
+  return 0;
+}
+
+/* (0.16) *EtnaRender's lines on where the submits' time went: each
+   step's average, in microseconds, over the submits timed (a wait for
+   room averaged over them all too, so the steps add up to a submit's
+   time as a program sees it, less the call's own way in) */
+static void
+avg_us (const char *label, uint32_t total, uint32_t n)
+{
+  write0 (label);
+  write_dec ((total + n / 2) / n);
+}
+
+static void
+submits_status (const struct etna_stats *s)
+{
+  uint32_t n = s->sub_timed;
+  write0 ("Submits timed:         ");
+  if (!plat_ticks_per_ms ())
+    {
+      write0 ("none (the HAL gives no fine clock)");
+      newline ();
+      return;
+    }
+  write_dec (n);
+  if (!n)
+    {
+      newline ();
+      return;
+    }
+  uint64_t bytes = (uint64_t) s->sub_bytes_hi << 32 | s->sub_bytes_lo;
+  write0 (", on average ");
+  write_dec ((uint32_t) (bytes >> 4) / n * 16);	/* (to 16 bytes: no 64-bit division) */
+  write0 (" bytes, ");
+  write_dec ((s->sub_bos + n / 2) / n);
+  write0 (" BOs, ");
+  write_dec ((s->sub_relocs + n / 2) / n);
+  write0 (" addresses");
+  newline ();
+  uint32_t all = s->sub_us_service + s->sub_us_room + s->sub_us_lookup + s->sub_us_copy_in
+    + s->sub_us_check + s->sub_us_relocs + s->sub_us_copy_out + s->sub_us_queue;
+  avg_us ("  us each:             ", all, n);
+  avg_us (" = taking a job ", s->sub_us_service, n);
+  avg_us (" + waiting for room ", s->sub_us_room, n);
+  avg_us (" + BOs ", s->sub_us_lookup, n);
+  newline ();
+  avg_us ("    + copy in ", s->sub_us_copy_in, n);
+  avg_us (" + check ", s->sub_us_check, n);
+  avg_us (" + addresses ", s->sub_us_relocs, n);
+  avg_us (" + copy out ", s->sub_us_copy_out, n);
+  avg_us (" + queue ", s->sub_us_queue, n);
+  newline ();
+}
 
 static unsigned
 this_task (void)
@@ -1858,6 +1929,7 @@ mod_command_body (int index, const char *tail, int argc)
   write0 (" ended at once inside another");
   newline ();
   line ("Jobs:                  ", s->jobs);
+  submits_status (s);				/* (0.16) */
   line ("Interrupts:            ", s->irqs);
   line ("  with nothing to do:  ", s->irqs_empty);
   line ("  found by looking:    ", s->polled);
