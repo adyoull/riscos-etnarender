@@ -358,7 +358,7 @@ class IMX6(Machine):
             return None
         cmd = self.area("EtnaRender commands")
         off = addr + self.gpu.get(MC_BASE_FE, 0) - cmd["claimed"][0]
-        if not 0 <= off < 0x40000 or off & 3:
+        if not 0 <= off < len(cmd["claimed"]) * 4096 or off & 3:   # (0.17: up to 2 MB)
             return None
         return self.word(cmd["base"] + off)
 
@@ -640,7 +640,10 @@ class IMX6(Machine):
                     start = max(hit) + 1
                 if start + pages > self.ram_top:
                     return self._fail(number, 0x1E7, "No contiguous memory")
-                self.phys_next = max(self.phys_next, start + pages + 5)
+                if not r[0] & (1 << 9):
+                    # (the recommendation moves on as runs are recommended;
+                    # (0.17) a search from an address up doesn't move it)
+                    self.phys_next = max(self.phys_next, start + pages + 5)
                 self.runs_offered.append((start, pages))
                 out(3, start)
                 return
@@ -1270,8 +1273,8 @@ def main():
     check(bo_area and bo_area["pages"] == 65536 and not bo_area["claimed"], "256 MB of buffer space, none claimed")
     check(pt and len(pt["mapped"]) == 513 and all(pt["claimed"][i] == pt["claimed"][0] + i * 4096
                                                    for i in range(512)), "2 MB page table, contiguous, + bad page")
-    check(cmd and len(cmd["mapped"]) == 64 and all(cmd["claimed"][i] == cmd["claimed"][0] + i * 4096
-                                                    for i in range(64)), "256 KB command memory, contiguous")
+    check(cmd and len(cmd["mapped"]) == 512 and all(cmd["claimed"][i] == cmd["claimed"][0] + i * 4096
+                                                     for i in range(512)), "(0.17) 2 MB command memory, contiguous")
     check(all(fl & 0xF == 2 and fl & 0x20 for a in (pt, cmd) for fl in a["flags"].values()),
           "both privileged-only and not cached")
     bad = pt["claimed"][512]
@@ -1287,7 +1290,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 16 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 17 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1781,7 +1784,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.16: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.17: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")

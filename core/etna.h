@@ -81,9 +81,10 @@ typedef uint64_t u64;
 #define GPU_MEM_START 0x80000000u
 
 /* the command memory (Linux's etnaviv_cmdbuf.c) */
-#define SUBALLOC_SIZE SZ_256K
+#define SUBALLOC_SIZE SZ_256K		/* Linux's command memory, and the least here */
+#define SUBALLOC_MAX (8 * SZ_256K)	/* (0.17) the most: 2 MB */
 #define SUBALLOC_GRANULE SZ_4K
-#define SUBALLOC_GRANULES (SUBALLOC_SIZE / SUBALLOC_GRANULE)
+#define SUBALLOC_MAX_GRANULES (SUBALLOC_MAX / SUBALLOC_GRANULE)
 
 /* Sizes (fixed tables: nothing is allocated with interrupts off) */
 #define ETNA_MAX_FILES 32
@@ -344,7 +345,8 @@ struct etna_dev
   uint32_t bad_page_pa;
   uint8_t *area;			/* the BO area: CPU address of page 0 */
   uint32_t area_pages;
-  uint32_t *cmd;			/* the command memory (SUBALLOC_SIZE) */
+  uint32_t *cmd;			/* the command memory (cmd_bytes) */
+  uint32_t cmd_bytes;			/* (0.17) its size: SUBALLOC_SIZE to SUBALLOC_MAX, a multiple of 256 KB */
   uint32_t cmd_pa;
   uint32_t base_rate_core;		/* the core clock, Hz (0: unknown) */
 
@@ -382,7 +384,7 @@ struct etna_dev
   int reset_asked;
 
   /* command memory */
-  uint32_t granule_map[SUBALLOC_GRANULES / 32];
+  uint32_t granule_map[SUBALLOC_MAX_GRANULES / 32];
   uint32_t *scratch;			/* a submit's stream while it is checked */
 
   /* buffers */

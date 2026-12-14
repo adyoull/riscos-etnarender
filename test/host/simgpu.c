@@ -82,6 +82,7 @@ sim_dev (struct etna_dev *gpu)
   gpu->area_pages = SIM_AREA_PAGES;
   gpu->cmd = sim.cmd;
   gpu->cmd_pa = SIM_CMD_PA;
+  gpu->cmd_bytes = sim.cmd_bytes ? sim.cmd_bytes : SUBALLOC_MAX;	/* (0.17) */
   gpu->base_rate_core = 528000000;
 }
 
@@ -106,7 +107,7 @@ phys (uint32_t pa)
 	return 0;
       return sim.area + (size_t) page * ETNA_PAGE + pa % ETNA_PAGE;
     }
-  if (pa >= SIM_CMD_PA && pa < SIM_CMD_PA + SUBALLOC_SIZE)
+  if (pa >= SIM_CMD_PA && pa < SIM_CMD_PA + SUBALLOC_MAX)
     return (uint8_t *) sim.cmd + (pa - SIM_CMD_PA);
   if (pa >= SIM_SCREEN_PA && pa < SIM_SCREEN_PA + SIM_SCREEN_BYTES && sim.screen_mem)
     return sim.screen_mem + (pa - SIM_SCREEN_PA);
@@ -149,7 +150,7 @@ fe_ptr (uint32_t addr)
   if (addr >= GPU_MEM_START)
     return 0;				/* MMU v1's FE: linear window only */
   uint32_t pa = addr + sim.regs[VIVS_MC_MEMORY_BASE_ADDR_FE / 4];
-  if (pa < SIM_CMD_PA || pa >= SIM_CMD_PA + SUBALLOC_SIZE || (pa & 3))
+  if (pa < SIM_CMD_PA || pa >= SIM_CMD_PA + SUBALLOC_MAX || (pa & 3))
     return 0;
   return sim.cmd + (pa - SIM_CMD_PA) / 4;
 }

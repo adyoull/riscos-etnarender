@@ -817,9 +817,16 @@ page_pa (uint32_t page)
   return b[3];
 }
 
-/* a run of n contiguous pages: its first page's number, or NO_PAGE */
+static uint32_t find_run_of (uint32_t n, int free_only);
+#define find_run(n) find_run_of ((n), 0)
+static oserror *contiguous_at (struct pmp *a, const char *name, uint32_t pages, uint32_t extra,
+			       uint32_t first);
+
+/* a run of n contiguous pages: its first page's number, or NO_PAGE.
+   (0.17) free_only: NO_PAGE too if no run of free pages was found,
+   instead of the first run offered (whose pages in use RISC OS moves) */
 static uint32_t
-find_run (uint32_t n)
+find_run_of (uint32_t n, int free_only)
 {
   regs r = {{ 12, n << 12, 12, 0 }};
   if (swix_regs (OS_Memory, &r) || r.r[3] == NO_PAGE)
@@ -850,6 +857,8 @@ find_run (uint32_t n)
     }
   if (got == NO_PAGE)
     {
+      if (free_only)
+	return NO_PAGE;
       imx6_runs_moved++;
       return first;
     }
@@ -864,13 +873,20 @@ find_run (uint32_t n)
 static oserror *
 contiguous (struct pmp *a, const char *name, uint32_t pages, uint32_t extra)
 {
+  return contiguous_at (a, name, pages, extra, find_run (pages));
+}
+
+/* (0.17) the same, with the run already found (first: its first page) */
+static oserror *
+contiguous_at (struct pmp *a, const char *name, uint32_t pages, uint32_t extra, uint32_t first)
+{
+  if (first == NO_PAGE)
+    return ERR (err_contig);
   oserror *e = pmp_create (a, name, pages + extra);
   if (e)
     return e;
   regs r = {{ 0 }};
-  r.r[3] = find_run (pages);
-  if (r.r[3] == NO_PAGE)
-    return ERR (err_contig);
+  r.r[3] = first;
   e = pmp_claim_map (a, 0, pages, r.r[3], PAGE_AP_PRIVILEGED);
   if (!e && extra)
     e = pmp_claim_map (a, pages, extra, DA_RELEASE, PAGE_AP_PRIVILEGED);
@@ -913,11 +929,27 @@ imx6_memory (struct etna_dev *gpu)
   if (imx6.bo.pages < 16 * 256)
     return ERR (err_area);
   e = contiguous (&imx6.pt, "EtnaRender page table", PT_SIZE / 4096, 1);
+  /* (0.17) the command memory: 2 MB if RISC OS has a run of pages that
+     long, else 1 MB, else Linux's 256 KB. Mesa's streams (up to 32 KB
+     and more) each take a 64 KB run of it, so 256 KB held 3 jobs at a
+     time with the ring; 0 A.D. waited for room in half its submits. */
+  uint32_t cmd_bytes = SUBALLOC_MAX, first = NO_PAGE;
   if (!e)
-    e = contiguous (&imx6.cmd, "EtnaRender commands", SUBALLOC_SIZE / 4096, 0);
+    for (;;)
+      {
+	/* (more than 256 KB only from free pages: rather Linux's size
+	   than pages RISC OS must move from under their owners) */
+	first = find_run_of (cmd_bytes / 4096, cmd_bytes > SUBALLOC_SIZE);
+	if (first != NO_PAGE || cmd_bytes == SUBALLOC_SIZE)
+	  break;
+	cmd_bytes /= 2;
+      }
+  if (!e)
+    e = contiguous_at (&imx6.cmd, "EtnaRender commands", cmd_bytes / 4096, 0, first);
   if (e)
     return e;
-  memset (imx6.cmd.base, 0, SUBALLOC_SIZE);
+  memset (imx6.cmd.base, 0, cmd_bytes);
+  gpu->cmd_bytes = cmd_bytes;
   gpu->pt = (uint32_t *) imx6.pt.base;
   gpu->pt_pa = pa_of (imx6.pt.base);
   gpu->bad_page = (uint32_t *) (imx6.pt.base + PT_SIZE);

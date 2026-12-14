@@ -40,7 +40,8 @@ struct simgpu
   uint8_t *area;			/* BO area (SIM_AREA_PAGES) */
   uint8_t claimed[SIM_AREA_PAGES];
   uint32_t pt[PT_ENTRIES], bad_page[1024];
-  uint32_t cmd[SUBALLOC_SIZE / 4];
+  uint32_t cmd[SUBALLOC_MAX / 4];
+  uint32_t cmd_bytes;			/* (0.17) what the platform gives: 0 = SUBALLOC_MAX */
   int fail_claims;			/* plat_pages_claim fails this many times */
   /* (0.09) cached BOs */
   int no_cache;				/* plat_cache_ok says no */

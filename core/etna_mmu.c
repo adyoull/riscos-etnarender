@@ -138,9 +138,10 @@ etnaviv_cmdbuf_init (struct etna_dev *gpu, struct etnaviv_cmdbuf *cmdbuf, u32 si
 {
   unsigned order = granule_order (size), n = 1u << order;
 
-  if (n > SUBALLOC_GRANULES)
+  unsigned granules = gpu->cmd_bytes / SUBALLOC_GRANULE;	/* (0.17) */
+  if (n > granules)
     return -ETNA_EINVAL;
-  for (unsigned at = 0; at + n <= SUBALLOC_GRANULES; at += n)
+  for (unsigned at = 0; at + n <= granules; at += n)
     if (granules_free (gpu, at, n))
       {
 	for (unsigned g = at; g < at + n; g++)

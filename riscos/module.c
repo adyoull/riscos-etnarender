@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 16		/* 0.16 */
+#define VERSION 17		/* 0.17 */
 #define SWI_BASE 0xC3D80
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -1873,7 +1873,9 @@ mod_command_body (int index, const char *tail, int argc)
   newline ();
   hex ("Command memory at:     ", dev->cmd_pa);
   hex (" (GPU address ", dev->cmdbuf_iova);
-  write0 (")");
+  write0 ("), ");
+  write_dec (dev->cmd_bytes / 1024);		/* (0.17) */
+  write0 (" KB");
   newline ();
   hex ("Page table at:         ", dev->pt_pa);
   newline ();

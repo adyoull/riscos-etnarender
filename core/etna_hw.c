@@ -878,9 +878,14 @@ etnaviv_gpu_init (struct etna_dev *gpu)
 
   /* Linux's etnaviv_iommu_context_init: MMU version 1 reaches the
      command memory only through the linear window */
+  /* (0.17) the platform says how much command memory it gave: 256 KB
+     (Linux's) to 2 MB, in 256 KB steps; anything else is taken as 256 KB */
+  if (gpu->cmd_bytes < SUBALLOC_SIZE || gpu->cmd_bytes > SUBALLOC_MAX
+      || gpu->cmd_bytes % SUBALLOC_SIZE)
+    gpu->cmd_bytes = SUBALLOC_SIZE;
   gpu->cmdbuf_iova = gpu->cmd_pa - gpu->memory_base;
   if (gpu->cmd_pa < gpu->memory_base
-      || gpu->cmdbuf_iova > 0x80000000u - SUBALLOC_SIZE)
+      || gpu->cmdbuf_iova > 0x80000000u - gpu->cmd_bytes)
     {
       plat_log (gpu, "command buffer outside valid memory window", gpu->cmd_pa);
       return -ETNA_ENXIO;
@@ -1054,11 +1059,11 @@ etna_record_hang (struct etna_dev *gpu, struct etna_job *job)
   h.stream_va = etnaviv_cmdbuf_get_va (gpu, &job->cmdbuf);
   h.stream_bytes = job->cmdbuf.size;
   u32 off = (h.dma_address & ~3u) - gpu->cmdbuf_iova;
-  if (off < SUBALLOC_SIZE)
+  if (off < gpu->cmd_bytes)
     {
       u32 from = off >= 16 ? off - 16 : 0;
-      if (from > SUBALLOC_SIZE - 32)
-	from = SUBALLOC_SIZE - 32;
+      if (from > gpu->cmd_bytes - 32)
+	from = gpu->cmd_bytes - 32;
       h.words_at = gpu->cmdbuf_iova + from;
       for (int i = 0; i < 8; i++)
 	h.words[i] = gpu->cmd[from / 4 + i];

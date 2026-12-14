@@ -485,11 +485,10 @@ test_jobs (void)
   for (uint32_t i = 0; i < SZ_128K / 4; i += 2)
     big[i] = NOP;
   CHECK (submit (f, big, SZ_128K / 4 - 2, 0, 0, 0, 0, 0) == 13 && wait_fence (f, 13, 100) == 0);
-  /* 128 KB exactly passes the size check but would need all 256 KB,
-     which the ring is in: as on Linux, the wait for room times out (10 s) */
-  uint32_t t0 = sim.now_cs;
-  CHECK (submit (f, big, SZ_128K / 4, 0, 0, 0, 0, 0) == -ETNA_ETIMEDOUT);
-  CHECK (sim.now_cs - t0 == ETNA_SPACE_TIMEOUT_CS && gpu->stats.space_waits == 1);
+  /* 128 KB exactly passes the size check and needs a 256 KB run: (0.17)
+     with 2 MB of command memory there is one (with Linux's 256 KB, which
+     the ring is in, the wait for room times out: test_command_memory) */
+  CHECK (submit (f, big, SZ_128K / 4, 0, 0, 0, 0, 0) == 14 && wait_fence (f, 14, 100) == 0);
   free (big);
   etna_service (gpu);
   CHECK (gpu->granule_map[0] == 1 && gpu->granule_map[1] == 0);
@@ -2035,9 +2034,10 @@ test_submit_timing (void)
   int fence = submit (f, nops, 4, sb, 1, 0, 0, 0);
   CHECK (fence > 0 && wait_fence (f, (uint32_t) fence, 50) == 0);
   CHECK (st->sub_timed == 1);
+  /* (0.17: the copy out is two steps, either side of the addresses) */
   CHECK (st->sub_us_service == 1 && st->sub_us_room == 0 && st->sub_us_lookup == 1
 	 && st->sub_us_copy_in == 1 && st->sub_us_check == 1 && st->sub_us_relocs == 1
-	 && st->sub_us_copy_out == 1 && st->sub_us_queue == 1);
+	 && st->sub_us_copy_out == 2 && st->sub_us_queue == 1);
   CHECK (st->sub_bytes_lo == 16 && st->sub_bytes_hi == 0 && st->sub_bos == 1 && st->sub_relocs == 0);
   /* the bytes carry into the high word */
   st->sub_bytes_lo = 0xFFFFFFF8u;
@@ -2051,6 +2051,78 @@ test_submit_timing (void)
   fence = submit (f, nops, 4, 0, 0, 0, 0, 0);
   CHECK (fence > 0 && st->sub_timed == 2);
   sim.no_ticks = 0;
+  CHECK (wait_fence (f, (uint32_t) fence, 50) == 0);
+  etna_close (gpu, f);
+  etna_fini (gpu);
+  CHECK (sim.errors == 0);
+}
+
+/* ---- (0.17) command memory up to 2 MB ---- */
+
+static void
+test_command_memory (void)
+{
+  /* Mesa's 32 KB streams (+8) each take a 64 KB run: 2 MB holds 31
+     beside the ring, Linux's 256 KB only 3 */
+  static const struct { uint32_t given, used, runs; } cases[] = {
+    { 0, SUBALLOC_MAX, 31 },			/* the model's default: 2 MB */
+    { SUBALLOC_SIZE, SUBALLOC_SIZE, 3 },
+    { 4 * SUBALLOC_SIZE, 4 * SUBALLOC_SIZE, 15 },
+    { 300 * 1024, SUBALLOC_SIZE, 3 },		/* not a multiple: 256 KB */
+    { 16 * SUBALLOC_SIZE, SUBALLOC_SIZE, 3 },	/* too much: 256 KB */
+  };
+  for (unsigned c = 0; c < sizeof cases / sizeof cases[0]; c++)
+    {
+      start ();
+      sim.cmd_bytes = cases[c].given;
+      gpu->cmd_bytes = cases[c].given ? cases[c].given : SUBALLOC_MAX;
+      CHECK (etna_init (gpu) == 0);
+      CHECK (gpu->cmd_bytes == cases[c].used);
+      static struct etnaviv_cmdbuf b[40];
+      unsigned n = 0;
+      while (n < 40 && etnaviv_cmdbuf_init (gpu, &b[n], 32768 + 8) == 0)
+	n++;
+      CHECK (n == cases[c].runs);
+      for (unsigned i = 0; i < n; i++)
+	{
+	  CHECK (b[i].suballoc_offset + 65536 <= gpu->cmd_bytes);
+	  etnaviv_cmdbuf_free (gpu, &b[i]);
+	}
+      etna_fini (gpu);
+    }
+  /* with Linux's 256 KB, which the ring is in, a 128 KB stream (a 256 KB
+     run) never fits: the wait for room times out (10 s), as on Linux */
+  start ();
+  sim.cmd_bytes = gpu->cmd_bytes = SUBALLOC_SIZE;
+  CHECK (etna_init (gpu) == 0);
+  int f = etna_open (gpu, 0);
+  uint32_t *big = calloc (SZ_128K / 4, 4);
+  for (uint32_t i = 0; i < SZ_128K / 4; i += 2)
+    big[i] = NOP;
+  uint32_t t0 = sim.now_cs;
+  CHECK (submit (f, big, SZ_128K / 4, 0, 0, 0, 0, 0) == -ETNA_ETIMEDOUT);
+  CHECK (sim.now_cs - t0 == ETNA_SPACE_TIMEOUT_CS && gpu->stats.space_waits == 1);
+  free (big);
+  etna_close (gpu, f);
+  etna_fini (gpu);
+
+  /* a submit's stream checked where it is: the program's copy is never
+     changed, the GPU's has the addresses */
+  start ();
+  CHECK (etna_init (gpu) == 0);
+  f = etna_open (gpu, 0);
+  uint32_t h = new_bo (f, 8192, 0);
+  struct drm_etnaviv_gem_submit_bo sb[1] = { { ETNA_SUBMIT_BO_WRITE, h, 0 } };
+  struct drm_etnaviv_gem_submit_reloc rel[1] = { { 4, 0, 4096, 0 } };
+  uint32_t st[4] = { 1u << 27 | 1u << 16 | 0x1430 >> 2, 0, NOP, 0 };
+  sim.run_on_wait_only = 1;
+  int fence = submit (f, st, 4, sb, 1, rel, 1, 0);
+  if (fence <= 0)
+    printf ("  (the stream with an address: %d)\n", fence);
+  CHECK (fence > 0 && st[1] == 0);
+  struct etna_job *job = gpu->tail;
+  CHECK (job && job->cmdbuf.vaddr[1] == etna_bo_iova (gpu, job->bos[0]) + 4096);
+  sim.run_on_wait_only = 0;
   CHECK (wait_fence (f, (uint32_t) fence, 50) == 0);
   etna_close (gpu, f);
   etna_fini (gpu);
@@ -2199,6 +2271,7 @@ main (void)
   test_sleep ();
   test_fences ();
   test_submit_timing ();
+  test_command_memory ();
   test_import ();
   printf ("sim: %d checks, %d failed\n", checks, failures);
   return failures != 0;

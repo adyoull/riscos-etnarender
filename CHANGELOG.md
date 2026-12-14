@@ -1,5 +1,32 @@
 # Changes
 
+## 0.17 (14 December 2026) - more command memory, and the stream copied once
+
+What 0.16's timing showed in 0 A.D.'s battle (riscos-mesa's runs, 16:21
+and 16:25): a submit took about 1.15 ms in the driver, and over half of
+it, about 670 us, was waiting for room in the command memory. Mesa's
+streams there are about 52 KB. Linux's allocator gives each stream a
+power-of-two run, so each took 64 KB, and Linux's 256 KB, with the ring
+in it, held 3 at a time. The rest was the CPU: the check 222 us, the
+copy in 141, the copy out 79, the addresses 35.
+
+- **Command memory up to 2 MB:** 2 MB if RISC OS has a run of free pages
+  that long, else 1 MB, else 256 KB as before (which may take pages in
+  use, as the page table may). 2 MB holds 31 of Mesa's 64 KB runs at a
+  time. A 128 KB stream (the largest a submit may give) now fits, where
+  with 256 KB it could only time out, as on Linux. `*EtnaRender` gives
+  the size on the "Command memory" line.
+- **The stream is checked where the program has it,** then copied once
+  to the command memory, and its addresses filled in there. Linux copies
+  it into the kernel first so that the program can't change it after
+  the check; a RISC OS program can write any memory, the command memory
+  included, so that copy protected nothing. "copy in" is now only the
+  time between two looks at the clock.
+- Kit 16: as kit 15, for 0.17.
+- The emulator's OS_Memory 12 no longer moves its recommendation for a
+  search from an address up (0.17 searches for 2 MB and 1 MB runs of
+  free pages before 256 KB).
+
 ## 0.16 (14 December 2026) - where a submit's time goes
 
 riscos-mesa, measuring 0 A.D. on the ARMX6, found 17 submits a frame

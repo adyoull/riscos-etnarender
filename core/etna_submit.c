@@ -677,10 +677,14 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
   if (per_ms)
     tk[2] = plat_ticks ();
 
-  /* the stream: copied, checked, its addresses filled in, and only then
-     put where the GPU will read it */
-  u32 *stream = gpu->scratch;
-  memcpy (stream, uptr (args->stream), args->stream_size);
+  /* the stream: checked where the program has it, then copied once to
+     where the GPU reads it and its addresses filled in there. (0.17:
+     Linux copies it into the kernel first, so that the program can't
+     change it once checked; a RISC OS program can write any memory, the
+     command memory included, so that copy only cost time: 0 A.D.'s
+     46 KB streams took 116 us each to copy in.) The checker only reads
+     the stream. */
+  u32 *stream = uptr (args->stream);
   if (per_ms)
     tk[3] = plat_ticks ();
   if (!etnaviv_cmd_validate_one (gpu, stream, args->stream_size / 4, relocs, args->nr_relocs))
@@ -691,12 +695,13 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
     }
   if (per_ms)
     tk[4] = plat_ticks ();
-  ret = submit_reloc (gpu, job, stream, args->stream_size / 4, relocs, args->nr_relocs);
-  if (ret)
-    goto fail;
+  memcpy (job->cmdbuf.vaddr, stream, args->stream_size);
   if (per_ms)
     tk[5] = plat_ticks ();
-  memcpy (job->cmdbuf.vaddr, stream, args->stream_size);
+  ret = submit_reloc (gpu, job, job->cmdbuf.vaddr, args->stream_size / 4, relocs, args->nr_relocs);
+  if (ret)
+    goto fail;
+  uint32_t tk_relocs = per_ms ? plat_ticks () : 0;
   /* (the word of padding before the link back, if the stream is an odd
      number of words: Linux leaves what was there) */
   for (u32 w = args->stream_size / 4; w < (job->cmdbuf.size - 8) / 4; w++)
@@ -754,8 +759,11 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
       st->sub_us_lookup += ticks_us (tk[2] - tk[1], per_ms);
       st->sub_us_copy_in += ticks_us (tk[3] - tk[2], per_ms);
       st->sub_us_check += ticks_us (tk[4] - tk[3], per_ms);
-      st->sub_us_relocs += ticks_us (tk[5] - tk[4], per_ms);
-      st->sub_us_copy_out += ticks_us (tk[6] - tk[5], per_ms);
+      /* (0.17) copy out: the copy to the GPU's memory and the
+	 padding after it; the addresses are filled in between. Copy in
+	 is now nothing (the stream is checked where it is). */
+      st->sub_us_copy_out += ticks_us (tk[5] - tk[4], per_ms) + ticks_us (tk[6] - tk_relocs, per_ms);
+      st->sub_us_relocs += ticks_us (tk_relocs - tk[5], per_ms);
       st->sub_us_queue += ticks_us (tk[7] - tk[6], per_ms);
       uint32_t lo = st->sub_bytes_lo + args->stream_size;
       st->sub_bytes_hi += lo < st->sub_bytes_lo;
