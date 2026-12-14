@@ -25,7 +25,12 @@ where that goes.
   of Mesa's draws (30 BOs, 314 addresses), S1 one at a time, S2 back to
   back (the driver waits for room), S3 the same size with nothing to fill
   in, with the driver's time for each step.
-- Not yet run on the ARMX6.
+- **On the ARMX6** (kit 15, 16:08-16:15): Check 22, Speed 22, Extras 23,
+  Present 72, all passed. A 32 KB, 30-BO, 314-address submit costs the
+  driver 240 us: taking a job 2, BOs 6, copy in 51, check 118, addresses
+  20, copy out 40, queue 3; about 30 us more as the program sees it.
+  Back to back, these streams never waited for room (the GPU runs them
+  quickly; a real frame's draws are another matter).
 
 ## 0.15 (14 December 2026) - what V3DRender has that is worth having here
 
