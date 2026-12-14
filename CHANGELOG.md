@@ -23,6 +23,12 @@ copy in 141, the copy out 79, the addresses 35.
   included, so that copy protected nothing. "copy in" is now only the
   time between two looks at the clock.
 - Kit 16: as kit 15, for 0.17.
+- **On the ARMX6** (kit 16, 19:38-19:47): Check 22, Speed 22, Extras 23,
+  Extras in a TaskWindow 24 (the first hardware run of the sleeping
+  waits there), Present 72, Split 47, HangTest 14: all passed. Command
+  memory 2048 KB, from free pages. A 32 KB, 30-BO, 314-address submit
+  costs the driver 186 us (240 in 0.16): copy in 1 (51), check 116,
+  addresses 22, copy out 37.
 - The emulator's OS_Memory 12 no longer moves its recommendation for a
   search from an address up (0.17 searches for 2 MB and 1 MB runs of
   free pages before 256 KB).
