@@ -22,7 +22,7 @@ run.
   changes one thing.
 - `*EtnaRender`'s Waits line starts with both switches' states, so a
   run's log shows them; `*Help EtnaRender` describes them.
-- Kit 17: as kit 16, for 0.18.
+- Kit 17: as kit 16, for 0.18. On the ARMX6 (16:21-16:24): Check 22 and Extras 23 with upcalls on; Check 22 with upcalls off; interrupts 274, none with nothing to do.
 
 ## 0.17 (14 December 2026) - more command memory, and the stream copied once
 
