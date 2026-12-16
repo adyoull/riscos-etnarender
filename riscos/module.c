@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 18		/* 0.18 */
+#define VERSION 19		/* 0.19 */
 #define SWI_BASE 0xC3D80
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -2035,6 +2035,14 @@ mod_command_body (int index, const char *tail, int argc)
   write0 (" whole cache, ");
   write_dec (imx6_cache_cs);
   write0 (" cs)");
+  newline ();
+  write0 ("Cache errata:          ");	/* (0.19) */
+  write_dec (imx6_range_dsbs);
+  write0 (" DSBs before range cleans (764369); new write-combined pages cleaned ");
+  write_dec (imx6_claim_cleans);
+  write0 (" times (");
+  write_dec (imx6_claim_clean_pages);
+  write0(" pages)");
   newline ();
   write0 ("Counters:              ");
   if (dev->pctr.n)

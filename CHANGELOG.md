@@ -1,5 +1,45 @@
 # Changes
 
+## 0.19 (16 December 2026) - the i.MX6's cache errata, and the ARMX6's trimmed clock
+
+Multicore read the Cortex-A9 and PL310 errata against the ARMX6's real
+registers (SCU, AUX_CTRL &02070000, L2C-310 r3p1) and asked what they
+mean for GPU buffers.
+
+- **Erratum 764369 (i.MX6 ERR004325):** on a multi-core A9, a cache clean
+  or invalidate by address can miss a line another core's snoop is
+  moving unless a DSB comes first. Every clean by range (cached buffers'
+  CPU_PREP/CPU_FINI, imports, the present's edge buffers) now has the
+  DSB_ReadWrite ARMop (or a plain DSB) before it. The whole-cache clean
+  goes by set and way, which the erratum doesn't cover. MWC sets the
+  SCU's diagnostic bit 0 from build 99; EtnaRender leaves that register to
+  it. Buffers are whole, page-aligned pages, so no line is shared.
+- **PL310 shared-attribute override (AUX_CTRL bit 22) clear:** a
+  non-cacheable read can hit a line the L2 still holds. Pages claimed
+  from RISC OS for a write-combined mapping (buffers, command memory,
+  the page table) are now cleaned and invalidated from L1 and L2 once,
+  when claimed and before anything writes them, so no line of a GPU
+  buffer can be in the caches (and a dirty line the previous owner left
+  can't be written back over the GPU's results later). Pages kept and
+  reused stay ours, mapped one way, and aren't cleaned again. Claims of
+  1 MB or more clean the whole cache instead of the range.
+- Erratum 769419 (the PL310 store buffer): already handled since 0.10
+  (every barrier is the DSB_ReadWrite ARMop, which drains it).
+- `*EtnaRender`'s new "Cache errata" line counts the DSBs before range
+  cleans and the first-claim cleans.
+- **The fine clock on the ARMX6:** its HAL now gives a counter period of
+  9,800 at 1 MHz (it trims the period, NetTime-style), and 0.16's check
+  wanted exactly rate/100, so submits weren't timed ("Submits timed:
+  none"). A period within a tenth of rate/100 is now accepted, with
+  ticks a millisecond from the rate.
+- **Kit 18:** adds Coherence (`EtnaCheck coherence [seconds]`), a soak
+  test: for 60 s, buffers of 16 KB to 1 MB, write-combined and cached by
+  turns, each new; the CPU fills one with a pattern, the GPU clears a
+  band of it, the CPU checks every word, twice a buffer. Meant to run
+  with Multicore's memory streaming test on the other cores. The model's
+  build checks it passes, and that a clear leaving one word stale
+  (SIM_STALE) is found.
+
 ## 0.18 (16 December 2026) - two switches for the 0 A.D. crash investigation
 
 Multicore, UnixLib and riscos-mesa are looking for what corrupts 0 A.D.'s

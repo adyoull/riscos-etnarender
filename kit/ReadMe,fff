@@ -1,4 +1,4 @@
-EtnaRender test kit 17 (EtnaRender 0.18, 16 December 2026)
+EtnaRender test kit 18 (EtnaRender 0.19, 16 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -114,6 +114,20 @@ buffer memory kept between buffers, so the second lot is quicker; a
 program saying ahead how much memory it will want; fences a program can
 read without asking the driver; and the program's own memory used by
 the processor directly (an import).
+
+What Coherence tests (kit 18)
+-----------------------------
+Whether the ARM and the graphics processor always see each other's
+writes, with the other processor cores busy. For 60 seconds, buffers of
+16 KB to 1 MB (write-combined, as Mesa makes them, and cached by turns)
+are made new; the ARM fills each with a pattern, the processor clears a
+band of it, and the ARM checks every word, twice a buffer. Start
+Multicore's memory streaming test on the other cores first, so the
+caches are busy as in a game. Any word that is wrong is reported with
+where it was, what it held and what it held when read again. EtnaRender
+0.19 also shows, in *EtnaRender's "Cache errata" line, the barriers it
+now puts before cache cleaning (Cortex-A9 erratum 764369) and how many
+new pages it cleaned from the caches when it first took them.
 
 What Speed tests (kit 9)
 ------------------------

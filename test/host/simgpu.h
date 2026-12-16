@@ -17,6 +17,7 @@
 
 struct simgpu
 {
+  int stale_clear;		/* (kit 18) SIM_STALE: this clear leaves one word stale */
   uint32_t regs[0x4000 / 4];		/* the core's registers */
   uint32_t state[0x10000];		/* what load states last wrote, by state number */
   int running;				/* the front end has been started and not ended */

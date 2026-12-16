@@ -490,8 +490,12 @@ pmp_unmap_release (struct pmp *a, uint32_t first, uint32_t n)
     }
 }
 
+static void claim_clean (struct pmp *a, uint32_t first, uint32_t n);
+
 /* Claim pages first..first+n-1 (any physical pages, or from phys_page
-   on if it isn't -1) and map them at the same place, not cached. */
+   on if it isn't -1) and map them at the same place, not cached.
+   (0.19) Write-combined pages are then cleaned and invalidated from the
+   caches once (claim_clean), before anything is written to them. */
 static oserror *
 pmp_claim_map (struct pmp *a, uint32_t first, uint32_t n, uint32_t phys_page, uint32_t ap)
 {
@@ -521,6 +525,8 @@ pmp_claim_map (struct pmp *a, uint32_t first, uint32_t n, uint32_t phys_page, ui
 	}
       done += k;
     }
+  if (!(ap & PAGE_CACHED_REQ))
+    claim_clean (a, first, n);
   return 0;
 }
 
@@ -566,6 +572,8 @@ uint32_t imx6_barrier_armop;		/* (for *EtnaRender) */
 static armop_all_fn *armop_clean_inval_all;
 static uint32_t cache_threshold;
 uint32_t imx6_cache_ranges, imx6_cache_wholes, imx6_cache_cs;
+uint32_t imx6_range_dsbs;		/* (0.19) DSBs before range operations */
+uint32_t imx6_claim_cleans, imx6_claim_clean_pages;	/* (0.19) first-claim cleans */
 uint32_t imx6_cache_kernel_threshold;	/* (0.11) the kernel's Cache_RangeThreshold */
 int imx6_no_cached;			/* NoCached option */
 
@@ -576,6 +584,23 @@ armop (unsigned index)
   if (swix_regs (OS_MMUControl, &r))
     return 0;
   return (void *) r.r[0];
+}
+
+/* (0.19) Cortex-A9 erratum 764369 (i.MX6 ERR004325): on a multi-core
+   A9 a clean or invalidate by address may not reach a line another
+   core's snoop is moving, unless a DSB comes before it. The kernel's
+   Cache_CleanInvalidateRange doesn't start with one, so every range
+   operation here is preceded by the DSB_ReadWrite ARMop (or a plain DSB
+   without it). The whole-cache ARMop works by set and way, which the
+   erratum doesn't touch. */
+static void
+range_dsb (void)
+{
+  if (armop_dsb)
+    armop_dsb ();
+  else
+    __asm__ volatile ("dsb sy" ::: "memory");
+  imx6_range_dsbs++;
 }
 
 void
@@ -601,7 +626,8 @@ imx6_cache_init (void)
    called directly. plat_ticks turns the count into one that goes up and
    wraps at the period's multiple below 2^32, so a difference of less
    than a centisecond is right whatever wraps between. If the HAL gives
-   none of these, or their numbers don't agree, there is no fine clock. */
+   none of these, or their numbers don't agree, there is no fine clock.
+   (0.19) A period trimmed within a tenth of rate/100 is accepted. */
 
 #define HAL_CounterRate 19
 #define HAL_CounterPeriod 20
@@ -629,12 +655,17 @@ imx6_ticks_init (void)
     return;
   unsigned period = hal_value (HAL_CounterPeriod);
   unsigned rate = hal_value (HAL_CounterRate);
-  if (period < 100 || period > (1u << 24) || rate != period * 100)
+  /* (0.19) the period may be trimmed from rate/100 (the ARMX6's HAL
+     slews it: 9,800 at 1 MHz), within a tenth either way; ticks a
+     millisecond come from the rate */
+  if (period < 100 || period > (1u << 24) || rate < 100000 || rate / 100 > (1u << 24)
+      || (uint64_t) period * 1000 < (uint64_t) rate * 9
+      || (uint64_t) period * 1000 > (uint64_t) rate * 11)
     return;
   hal_counter_read = (void *) h.r[0];
   hal_counter_sb = h.r[1];
   hal_counter_period = period;
-  hal_ticks_ms = period / 10;
+  hal_ticks_ms = rate / 1000;
   ticks_last = call_hal (0, hal_counter_read, hal_counter_sb);
   ticks_base = 0;
 }
@@ -700,6 +731,7 @@ plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)
     }
   else
     {
+      range_dsb ();
       armop_clean_inval_range (p, (const char *) p + bytes);
       imx6_cache_ranges++;
     }
@@ -719,9 +751,37 @@ plat_cache_clean_inval_irq (struct etna_dev *gpu, const void *p, uint32_t bytes)
     }
   else
     {
+      range_dsb ();
       armop_clean_inval_range (p, (const char *) p + bytes);
       imx6_cache_ranges++;
     }
+}
+
+/* (0.19) Pages just claimed from RISC OS for a write-combined mapping:
+   cleaned and invalidated from L1 and the PL310 L2 once, before the CPU
+   or the GPU writes them. On the ARMX6 the PL310's shared-attribute
+   override (AUX_CTRL bit 22) is clear, so a non-cacheable read can hit
+   a line the L2 still holds; and a dirty line left by the pages'
+   previous owner, written back later, would overwrite what went to
+   memory since. RISC OS should have cleaned them when it unmapped them;
+   this makes sure, at a claim from RISC OS only (pages kept and reused
+   stay ours, mapped one way, and aren't cleaned again). */
+static void
+claim_clean (struct pmp *a, uint32_t first, uint32_t n)
+{
+  if (!n || !armop_clean_inval_range || !armop_clean_inval_all)
+    return;
+  uint32_t bytes = n << 12;
+  const char *p = (const char *) a->base + (first << 12);
+  if (bytes >= cache_threshold)
+    armop_clean_inval_all ();
+  else
+    {
+      range_dsb ();
+      armop_clean_inval_range (p, p + bytes);
+    }
+  imx6_claim_cleans++;
+  imx6_claim_clean_pages += n;
 }
 
 void

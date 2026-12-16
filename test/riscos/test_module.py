@@ -155,6 +155,7 @@ class IMX6(Machine):
         uc.mem_write(ARMOP_ALL, struct.pack("<I", 0xE12FFF1E))
         uc.mem_write(ARMOP_DSB, struct.pack("<I", 0xE12FFF1E))
         self.cache_ranges, self.cache_alls, self.no_armops, self.dsbs = [], 0, no_armops, 0
+        self.wc_cleans, self.range_after_dsb, self.last_armop = [], [], 0   # (0.19)
         uc.hook_add(1 << 2, self._armop, begin=ARMOP_RANGE, end=ARMOP_DSB)
         uc.mem_map(IRQ_STACK, 0x10000)
         self.areas = {}          # number -> dict(base, pages, claimed{idx: pa}, mapped{idx: idx})
@@ -507,16 +508,34 @@ class IMX6(Machine):
     def _counter(self, uc, address, size, ud):
         """(0.16) HAL_CounterRead: 7 ticks (microseconds) a look"""
         self.counter_reads += 1
-        self.counter = (self.counter - 7) % 10000
+        self.counter = (self.counter - 7) % getattr(self, "counter_period", 10000)
         uc.reg_write(REGS[0], self.counter)
 
     def _armop(self, uc, address, size, ud):
         if address == ARMOP_RANGE:
-            self.cache_ranges.append((uc.reg_read(REGS[0]), uc.reg_read(REGS[1])))
+            r0, r1 = uc.reg_read(REGS[0]), uc.reg_read(REGS[1])
+            # (0.19) every range clean comes right after a DSB (764369)
+            self.range_after_dsb.append(self.last_armop == ARMOP_DSB)
+            # (0.19) a range of write-combined pages: a first-claim clean
+            if self._wc_range(r0, r1):
+                self.wc_cleans.append((r0, r1))
+            else:
+                self.cache_ranges.append((r0, r1))
         elif address == ARMOP_ALL:
             self.cache_alls += 1
         elif address == ARMOP_DSB:
             self.dsbs += 1
+        self.last_armop = address
+
+    def _wc_range(self, start, end):
+        """(0.19) all of start..end in an area, mapped not cacheable"""
+        for a in self.areas.values():
+            if a["base"] <= start < a["base"] + max(a.get("max", 0), a.get("pages", 0) * 4096):
+                idx = [(start - a["base"]) // 4096 + i for i in range((end - start + 4095) // 4096)]
+                fl = a.get("flags", {})
+                if idx and all(i in fl and fl[i] & (1 << 5) for i in idx):
+                    return True
+        return False
 
     def gpu_irq(self):
         """run the GPU, then deliver its interrupt if it has one"""
@@ -790,7 +809,7 @@ class IMX6(Machine):
                 out(0, HAL_CLEAR)
                 out(1, 0x5B5B5B5B)
             elif r[9] in (19, 20):                # (0.16) HAL_CounterRate, HAL_CounterPeriod
-                out(0, getattr(self, "counter_rate", 1000000) if r[9] == 19 else 10000)
+                out(0, getattr(self, "counter_rate", 1000000) if r[9] == 19 else getattr(self, "counter_period", 10000))
             else:
                 self.hal_calls.append((r[9], r[0]))
             return
@@ -1290,7 +1309,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 18 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 19 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1784,7 +1803,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.18: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.19: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -1939,7 +1958,8 @@ def first_use():
     # (0.16) no fine clock: the HAL has no counter, or its numbers don't
     # agree; submits go on untimed and *EtnaRender says so
     for attr, value, why in (("no_counter", True, "no HAL_CounterRead"),
-                             ("counter_rate", 999999, "a rate that isn't the period's 100 times")):
+                             ("counter_rate", 2000000, "a rate twice the period's 100 times"),
+                             ("counter_period", 8900, "(0.19) a period trimmed by more than a tenth")):
         setattr(IMX6, attr, value)
         try:
             m, mod, err = load("FirstUse")
@@ -1956,6 +1976,28 @@ def first_use():
         check(m.counter_reads <= 1, "... the counter not read for submits (%d)" % m.counter_reads)
         m.fe_auto = True
         mod.finalise()
+
+    # (0.19) the ARMX6's HAL: the period trimmed to 9,800 at 1 MHz (within
+    # a tenth of rate/100): the fine clock is used, 1,000 ticks a ms
+    IMX6.counter_period = 9800
+    try:
+        m, mod, err = load("FirstUse")
+    finally:
+        del IMX6.counter_period
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    for i in range(3):
+        r, fence = submit(mod, f, [NOP, 0])
+        m.run_fe()
+        check(r == 0 and wait_fence(mod, f, fence) == 0, "(0.19) a trimmed HAL period: job %d" % i)
+    m.output = ""
+    mod.command("EtnaRender")
+    timed = [l for l in m.output.splitlines() if l.startswith("Submits timed:")]
+    check(timed and "none" not in timed[0] and int(timed[0].split(":")[1].split(",")[0]) >= 3,
+          "... the submits timed (%s)" % timed)
+    check(m.counter_reads > 0, "... by the HAL's counter")
+    m.fe_auto = True
+    mod.finalise()
 
     # a RISC OS that clamps the area and doesn't know the call to lift it
     m, mod, err = load("NoWFI")
@@ -2216,9 +2258,22 @@ def cached():
     mod.command("EtnaRender", "cache 0", 2)
     check(ioctl(mod, f, 0x40086409, struct.pack("<II", h, 0))[0] == 0, "closed")   # DRM_IOCTL_GEM_CLOSE
     check(len(m.cache_ranges) == 4, "cleaned before its pages went")
-    # 2 MB: the whole cache
+    # 2 MB: the whole cache ((0.19) the 2 MB of command memory, write-
+    # combined, was cleaned whole once when it was claimed at load)
+    a0 = m.cache_alls
     r, d = ioctl(mod, f, ioc(3, 2, 16), struct.pack("<QII", 2 << 20, 0x10000, 0))
-    check(r == 0 and m.cache_alls == 1 and len(m.cache_ranges) == 4, "a 2 MB cached BO: the whole cache cleaned")
+    check(r == 0 and m.cache_alls == a0 + 1 and len(m.cache_ranges) == 4, "a 2 MB cached BO: the whole cache cleaned (%d)" % (m.cache_alls - a0))
+    # (0.19) erratum 764369: every clean by range came right after the
+    # DSB_ReadWrite ARMop; and pages claimed write-combined were cleaned
+    # from the caches once (by range, or whole for the big claims)
+    check(m.range_after_dsb and all(m.range_after_dsb),
+          "(0.19) a DSB before every range clean (%d of %d)" % (sum(m.range_after_dsb), len(m.range_after_dsb)))
+    n_wc = len(m.wc_cleans)
+    m.output = ""
+    mod.command("EtnaRender")
+    line = [l for l in m.output.splitlines() if l.startswith("Cache errata:")]
+    check(n_wc > 0 and line and " DSBs before range cleans (764369); new write-combined pages cleaned " in line[0],
+          "(0.19) new write-combined pages cleaned once; *EtnaRender says so (%d, %s)" % (n_wc, line))
     # (0.10) barriers through the DSB_ReadWrite ARMop (it drains the PL310):
     # a submit's WAIT replacement and its register writes use it
     d0 = m.dsbs

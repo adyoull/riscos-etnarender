@@ -6,7 +6,7 @@ in the DualLite and Solo), written after Linux's etnaviv driver. It is a
 GPU driver for [RISC3D](https://github.com/adyoull/riscos-risc3d), as
 V3DRender is for the Raspberry Pi 4.
 
-**Status: 0.15, 14 December 2026. Runs on real hardware.** Tested on
+**Status: 0.19, 16 December 2026. Runs on real hardware.** Tested on
 an R-Comp ARMX6 (i.MX6 Quad, GC2000 rev 5108, RISC OS 5.31) with
 riscos-mesa's etnaviv (Mesa 26.1.6) through RISC3D: OpenGL 2.1, OpenGL
 ES 2.0 and 1.1 programs draw on the GPU (ClassiCube, YSFlight,
@@ -36,6 +36,16 @@ Since the first runs:
   other programs run (OS_UpCall 6), buffer memory kept and claimed
   ahead (with RESERVE and RISC3D's settings), fences read without a
   SWI, and imports of a program's own memory (Linux's GEM_USERPTR).
+- 0.16/0.17: each submit's steps timed by the HAL's counter; up to 2 MB
+  of command memory, and a program's stream checked where it is and
+  copied once.
+- 0.18: `*EtnaRender upcalls off` and `irqack`, switches for the 0 A.D.
+  crash investigation.
+- 0.19: the i.MX6's cache errata: a DSB before every cache clean by
+  address (Cortex-A9 764369), new write-combined pages cleaned from L1
+  and the PL310 once when claimed (the ARMX6's PL310 has its shared
+  override off), and the fine clock accepted with the ARMX6's trimmed
+  HAL period. Kit 18 adds a coherence soak test.
 
 The SWI chunk (&C3D80) and error block (&81D380) are still provisional
 (the allocation from ROOL is awaited). `docs/UNPROVEN.md` lists what the
@@ -106,13 +116,15 @@ the GC320), sync files, PRIME. See `docs/INTERFACE.md`.
 
 ## The test kit
 
-`out/EtnaRenderTest.zip` (kit 14): `Check` (the GPU's first tests and
+`out/EtnaRenderTest.zip` (kit 18): `Check` (the GPU's first tests and
 six performance counters), `HangTest` (a job that never ends is found
 and the GPU reset), `Present` (copies to the screen checked pixel by
 pixel, and timed), `Speed` (the ARM reading and writing GPU buffers;
 what a job costs), `Split` (the GC2000's split layout, and the RS
 reading parts of it), `Extras` (0.15's waits, memory, fences and
-imports). Each appends to `Results`; see the kit's ReadMe.
+imports), `Coherence` (kit 18: GPU writes and CPU reads of new buffers,
+every word checked for 60 s, to run alongside Multicore's memory
+streaming test). Each appends to `Results`; see the kit's ReadMe.
 
 ## Building and testing
 

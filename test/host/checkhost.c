@@ -26,6 +26,7 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
     }
   sim.freeze_at_stall = !getenv ("SIM_STALLPASSES");	/* (as the real GC2000 does) */
   sim.irq_dead = getenv ("SIM_NOIRQ") != 0;
+  sim.stale_clear = getenv ("SIM_STALE") ? atoi (getenv ("SIM_STALE")) : 0;	/* (kit 18) */
   /* (kit 6) a model screen for "present": 1024 x 768, 32 bpp, RISC OS's
      usual TBGR (SIM_SCREEN16: 16 bpp 5:6:5); 3 MB of the 4 MB, from
      the second row of a 4 KB-aligned start, so the stride isn't the
@@ -45,7 +46,7 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
   gpu->pool_max = 2048;
   gpu->keep_cap = gpu->area_pages / 4;
   sim.run_on_wait_only = getenv ("SIM_WAITS") != 0;
-  *version = getenv ("SIM_OLDMODULE") ? 4 : 18;	/* (kit 13: P4's split cases and P5c need 0.13 on) */
+  *version = getenv ("SIM_OLDMODULE") ? 4 : 19;	/* (kit 13: P4's split cases and P5c need 0.13 on) */
   *model = gpu->identity.model;
   *revision = gpu->identity.revision;
   *hz = gpu->base_rate_core;

@@ -364,6 +364,8 @@ rs_kick (void)
 	    uint32_t *p = sim_gpu_ptr (dest + (y0 + y) * (stride & 0xfffff) + x * 4, 1);
 	    if (!p)
 	      return bad ("RS: write through an unmapped page", dest);
+	    if (sim.stale_clear && sim.rs_kicks == sim.stale_clear && x == 5 && y == 3)
+	      continue;			/* (kit 18) as a stale line would look */
 	    *p = fill;
 	  }
     }

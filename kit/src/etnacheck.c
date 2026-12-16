@@ -1400,10 +1400,150 @@ submit_cost_test (void)
       close_bo (handles[i]);
 }
 
+/* (kit 18) The coherence soak test, for the i.MX6's cache errata
+   (Multicore's note, 16 December 2026): for a while (60 s unless a
+   number of seconds follows "coherence"), buffers of 16 KB to 1 MB,
+   write-combined and cached by turns, each made new: the CPU fills it
+   with a pattern, the GPU clears a band of it, and the CPU checks every
+   word, twice a buffer (the second time over the first's results). Any
+   word that isn't what the CPU or the GPU last wrote is reported. Meant
+   to run with Multicore's streaming test busy on the other cores. */
+#define CO_W 256			/* pixels a row: 1 KB */
+static uint32_t co_seed = 0x2545F491;
+
+static uint32_t
+co_rand (void)
+{
+  co_seed ^= co_seed << 13;
+  co_seed ^= co_seed >> 17;
+  co_seed ^= co_seed << 5;
+  return co_seed;
+}
+
+static void
+co_prep (uint32_t h, uint32_t op, int cached)
+{
+  if (!cached)
+    return;
+  struct drm_etnaviv_gem_cpu_prep cp = { h, op, in_cs (300) };
+  io (IOC (_IOC_WRITE, DRM_ETNAVIV_GEM_CPU_PREP, cp), &cp);
+}
+
+static void
+co_fini (uint32_t h, int cached)
+{
+  if (!cached)
+    return;
+  struct drm_etnaviv_gem_cpu_fini cf = { h, 0 };
+  io (IOC (_IOC_WRITE, DRM_ETNAVIV_GEM_CPU_FINI, cf), &cf);
+}
+
+static void
+coherence_test (unsigned secs)
+{
+  static const uint32_t rows_of[] = { 16, 64, 256, 1024 };
+  unsigned t0 = now_cs (), next = 1000, rounds = 0, jobs = 0, reported = 0;
+  uint64_t words = 0;
+  uint32_t wrong = 0, wrong_wc = 0, wrong_cached = 0, fails = 0;
+  say ("Coherence soak test: %u s of GPU clears into new buffers, every word checked by the CPU\n"
+       "  (start Multicore's memory streaming test on the other cores first)\n", secs);
+  counters ("before");
+  while (now_cs () - t0 < secs * 100 && rounds < secs * 400 && fails < 3)
+    {
+      int cached = rounds & 1;
+      uint32_t rows = rows_of[(rounds >> 1) & 3], n = rows * CO_W, *pic = 0;
+      uint32_t h = new_bo_flags (n * 4, cached ? ETNA_BO_CACHED : ETNA_BO_WC, &pic);
+      if (!h)
+	{
+	  say ("  round %u: no %u KB buffer\n", rounds, (unsigned) (n / 256));
+	  fails++;
+	  rounds++;
+	  continue;
+	}
+      uint32_t seed = co_rand ();
+      co_prep (h, ETNA_PREP_WRITE, cached);
+      for (uint32_t i = 0; i < n; i++)
+	pic[i] = seed ^ (i * 2654435761u);
+      co_fini (h, cached);
+      for (int pass = 0; pass < 2; pass++)
+	{
+	  uint32_t band = rows > 512 ? 512 : rows;
+	  uint32_t h2 = 16 * (1 + co_rand () % (band / 16));
+	  uint32_t y0 = 16 * (co_rand () % ((rows - h2) / 16 + 1));
+	  uint32_t colour = 0x80000000u | (co_rand () & 0x7fffffffu), fence = 0;
+	  if (pass)
+	    {
+	      /* the CPU writes over the GPU's band before the GPU's next */
+	      co_prep (h, ETNA_PREP_WRITE, cached);
+	      for (uint32_t i = 0; i < n; i++)
+		pic[i] = seed ^ (i * 2654435761u);
+	      co_fini (h, cached);
+	    }
+	  int r = clear (h, y0 * CO_W * 4, CO_W, h2, colour, &fence);
+	  r = r ? r : wait_fence (fence, 300);
+	  jobs++;
+	  if (r)
+	    {
+	      say ("  round %u: the clear failed (%d)\n", rounds, r);
+	      fails++;
+	      break;
+	    }
+	  co_prep (h, ETNA_PREP_READ, cached);
+	  uint32_t lo = y0 * CO_W, hi = (y0 + h2) * CO_W, bad = 0;
+	  for (uint32_t i = 0; i < n; i++)
+	    {
+	      uint32_t want = i >= lo && i < hi ? colour : seed ^ (i * 2654435761u);
+	      uint32_t got = pic[i];
+	      if (got != want)
+		{
+		  bad++;
+		  if (reported < 8)
+		    {
+		      /* read again: a stale line can come right on a second look */
+		      uint32_t again = pic[i];
+		      say ("  round %u pass %d, %s %u KB buffer at &%08X, word %u (row %u, %s): "
+			   "&%08X, wanted &%08X; read again &%08X\n", rounds, pass,
+			   cached ? "cached" : "write-combined", (unsigned) (n / 256),
+			   (unsigned) (uintptr_t) pic, (unsigned) i, (unsigned) (i / CO_W),
+			   i >= lo && i < hi ? "the GPU's band" : "the CPU's", (unsigned) got,
+			   (unsigned) want, (unsigned) again);
+		      reported++;
+		    }
+		}
+	    }
+	  co_fini (h, cached);
+	  words += n;
+	  wrong += bad;
+	  if (cached)
+	    wrong_cached += bad;
+	  else
+	    wrong_wc += bad;
+	}
+      close_bo (h);
+      rounds++;
+      if (now_cs () - t0 >= next)
+	{
+	  say ("  %u s: %u buffers, %u jobs, %u MB checked, %u words wrong\n", next / 100, rounds,
+	       jobs, (unsigned) (words >> 18), (unsigned) wrong);
+	  next += 1000;
+	}
+    }
+  unsigned t = now_cs () - t0;
+  say ("  in %u cs: %u buffers, %u jobs, %u MB checked; words wrong: %u (write-combined %u,"
+       " cached %u)\n", t, rounds, jobs, (unsigned) (words >> 18), (unsigned) wrong,
+       (unsigned) wrong_wc, (unsigned) wrong_cached);
+  counters ("after");
+  result (!fails && rounds > 0, "every buffer made and every clear finished");
+  result (!wrong, "every word the CPU or the GPU last wrote");
+  result (stats[ST_TIMEOUTS] == 0 && stats[ST_RESETS] == 0 && stats[ST_MMU_FAULTS] == 0
+	  && stats[ST_BUS_ERRORS] == 0, "no timeouts, resets, MMU faults or bus errors");
+}
+
 int
 main (int argc, char **argv)
 {
   int hang = 0, platform = 0, presents = 0, speeds = 0, splits = 0, extras = 0;
+  unsigned coherence = 0;		/* (kit 18) seconds */
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
       hang = 1;
@@ -1417,6 +1557,12 @@ main (int argc, char **argv)
       extras = 1;
     else if (!strcmp (argv[i], "extras-sleep"))
       extras = 2;
+    else if (!strcmp (argv[i], "coherence"))
+      {
+	coherence = 60;
+	if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9')
+	  coherence = (unsigned) atoi (argv[++i]);
+      }
     else if (!strcmp (argv[i], "platform"))
       platform = 1;
     else if (!strcmp (argv[i], "-o") && i + 1 < argc)
@@ -1433,7 +1579,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 17)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 18)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
@@ -1519,6 +1665,11 @@ main (int argc, char **argv)
   if (extras)
     {
       extras_test (extras == 2);
+      goto done;
+    }
+  if (coherence)
+    {
+      coherence_test (coherence);
       goto done;
     }
 
@@ -1619,7 +1770,7 @@ done:
     sys_close (file);
   say ("\n");
   sys_status ();
-  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : presents ? " present" : speeds ? " speed" : splits ? " split" : extras ? " extras" : "",
+  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : presents ? " present" : speeds ? " speed" : splits ? " split" : extras ? " extras" : coherence ? " coherence" : "",
        passed, failed);
   if (out)
     fclose (out);
