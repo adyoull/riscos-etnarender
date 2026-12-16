@@ -2057,6 +2057,43 @@ test_submit_timing (void)
   CHECK (sim.errors == 0);
 }
 
+/* ---- (0.18) upcalls off: waits poll, nothing woken ---- */
+
+static void
+test_upcalls_off (void)
+{
+  start ();
+  CHECK (etna_init (gpu) == 0);
+  int f = etna_open (gpu, 0);
+  uint32_t h = new_bo (f, 4096, 0);
+  struct drm_etnaviv_gem_submit_bo sb[1] = { { ETNA_SUBMIT_BO_WRITE, h, 0 } };
+  uint32_t nops[2] = { NOP, 0 };
+  gpu->no_upcalls = 1;
+  sim.sleep_claim = 1;			/* (a claim would end the wait, were one asked) */
+  sim.run_on_wait_only = 1;
+  int fence = submit (f, nops, 2, sb, 1, 0, 0, 0);
+  CHECK (fence > 0);
+  unsigned asked = gpu->stats.sleeps_asked;
+  int sleeps = sim.sleeps, wakes = sim.wakes;
+  CHECK (wait_fence (f, (uint32_t) fence, 50) == 0);
+  fence = submit (f, nops, 2, sb, 1, 0, 0, 0);
+  struct drm_etnaviv_gem_cpu_prep prep = { h, ETNA_PREP_READ, in_cs (50) };
+  CHECK (fence > 0 && etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, prep), &prep) == 0);
+  CHECK (gpu->stats.sleeps_asked == asked && sim.sleeps == sleeps);	/* no OS_UpCall 6 */
+  CHECK (sim.wakes == wakes);						/* no OS_SetCallBack */
+  CHECK (gpu->sleepers == 0);
+  /* on again: the 0.15 way, UpCall made */
+  gpu->no_upcalls = 0;
+  sim.sleep_claim = 0;
+  fence = submit (f, nops, 2, sb, 1, 0, 0, 0);
+  CHECK (fence > 0 && wait_fence (f, (uint32_t) fence, 50) == 0);
+  CHECK (gpu->stats.sleeps_asked > asked);
+  sim.run_on_wait_only = 0;
+  etna_close (gpu, f);
+  etna_fini (gpu);
+  CHECK (sim.errors == 0);
+}
+
 /* ---- (0.17) command memory up to 2 MB ---- */
 
 static void
@@ -2272,6 +2309,7 @@ main (void)
   test_fences ();
   test_submit_timing ();
   test_command_memory ();
+  test_upcalls_off ();
   test_import ();
   printf ("sim: %d checks, %d failed\n", checks, failures);
   return failures != 0;

@@ -1433,7 +1433,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 16)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 17)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");

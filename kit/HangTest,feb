@@ -2,7 +2,7 @@
 | round for ever (a lone STALL doesn't stop a GC2000), and checks that
 | EtnaRender notices, resets the GPU and carries on.
 | Takes a few seconds. Appends to Results.
-RMEnsure EtnaRender 0.17 Error Run Check first
+RMEnsure EtnaRender 0.18 Error Run Check first
 WimpSlot -min 4096K -max 4096K
 Run <Obey$Dir>.EtnaCheck hang -o <Obey$Dir>.Results
 EtnaRender { >> <Obey$Dir>.Results }

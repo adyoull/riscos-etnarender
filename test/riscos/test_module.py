@@ -1290,7 +1290,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 17 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 18 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1784,7 +1784,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.17: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.18: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2540,6 +2540,29 @@ def presents():
     m.gpu_irq()
     check(m.word(word) == 1 and m.setcallbacks > sc, "the job's interrupt sets it and asks for a callback")
     check(wait_fence(mod, f, fence, 50) == 0, "asked again: done")
+    # (0.18) *EtnaRender upcalls off: a wait that isn't done polls, with
+    # no OS_UpCall 6, and the job's interrupt asks for no callback
+    m.output = ""
+    mod.command("EtnaRender", "upcalls off", 2)
+    mod.command("EtnaRender")
+    check("upcalls OFF (waits poll)" in m.output, "(0.18) *EtnaRender shows upcalls off")
+    m.upcalls = []
+    sc = m.setcallbacks
+    m.fe_freeze = True
+    r, fence = submit(mod, f, [NOP, 0])
+    rw = wait_fence(mod, f, fence, 3)
+    check(r == 0 and rw == -110 and not m.upcalls,
+          "... a wait that isn't done times out with no OS_UpCall 6 (%d, %s)" % (rw, m.upcalls[:1]))
+    m.fe_freeze = False
+    m.gpu_irq()
+    check(m.setcallbacks == sc, "... and the job's interrupt makes no OS_SetCallBack (%d, %d)" % (m.setcallbacks, sc))
+    check(wait_fence(mod, f, fence, 50) == 0, "... done")
+    mod.command("EtnaRender", "upcalls on", 2)
+    m.output = ""
+    mod.command("EtnaRender", "irqack off", 2)
+    mod.command("EtnaRender")
+    check("upcalls on, irqack off, " in m.output, "(0.18) upcalls back on; irqack off shown")
+    mod.command("EtnaRender", "irqack on", 2)
     m.upcall_claim = False
     m.uc.mem_write(KEY, b"sleep\0")
     m.call(d["entry"], {0: 8, 1: 1, 2: KEY, 3: 0xFFFFFFFF, 12: d["r12"]})
@@ -2572,7 +2595,7 @@ def presents():
     check(len(bufs["claimed"]) > claimed, "... which claims a chunk (%d -> %d)" % (claimed, len(bufs["claimed"])))
     m.output = ""
     mod.command("EtnaRender")
-    check("Memory kept:" in m.output and "Waits:                 sleep off: " in m.output, "*EtnaRender: memory and waits")
+    check("Memory kept:" in m.output and "Waits:                 upcalls on, irqack on, sleep off: " in m.output, "*EtnaRender: memory and waits")
     # (0.16) the submits' steps, timed by the HAL's counter
     check(m.counter_reads > 0, "(0.16) the HAL's counter is read")
     check("Submits timed:         " in m.output and "  us each:             " in m.output

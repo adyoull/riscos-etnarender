@@ -45,7 +45,7 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
   gpu->pool_max = 2048;
   gpu->keep_cap = gpu->area_pages / 4;
   sim.run_on_wait_only = getenv ("SIM_WAITS") != 0;
-  *version = getenv ("SIM_OLDMODULE") ? 4 : 17;	/* (kit 13: P4's split cases and P5c need 0.13 on) */
+  *version = getenv ("SIM_OLDMODULE") ? 4 : 18;	/* (kit 13: P4's split cases and P5c need 0.13 on) */
   *model = gpu->identity.model;
   *revision = gpu->identity.revision;
   *hz = gpu->base_rate_core;

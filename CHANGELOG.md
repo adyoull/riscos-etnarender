@@ -1,5 +1,29 @@
 # Changes
 
+## 0.18 (16 December 2026) - two switches for the 0 A.D. crash investigation
+
+Multicore, UnixLib and riscos-mesa are looking for what corrupts 0 A.D.'s
+threads on the ARMX6 when MWC serves their SWIs on core 0. EtnaRender's
+interrupt sets the callback flag (OS_SetCallBack) whenever a job
+finishes during a GPU wait, and each wait that has to wait makes
+OS_UpCall 6: both legal, both making UnixLib's handlers run at times of
+EtnaRender's choosing. riscos-mesa asked for a way to take that out of a
+run.
+
+- **`*EtnaRender upcalls off`:** GPU waits (GEM_WAIT, WAIT_FENCE,
+  CPU_PREP) poll as before 0.15, with no OS_UpCall 6; the interrupt, the
+  ticker and a file's close make no OS_SetCallBack. `upcalls on` (the
+  default) is 0.15-0.17's way. Best set before the program starts.
+- **`*EtnaRender irqack on|off`** (on by default): the interrupt
+  acknowledges the GPU (reads VIVS_HI_INTR_ACKNOWLEDGE, which clears its
+  line) even in the few instructions either side of the driver's life,
+  and at start-up the driver is marked live before the interrupt is
+  enabled. Off: 0.17's way. Separate from the other switch, so one run
+  changes one thing.
+- `*EtnaRender`'s Waits line starts with both switches' states, so a
+  run's log shows them; `*Help EtnaRender` describes them.
+- Kit 17: as kit 16, for 0.18.
+
 ## 0.17 (14 December 2026) - more command memory, and the stream copied once
 
 What 0.16's timing showed in 0 A.D.'s battle (riscos-mesa's runs, 16:21

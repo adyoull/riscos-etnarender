@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 17		/* 0.17 */
+#define VERSION 18		/* 0.18 */
 #define SWI_BASE 0xC3D80
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -120,6 +120,11 @@ static int callback_pending;
 static unsigned tick_count;
 /* (0.15) the settings (RISC3D reason 8): -1 not set, the default */
 static int set_keep = -1, set_ahead = -1, set_sleep = -1;
+/* (0.18) *EtnaRender upcalls on|off (on: OS_UpCall 6 and OS_SetCallBack
+   as since 0.15) and *EtnaRender irqack on|off (on: the interrupt
+   acknowledges the GPU even outside the driver's life, and the driver is
+   marked live before the interrupt is enabled) */
+static int no_upcalls = 0, irq_ack = 1;
 
 ERROR_BLOCK (err_swi, 0x1E6, "SWI value out of range for module EtnaRender");
 ERROR_BLOCK (err_file, 0x81D380, "Not an EtnaRender file");
@@ -230,6 +235,12 @@ irq_c (void)
 {
   if (dev && inited)
     etna_irq (dev);
+  else if (dev && irq_ack)
+    /* (0.18) the few instructions either side of the driver's life
+       (before inited at start, after it at the end): reading the GPU's
+       acknowledge register clears what it reads, so the GPU's line
+       drops and the interrupt can't come back at once */
+    (void) gpu_read (dev, VIVS_HI_INTR_ACKNOWLEDGE);
   if (hal_irqclear)
     call_hal (irq_device, hal_irqclear, hal_sb);
 }
@@ -1312,6 +1323,8 @@ gpu_up (void)
 	    {
 	      vector_claimed = 1;
 	      log_value ("interrupt claimed, device", irq_device);
+	      if (irq_ack)
+		inited = 1;		/* (0.18) live before the line is enabled */
 	      if (hal (HAL_IRQEnable))
 		log_text ("the HAL wouldn't enable the interrupt: its work will be found by looking");
 	    }
@@ -1320,6 +1333,7 @@ gpu_up (void)
   if (polling)
     imx6_no_wfi = 1;			/* nothing would wake the wait but the clock */
   inited = 1;
+  dev->no_upcalls = no_upcalls;		/* (0.18) */
   apply_settings ();			/* (0.15) */
   ticker (1);
   step ("GPU ready");
@@ -1763,6 +1777,26 @@ mod_command_body (int index, const char *tail, int argc)
 	  apply_settings ();
 	  return 0;
 	}
+      if (word_is (tail, "upcalls") || word_is (tail, "irqack"))
+	{
+	  /* (0.18) *EtnaRender upcalls on|off, *EtnaRender irqack on|off */
+	  int up = word_is (tail, "upcalls");
+	  const char *t = tail + (up ? 7 : 6);
+	  while (*t == ' ')
+	    t++;
+	  if ((t[0] | 32) != 'o' || ((t[1] | 32) != 'n' && (t[1] | 32) != 'f'))
+	    return ERR (err_syntax);
+	  int on = (t[1] | 32) == 'n';
+	  if (up)
+	    {
+	      no_upcalls = !on;
+	      if (dev)
+		dev->no_upcalls = no_upcalls;
+	    }
+	  else
+	    irq_ack = on;
+	  return 0;
+	}
       if (word_is (tail, "memory"))
 	{
 	  /* (0.15) *EtnaRender memory [<keep MB> [<ahead MB>]]: the "keep"
@@ -1922,6 +1956,8 @@ mod_command_body (int index, const char *tail, int argc)
   write0 (" closed while the GPU still used them");
   newline ();
   write0 ("Waits:                 ");	/* (0.15) */
+  write0 (no_upcalls ? "upcalls OFF (waits poll), " : "upcalls on, ");	/* (0.18) */
+  write0 (irq_ack ? "irqack on, " : "irqack off, ");
   write0 (dev->sleep_on ? "sleep on: " : "sleep off: ");
   write_dec (s->sleeps_asked);
   write0 (" OS_UpCall 6 made, ");

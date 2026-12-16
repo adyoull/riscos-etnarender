@@ -433,6 +433,7 @@ struct etna_dev
      ETNA_PUB_DONE and, for each file that asked, its BOs' last jobs by
      handle. 0: not made yet. */
   volatile uint8_t *pub;
+  int no_upcalls;			/* (0.18) *EtnaRender upcalls off: waits poll, no OS_UpCall 6, no OS_SetCallBack */
 
   /* (0.15) RISC OS is moving pages an import uses (Service_PagesUnsafe):
      no job starts until they have moved and the GPU's MMU follows */

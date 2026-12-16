@@ -367,7 +367,10 @@ etna_sleep_wake (struct etna_dev *gpu, int file)
 	woke = 1;
       }
   if (woke)
-    plat_wake ();
+    {
+      if (!gpu->no_upcalls)
+	plat_wake ();			/* (0.18) not with upcalls off */
+    }
 }
 
 /* From the ticker, interrupts off: the waits whose deadlines have passed */
@@ -389,7 +392,10 @@ etna_sleep_deadlines (struct etna_dev *gpu)
 	  woke = 1;
 	}
   if (woke)
-    plat_wake ();
+    {
+      if (!gpu->no_upcalls)
+	plat_wake ();			/* (0.18) not with upcalls off */
+    }
 }
 
 /* a word for this wait: the next one not marked (a marked one is a
@@ -440,7 +446,9 @@ etna_wait_fence_file (struct etna_dev *gpu, int file, uint32_t seq,
   if (fence_after (seq, gpu->next_fence))
     return 0;
   int may = timeout && file >= 0 && file < ETNA_MAX_FILES;
-  if (!may)
+  /* (0.18) upcalls off: the plain wait, as before 0.15 (no OS_UpCall 6,
+     no poll word, so nothing for the interrupt to wake) */
+  if (!may || gpu->no_upcalls)
     return etna_wait_fence (gpu, seq, timeout);
   int slot = sleep_slot (gpu, file), ends = gpu->sleep_on;
   uint32_t deadline = deadline_cs (timeout);
