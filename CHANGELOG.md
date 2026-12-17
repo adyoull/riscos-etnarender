@@ -1,5 +1,21 @@
 # Changes
 
+## 0.21 (17 December 2026) - claim cleans by address only, and a switch
+
+0 A.D.'s fight r30-6, the first on 0.20, froze after 12 minutes (no
+fault; core 0 sampled in USBDriver, EHCIDriver, SDFS and AHCIDriver in
+SVC mode, none of it EtnaRender; the GPU idle, every job done). The
+five fights before it, on 0.17, were clean. The one thing 0.19 and 0.20
+do to the whole machine that 0.17 didn't: claims of 1 MB or more of new
+write-combined pages cleaned the whole cache (L1 by set and way, the
+PL310 by way): 136 claim cleans in r30-6's 12 minutes.
+
+- Claim cleans are now always by address (Cache_CleanInvalidateRange),
+  in pieces of at most 256 KB, each after a DSB; never the whole cache.
+- **`*EtnaRender claimclean on|off`** (on by default): off leaves new
+  pages uncleaned, as 0.17. `*EtnaRender`'s Cache errata line shows it.
+- Kit 20: as kit 19, for 0.21.
+
 ## 0.20 (17 December 2026) - the allocated SWI chunk and error block
 
 RISC OS Allocations have given EtnaRender its own numbers (RISC3D's

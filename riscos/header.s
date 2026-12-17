@@ -30,7 +30,7 @@ module_start:
 	.word	flags - module_start
 
 title:	.asciz	"EtnaRender"
-help:	.asciz	"EtnaRender\t0.20 (17 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
+help:	.asciz	"EtnaRender\t0.21 (17 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
 swi_names:
 	.asciz	"EtnaRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
 	.align	2
@@ -55,7 +55,7 @@ commands:
 	.word	reset_help - module_start
 	.word	0
 cmd_help:
-	.asciz	"*EtnaRender shows the GPU, its memory and what it has done. *EtnaRender counters <event> ... counts up to 32 of the GPU's performance counter events (by number or name), for every program; *EtnaRender counters shows the totals, *EtnaRender counters list the events, *EtnaRender counters off stops them. *EtnaRender cache <KB> sets from what size a cached buffer's cleaning does the whole cache. *EtnaRender sleep on|off sets whether a GPU wait another thread or task takes ends with EINTR. *EtnaRender memory <keep MB> <ahead MB> sets the buffer memory kept between programs and claimed ahead. *EtnaRender upcalls off makes GPU waits simply poll, with no OS_UpCall 6 and no OS_SetCallBack (on: the default). *EtnaRender irqack off turns off the interrupt's acknowledging the GPU outside the driver's life (on: the default).\rSyntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | sleep on|off | memory [<keep MB> [<ahead MB>]] | upcalls on|off | irqack on|off]"
+	.asciz	"*EtnaRender shows the GPU, its memory and what it has done. *EtnaRender counters <event> ... counts up to 32 of the GPU's performance counter events (by number or name), for every program; *EtnaRender counters shows the totals, *EtnaRender counters list the events, *EtnaRender counters off stops them. *EtnaRender cache <KB> sets from what size a cached buffer's cleaning does the whole cache. *EtnaRender sleep on|off sets whether a GPU wait another thread or task takes ends with EINTR. *EtnaRender memory <keep MB> <ahead MB> sets the buffer memory kept between programs and claimed ahead. *EtnaRender upcalls off makes GPU waits simply poll, with no OS_UpCall 6 and no OS_SetCallBack (on: the default). *EtnaRender irqack off turns off the interrupt's acknowledging the GPU outside the driver's life (on: the default). *EtnaRender claimclean off stops new buffer pages being cleaned from the caches when claimed (on: the default, by address).\rSyntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | sleep on|off | memory [<keep MB> [<ahead MB>]] | upcalls on|off | irqack on|off | claimclean on|off]"
 power_help:
 	.asciz	"*EtnaPower shows the i.MX6's power and clock registers for the GPU, as they are now and as they were when EtnaRender started.\rSyntax: *EtnaPower"
 reset_help:

@@ -50,6 +50,7 @@ extern uint32_t imx6_screen_pa_looks;
 void imx6_cache_init (void);
 extern uint32_t imx6_cache_ranges, imx6_cache_wholes, imx6_cache_cs;
 extern uint32_t imx6_range_dsbs, imx6_claim_cleans, imx6_claim_clean_pages;	/* (0.19) */
+extern int imx6_claim_clean;		/* (0.21) *EtnaRender claimclean on|off */
 extern int imx6_no_cached;
 uint32_t imx6_cache_threshold (int set, uint32_t bytes);	/* (0.11) */
 extern uint32_t imx6_cache_kernel_threshold;

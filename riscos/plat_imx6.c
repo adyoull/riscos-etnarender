@@ -765,20 +765,28 @@ plat_cache_clean_inval_irq (struct etna_dev *gpu, const void *p, uint32_t bytes)
    previous owner, written back later, would overwrite what went to
    memory since. RISC OS should have cleaned them when it unmapped them;
    this makes sure, at a claim from RISC OS only (pages kept and reused
-   stay ours, mapped one way, and aren't cleaned again). */
+   stay ours, mapped one way, and aren't cleaned again).
+   (0.21) Always by address, in pieces of at most 256 KB, each after a
+   DSB: never the whole cache. 0.19 and 0.20 cleaned the whole cache for
+   claims of 1 MB or more (L1 by set and way, the PL310 by way) about
+   ten times a minute in 0 A.D., the one system-wide operation they
+   added; by address touches only these pages' lines.
+   *EtnaRender claimclean off leaves it out (0.17's way). */
+#define CLAIM_CLEAN_PIECE (256u << 10)
+int imx6_claim_clean = 1;		/* (0.21) *EtnaRender claimclean on|off */
+
 static void
 claim_clean (struct pmp *a, uint32_t first, uint32_t n)
 {
-  if (!n || !armop_clean_inval_range || !armop_clean_inval_all)
+  if (!n || !imx6_claim_clean || !armop_clean_inval_range)
     return;
-  uint32_t bytes = n << 12;
-  const char *p = (const char *) a->base + (first << 12);
-  if (bytes >= cache_threshold)
-    armop_clean_inval_all ();
-  else
+  const char *p = (const char *) a->base + (first << 12), *end = p + (n << 12);
+  while (p < end)
     {
+      const char *q = (uint32_t) (end - p) > CLAIM_CLEAN_PIECE ? p + CLAIM_CLEAN_PIECE : end;
       range_dsb ();
-      armop_clean_inval_range (p, p + bytes);
+      armop_clean_inval_range (p, q);
+      p = q;
     }
   imx6_claim_cleans++;
   imx6_claim_clean_pages += n;

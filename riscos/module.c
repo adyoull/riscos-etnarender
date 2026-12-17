@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 20		/* 0.20 */
+#define VERSION 21		/* 0.21 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -142,7 +142,7 @@ ERROR_BLOCK (err_reason, 0x82400E, "RISC3D asked EtnaRender for something it doe
    which shared &81D38E in the provisional block, have their own */
 ERROR_BLOCK (err_setting, 0x824010, "EtnaRender has no setting of that name");
 ERROR_BLOCK (err_range, 0x824011, "That value is outside the setting's range");
-ERROR_BLOCK (err_syntax, 0x82400F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | sleep on|off | memory [<keep MB> [<ahead MB>]]]");
+ERROR_BLOCK (err_syntax, 0x82400F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | sleep on|off | memory [<keep MB> [<ahead MB>]] | upcalls on|off | irqack on|off | claimclean on|off]");
 
 /* (0.16) libgcc's division by zero would call raise(), which a module
    hasn't: the division routines (used from 0.16, for averages and the
@@ -1777,6 +1777,18 @@ mod_command_body (int index, const char *tail, int argc)
 	  apply_settings ();
 	  return 0;
 	}
+      if (word_is (tail, "claimclean"))
+	{
+	  /* (0.21) *EtnaRender claimclean on|off: new write-combined pages
+	     cleaned from the caches when claimed (by address), or not */
+	  const char *t = tail + 10;
+	  while (*t == ' ')
+	    t++;
+	  if ((t[0] | 32) != 'o' || ((t[1] | 32) != 'n' && (t[1] | 32) != 'f'))
+	    return ERR (err_syntax);
+	  imx6_claim_clean = (t[1] | 32) == 'n';
+	  return 0;
+	}
       if (word_is (tail, "upcalls") || word_is (tail, "irqack"))
 	{
 	  /* (0.18) *EtnaRender upcalls on|off, *EtnaRender irqack on|off */
@@ -2038,7 +2050,9 @@ mod_command_body (int index, const char *tail, int argc)
   newline ();
   write0 ("Cache errata:          ");	/* (0.19) */
   write_dec (imx6_range_dsbs);
-  write0 (" DSBs before range cleans (764369); new write-combined pages cleaned ");
+  write0 (" DSBs before range cleans (764369); claimclean ");
+  write0 (imx6_claim_clean ? "on (by address)" : "OFF");
+  write0 ("; new write-combined pages cleaned ");
   write_dec (imx6_claim_cleans);
   write0 (" times (");
   write_dec (imx6_claim_clean_pages);

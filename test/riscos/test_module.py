@@ -1309,7 +1309,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 20 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 21 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1803,7 +1803,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.20: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.21: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2272,7 +2272,28 @@ def cached():
     m.output = ""
     mod.command("EtnaRender")
     line = [l for l in m.output.splitlines() if l.startswith("Cache errata:")]
-    check(n_wc > 0 and line and " DSBs before range cleans (764369); new write-combined pages cleaned " in line[0],
+    # (0.21) never the whole cache for a claim: by address, in pieces of
+    # at most 256 KB, each after a DSB
+    check(m.wc_cleans and all(e - b <= 256 << 10 for b, e in m.wc_cleans),
+          "(0.21) claim cleans by address, 256 KB at most a piece (%d pieces, largest %d KB)"
+          % (len(m.wc_cleans), max([e - b for b, e in m.wc_cleans] or [0]) >> 10))
+    m.output = ""
+    mod.command("EtnaRender", "claimclean off", 2)
+    n_off = len(m.wc_cleans)
+    mapped0 = sum(len(a.get("mapped", {})) for a in m.areas.values())
+    r3, d3 = ioctl(mod, f, ioc(3, 2, 16), struct.pack("<QII", 2 << 20, 0x20000, 0))   # 2 MB write-combined
+    h3 = struct.unpack_from("<I", d3, 12)[0] if r3 == 0 else 0
+    mapped1 = sum(len(a.get("mapped", {})) for a in m.areas.values())
+    check(r3 == 0 and len(m.wc_cleans) == n_off,
+          "(0.21) *EtnaRender claimclean off: a new 2 MB buffer, no cleaning (%d; %d pages newly mapped)"
+          % (len(m.wc_cleans) - n_off, mapped1 - mapped0))
+    if h3:
+        ioctl(mod, f, 0x40086409, struct.pack("<II", h3, 0))      # DRM_IOCTL_GEM_CLOSE
+    mod.command("EtnaRender", "claimclean on", 2)
+    m.output = ""
+    mod.command("EtnaRender")
+    line = [l for l in m.output.splitlines() if l.startswith("Cache errata:")]
+    check(n_wc > 0 and line and "claimclean on (by address)" in line[0] and " DSBs before range cleans (764369); claimclean " in line[0] and "; new write-combined pages cleaned " in line[0],
           "(0.19) new write-combined pages cleaned once; *EtnaRender says so (%d, %s)" % (n_wc, line))
     # (0.10) barriers through the DSB_ReadWrite ARMop (it drains the PL310):
     # a submit's WAIT replacement and its register writes use it
