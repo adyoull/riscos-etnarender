@@ -3,8 +3,9 @@
 @ driver drives it. Mesa's etnaviv driver, in the program, sends it work
 @ through EtnaRender_Ioctl; RISC3D lists it as a 3D driver.
 @
-@ PROVISIONAL: the SWI chunk (&C3D80) and the error block (&81D380) are
-@ not allocated yet.
+@ The SWI chunk (&5B040) and the error block (&824000) were allocated by
+@ RISC OS Allocations on 17 December 2026 (until 0.19: &C3D80 and
+@ &81D380, provisional).
 @
 @ SPDX-License-Identifier: GPL-2.0-only
 @ Copyright (c) 2026 Andrew Youll
@@ -21,7 +22,7 @@ module_start:
 	.word	title - module_start
 	.word	help - module_start
 	.word	commands - module_start
-	.word	0xC3D80				@ SWI chunk (provisional)
+	.word	0x5B040				@ SWI chunk (allocated 17 Dec 2026)
 	.word	cm_swi - module_start
 	.word	swi_names - module_start
 	.word	0				@ SWI decoding code
@@ -29,7 +30,7 @@ module_start:
 	.word	flags - module_start
 
 title:	.asciz	"EtnaRender"
-help:	.asciz	"EtnaRender\t0.19 (16 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
+help:	.asciz	"EtnaRender\t0.20 (17 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
 swi_names:
 	.asciz	"EtnaRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
 	.align	2
@@ -163,7 +164,7 @@ pmp_handler:
 	msr	APSR_nzcvq, #0x10000000
 	mov	pc, lr
 pmp_error:
-	.word	0x81D38A
+	.word	0x82400A
 	.asciz	"EtnaRender's memory can't be resized"
 	.align	2
 

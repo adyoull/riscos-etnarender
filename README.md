@@ -6,7 +6,7 @@ in the DualLite and Solo), written after Linux's etnaviv driver. It is a
 GPU driver for [RISC3D](https://github.com/adyoull/riscos-risc3d), as
 V3DRender is for the Raspberry Pi 4.
 
-**Status: 0.19, 16 December 2026. Runs on real hardware.** Tested on
+**Status: 0.20, 17 December 2026. Runs on real hardware.** Tested on
 an R-Comp ARMX6 (i.MX6 Quad, GC2000 rev 5108, RISC OS 5.31) with
 riscos-mesa's etnaviv (Mesa 26.1.6) through RISC3D: OpenGL 2.1, OpenGL
 ES 2.0 and 1.1 programs draw on the GPU (ClassiCube, YSFlight,
@@ -46,9 +46,11 @@ Since the first runs:
   and the PL310 once when claimed (the ARMX6's PL310 has its shared
   override off), and the fine clock accepted with the ARMX6's trimmed
   HAL period. Kit 18 adds a coherence soak test.
+- 0.20: the allocated SWI chunk (&5B040) and error block (&824000).
 
-The SWI chunk (&C3D80) and error block (&81D380) are still provisional
-(the allocation from ROOL is awaited). `docs/UNPROVEN.md` lists what the
+The SWI chunk (&5B040) and error block (&824000) are EtnaRender's own,
+allocated by RISC OS Allocations on 17 December 2026 (0.20 moved to
+them from the provisional &C3D80 and &81D380). `docs/UNPROVEN.md` lists what the
 ARMX6 has and hasn't settled; `CHANGELOG.md` has every version.
 
 ## How it fits

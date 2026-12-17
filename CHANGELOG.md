@@ -1,5 +1,25 @@
 # Changes
 
+## 0.20 (17 December 2026) - the allocated SWI chunk and error block
+
+RISC OS Allocations have given EtnaRender its own numbers (RISC3D's
+note of 17 December, answering the request of 12 December).
+
+- **SWI chunk &5B040** (was &C3D80, provisional): EtnaRender_Info &5B040,
+  _Open &5B041, _Close &5B042, _Ioctl &5B043, _Reset &5B044, _Debug
+  &5B045. EtnaRender still finds RISC3D_Register by name, and gives
+  RISC3D the new EtnaRender_Ioctl, so programs (riscos-mesa's libdrm
+  takes the ioctl SWI from RISC3D_Info) see no change.
+- **Error block &824000** (was &81D380, provisional). Each error keeps
+  its place in the block (&81D38x is now &82400x), so an old log can
+  still be read across. The settings' two errors, which shared &81D38E
+  while the provisional block was full, have their own: &824010 (no
+  such setting) and &824011 (out of range).
+- Module names and *commands (EtnaRender, EtnaPower, EtnaReset) are
+  reserved with the allocation.
+- Kit 19: as kit 18, with EtnaCheck calling the new SWI numbers. (Kit 18
+  and older can't talk to 0.20, nor kit 19 to 0.19.)
+
 ## 0.19 (16 December 2026) - the i.MX6's cache errata, and the ARMX6's trimmed clock
 
 Multicore read the Cortex-A9 and PL310 errata against the ARMX6's real

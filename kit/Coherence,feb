@@ -2,7 +2,7 @@
 | cache errata: for 60 seconds the GPU clears bands of new buffers the
 | CPU filled, and the CPU checks every word. Start Multicore's memory
 | streaming test on the other cores first. Appends to Results.
-RMEnsure EtnaRender 0.19 Error Run Check first
+RMEnsure EtnaRender 0.20 Error Run Check first
 WimpSlot -min 12000K -max 12000K
 Run <Obey$Dir>.EtnaCheck coherence 60 -o <Obey$Dir>.Results
 EtnaRender { >> <Obey$Dir>.Results }

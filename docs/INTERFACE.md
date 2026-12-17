@@ -9,7 +9,7 @@ finds the driver through RISC3D.
 EtnaRender registers with RISC3D_Register (&5AF81, found by name): r4 =
 &169 (bit 0 a DRM device, bit 3 hardware text, bit 5 statistics, (0.08)
 bit 6 counters, (0.06) bit 8 the present), r5 =
-its ioctl SWI (EtnaRender_Ioctl, &C3D83, provisional), r6 -> "etnaviv".
+its ioctl SWI (EtnaRender_Ioctl, &5B043), r6 -> "etnaviv".
 RISC3D_Info gives those back; RISC3D_Open gives an EtnaRender file in
 r1; RISC3D_Close closes it. It registers again when a RISC3D arrives
 (Service_ModulePostInit). The driver's entry answers:
@@ -31,13 +31,13 @@ command-line program must close its own (as with V3DRender).
 Reason 7, as V3DRender 0.45 gives it (RISC3D's `r3d_stats.h`):
 
 - r1 = 0, list: r2 = an event -> r0 -> its name, r1 -> its description
-  (static). Error &81D38C past the last (event 47), so a caller can count
+  (static). Error &82400C past the last (event 47), so a caller can count
   them.
 - r1 = 1, select: r2 -> r3 words, event numbers (r3 at most 32; 0 stops).
   One selection for everyone: the last select wins. It stops when the
   selecting task ends (Service_WimpCloseDown, r0 = 0); a selection made
   by `*EtnaRender counters` (task 0) isn't stopped by any task's end.
-  Error &81D38D for an event past the last or more than 32.
+  Error &82400D for an event past the last or more than 32.
 - r1 = 2, read: r2 -> buffer, r3 = its size -> r3 = the size written: the
   400-byte `struct r3d_counters` (count, events[32], the selecting task
   at 132, now_ns at 136, values[32] as 64-bit totals since the select,
@@ -304,10 +304,13 @@ MB), so the buffer area must end below that (it does: 1.75 GB).
 
 ## The module's own SWIs (for its kit and for RISC3D)
 
-Chunk &C3D80 (provisional): Info, Open, Close, Ioctl, Reset, Debug.
-Errors &81D380-&81D38B (provisional). See `riscos/module.c`.
+Chunk &5B040 (allocated by RISC OS Allocations, 17 Dec 2026): Info,
+Open, Close, Ioctl, Reset, Debug. Errors &824000-&824011 in the block
+&824000-&8240FF. See `riscos/module.c`. (Until 0.19 the provisional
+chunk &C3D80 and errors &81D380-&81D38F; each error keeps its place in
+the block: &81D38x is now &82400x.)
 
-EtnaRender_Debug (&C3D85), for the kit only:
+EtnaRender_Debug (&5B045), for the kit only:
 
 | r0 | |
 |---|---|
@@ -363,8 +366,8 @@ RISC3D 0.14's shape, V3DRender's keys:
   minimum, r4 maximum, r5 the value set (-1 not), r6 the value in use;
   past the last, r0 = 0.
 - r1 = 1, set: r2 -> key, r3 = value (-1: the default) -> r0 the value
-  in use. Errors &81D38E (no such key; out of range: both share the one
-  number while the provisional block is full).
+  in use. Errors &824010 (no such key) and &824011 (out of range); until 0.19
+  both shared &81D38E.
 - `keep`, "Memory kept for programs", MB, 0 to the area; `ahead`,
   "Memory claimed ahead", MB, 0 to half the area; `sleep`, "Let other
   threads run during GPU waits", 0 or 1. Defaults by RAM (more than

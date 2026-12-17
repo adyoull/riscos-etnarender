@@ -119,10 +119,10 @@ struct imx6_power imx6_power_at_load;
 int imx6_keep_clocks, imx6_clocks_changed, imx6_domain_in_use;
 static uint32_t free_cursor;		/* (0.05) physical address just past the last free run */
 
-ERROR_BLOCK (err_powerup, 0x81D387, "The i.MX6's power controller didn't finish powering the GPU up");
-ERROR_BLOCK (err_contig, 0x81D388, "There isn't enough contiguous memory for the GPU's page table and command memory");
-ERROR_BLOCK (err_area, 0x81D38B, "RISC OS wouldn't give EtnaRender 16 MB of address space for its buffers");
-ERROR_BLOCK (err_reach, 0x81D389, "EtnaRender's memory is above 4 GB, out of the GPU's reach");
+ERROR_BLOCK (err_powerup, 0x824007, "The i.MX6's power controller didn't finish powering the GPU up");
+ERROR_BLOCK (err_contig, 0x824008, "There isn't enough contiguous memory for the GPU's page table and command memory");
+ERROR_BLOCK (err_area, 0x82400B, "RISC OS wouldn't give EtnaRender 16 MB of address space for its buffers");
+ERROR_BLOCK (err_reach, 0x824009, "EtnaRender's memory is above 4 GB, out of the GPU's reach");
 
 /* ---- registers ---- */
 

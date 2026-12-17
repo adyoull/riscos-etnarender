@@ -1,5 +1,5 @@
 /* etnacheck_riscos.c: EtnaCheck's calls on RISC OS: EtnaRender's SWIs
-   (by number, provisional), the monotonic clock and the *commands.
+   (by number: the chunk &5B040 allocated on 17 Dec 2026), the monotonic clock and the *commands.
    (The kit is a tool for the driver itself; programs reach EtnaRender
    only through RISC3D.)
    SPDX-License-Identifier: GPL-2.0-only
@@ -11,11 +11,11 @@
 #include <stdlib.h>
 #include "etnacheck.h"
 
-#define EtnaRender_Info  0xC3D80
-#define EtnaRender_Open  0xC3D81
-#define EtnaRender_Close 0xC3D82
-#define EtnaRender_Ioctl 0xC3D83
-#define EtnaRender_Debug 0xC3D85
+#define EtnaRender_Info  0x5B040
+#define EtnaRender_Open  0x5B041
+#define EtnaRender_Close 0x5B042
+#define EtnaRender_Ioctl 0x5B043
+#define EtnaRender_Debug 0x5B045
 
 const char *
 sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,

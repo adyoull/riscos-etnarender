@@ -7,8 +7,8 @@ RMEnsure SharedUnixLibrary 1.16 Error EtnaCheck needs the SharedUnixLibrary modu
 RMEnsure ARMEABISupport 0 RMLoad System:Modules.ARMEABISupport
 RMEnsure ARMEABISupport 0 Error EtnaCheck needs the ARMEABISupport module (see the ReadMe)
 Run <Obey$Dir>.EtnaCheck platform -o <Obey$Dir>.Results
-RMEnsure EtnaRender 0.19 RMLoad <Obey$Dir>.EtnaRender Force Log <Obey$Dir>.Log
-RMEnsure EtnaRender 0.19 Error EtnaRender didn't load
+RMEnsure EtnaRender 0.20 RMLoad <Obey$Dir>.EtnaRender Force Log <Obey$Dir>.Log
+RMEnsure EtnaRender 0.20 Error EtnaRender didn't load
 WimpSlot -min 4096K -max 4096K
 Run <Obey$Dir>.EtnaCheck -o <Obey$Dir>.Results
 EtnaRender { >> <Obey$Dir>.Results }

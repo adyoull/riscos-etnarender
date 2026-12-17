@@ -1154,7 +1154,7 @@ def counters(m, mod, d):
     o, e = r7(0, 46)
     check(e is None and m.cstr(o[0]) == "MC-TOTAL_WRITE_REQ_8B_FROM_PIPELINE", "... event 46")
     o, e = r7(0, 47)
-    check(e == 0x81D38C, "... past the last (47): an error (&%X)" % (e or 0))
+    check(e == 0x82400C, "... past the last (47): an error (&%X)" % (e or 0))
     names = {}
     for ev in range(47):
         o, e = r7(0, ev)
@@ -1167,7 +1167,7 @@ def counters(m, mod, d):
     check(e is None and o[3] == 400 and struct.unpack_from("<I", bytes(m.uc.mem_read(buf, 4)))[0] == 0,
           "read, nothing chosen: count 0, 400 bytes")
     o, e = r7(3)
-    check(e == 0x81D38E, "an unknown reason 7 call: an error")
+    check(e == 0x82400E, "an unknown reason 7 call: an error")
 
     # chosen by a task
     task_before = m.task
@@ -1198,9 +1198,9 @@ def counters(m, mod, d):
     o, e = r7(2, buf, 400)
     check(struct.unpack_from("<Q", bytes(m.uc.mem_read(buf + 152, 8)))[0] == vals[1], "the ticker looked; the totals still right")
     m.uc.mem_write(sel, struct.pack("<I", 47))
-    check(r7(1, sel, 1)[1] == 0x81D38D, "select an event past the last: an error")
-    check(r7(1, sel, 33)[1] == 0x81D38D, "select 33: an error")
-    check(r7(1, 0, 2)[1] == 0x81D38D, "select from nowhere: an error")
+    check(r7(1, sel, 1)[1] == 0x82400D, "select an event past the last: an error")
+    check(r7(1, sel, 33)[1] == 0x82400D, "select 33: an error")
+    check(r7(1, 0, 2)[1] == 0x82400D, "select from nowhere: an error")
     m.uc.mem_write(sel, struct.pack("<3I", cyc, drawn, shc))
     # another task ending leaves them; the selecting task's end stops them
     m.call(mod.base + mod.service, {0: 0, 1: 0x53, 2: 0x1234, 12: m.pw})
@@ -1304,12 +1304,12 @@ def main():
     # the vector and RISC3D
     check(m.vector and m.vector[0] == 41 and (1, 41) in m.hal_calls, "device 41 claimed and enabled")
     d = m.risc3d
-    check(d is not None and d["flags"] == 0x1E9 and d["ioctl"] == 0xC3D83 and d["drm"] == "etnaviv",
+    check(d is not None and d["flags"] == 0x1E9 and d["ioctl"] == 0x5B043 and d["drm"] == "etnaviv",
           "registered with RISC3D (&5AF81) as a DRM device with hardware text, statistics, counters (%s)" % d)
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 19 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 20 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1803,7 +1803,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.19: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.20: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -1896,7 +1896,7 @@ def first_use():
     mod = Module(m, DATA, 0x20010000)
     err = initialise(mod, "Log L FirstUse")
     text = m.files["L"].decode()
-    check(err and "RISC OS calls this machine: PandaBoard ES" in text and "failed: &81D381 " + err in text
+    check(err and "RISC OS calls this machine: PandaBoard ES" in text and "failed: &824001 " + err in text
           and text.splitlines()[-1].endswith("final (fatal)"), "a refusal is in the log:\n" + text)
     check(m.vars["EtnaRender$Step"] == "1 checks" and m.touched == 0, "... EtnaRender$Step stays at the step; nothing touched")
 
@@ -1921,7 +1921,7 @@ def first_use():
     m.output = ""
     mod.command("EtnaRender")
     check("It was tried and failed: " + e in m.output, "*EtnaRender says so")
-    check("failed: &81D382" in m.files["L"].decode(), "... and the log")
+    check("failed: &824002" in m.files["L"].decode(), "... and the log")
     check(mod.finalise() is None and not m.heap, "goes")
 
     # no memory for it at first use: that open fails; a later one can succeed
@@ -2570,10 +2570,10 @@ def presents():
     o, v, _ = m.call(d["entry"], {0: 8, 1: 1, 2: KEY, 3: 4, 12: d["r12"]})
     check(not v and o[0] == 4, "set keep 4 MB")
     o, v, _ = m.call(d["entry"], {0: 8, 1: 1, 2: KEY, 3: 999, 12: d["r12"]})
-    check(v, "keep 999 MB: out of range")
+    check(v and m.word(o[0]) == 0x824011, "keep 999 MB: out of range ((0.20) &824011, its own error)")
     m.uc.mem_write(KEY, b"frogs\0")
     o, v, _ = m.call(d["entry"], {0: 8, 1: 1, 2: KEY, 3: 1, 12: d["r12"]})
-    check(v, "an unknown key: an error")
+    check(v and m.word(o[0]) == 0x824010, "an unknown key: an error ((0.20) &824010, its own)")
     m.uc.mem_write(KEY, b"sleep\0")
     o, v, _ = m.call(d["entry"], {0: 8, 1: 1, 2: KEY, 3: 1, 12: d["r12"]})
     check(not v and o[0] == 1, "set sleep on")

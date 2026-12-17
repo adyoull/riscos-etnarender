@@ -1,6 +1,6 @@
 /* module.c: EtnaRender, the RISC OS module.
 
-   SWIs (chunk &C3D80, PROVISIONAL):
+   SWIs (chunk &5B040, allocated 17 Dec 2026; &C3D80 until 0.19):
      EtnaRender_Info  -> r0 = version * 100, r1 = the core's model (&2000
 			 for a GC2000), r2 = its revision, r3 = its clock
 			 (Hz, as the i.MX6's clock registers give it),
@@ -64,8 +64,8 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 19		/* 0.19 */
-#define SWI_BASE 0xC3D80
+#define VERSION 20		/* 0.20 */
+#define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
 #define OS_GBPB			0x0C
@@ -127,22 +127,22 @@ static int set_keep = -1, set_ahead = -1, set_sleep = -1;
 static int no_upcalls = 0, irq_ack = 1;
 
 ERROR_BLOCK (err_swi, 0x1E6, "SWI value out of range for module EtnaRender");
-ERROR_BLOCK (err_file, 0x81D380, "Not an EtnaRender file");
-ERROR_BLOCK (err_notimx6, 0x81D381, "EtnaRender needs an i.MX6 computer (ARMX6, Wandboard)");
-ERROR_BLOCK (err_nogpu, 0x81D382, "The GPU didn't answer as a Vivante GC core, or wouldn't reset");
-ERROR_BLOCK (err_mmu2, 0x81D383, "This GPU core has the newer MMU (version 2), which EtnaRender doesn't support yet");
-ERROR_BLOCK (err_files, 0x81D384, "Too many EtnaRender files are open");
-ERROR_BLOCK (err_mem, 0x81D385, "Not enough memory for EtnaRender");
-ERROR_BLOCK (err_sync, 0x81D386, "EtnaRender takes its work through EtnaRender_Ioctl, not RISC3D_Sync");
+ERROR_BLOCK (err_file, 0x824000, "Not an EtnaRender file");
+ERROR_BLOCK (err_notimx6, 0x824001, "EtnaRender needs an i.MX6 computer (ARMX6, Wandboard)");
+ERROR_BLOCK (err_nogpu, 0x824002, "The GPU didn't answer as a Vivante GC core, or wouldn't reset");
+ERROR_BLOCK (err_mmu2, 0x824003, "This GPU core has the newer MMU (version 2), which EtnaRender doesn't support yet");
+ERROR_BLOCK (err_files, 0x824004, "Too many EtnaRender files are open");
+ERROR_BLOCK (err_mem, 0x824005, "Not enough memory for EtnaRender");
+ERROR_BLOCK (err_sync, 0x824006, "EtnaRender takes its work through EtnaRender_Ioctl, not RISC3D_Sync");
 /* (0.07) the performance counters */
-ERROR_BLOCK (err_event, 0x81D38C, "There is no such EtnaRender counter event");
-ERROR_BLOCK (err_select, 0x81D38D, "EtnaRender counts up to 32 events, chosen from those *EtnaRender counters list shows");
-ERROR_BLOCK (err_reason, 0x81D38E, "RISC3D asked EtnaRender for something it doesn't know");
-/* (0.15) the settings' errors share &81D38E (the provisional block is
-   full until ROOL's allocation) */
-ERROR_BLOCK (err_setting, 0x81D38E, "EtnaRender has no setting of that name");
-ERROR_BLOCK (err_range, 0x81D38E, "That value is outside the setting's range");
-ERROR_BLOCK (err_syntax, 0x81D38F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | sleep on|off | memory [<keep MB> [<ahead MB>]]]");
+ERROR_BLOCK (err_event, 0x82400C, "There is no such EtnaRender counter event");
+ERROR_BLOCK (err_select, 0x82400D, "EtnaRender counts up to 32 events, chosen from those *EtnaRender counters list shows");
+ERROR_BLOCK (err_reason, 0x82400E, "RISC3D asked EtnaRender for something it doesn't know");
+/* (0.20) the allocated block (&824000) has room: the settings' errors,
+   which shared &81D38E in the provisional block, have their own */
+ERROR_BLOCK (err_setting, 0x824010, "EtnaRender has no setting of that name");
+ERROR_BLOCK (err_range, 0x824011, "That value is outside the setting's range");
+ERROR_BLOCK (err_syntax, 0x82400F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | sleep on|off | memory [<keep MB> [<ahead MB>]]]");
 
 /* (0.16) libgcc's division by zero would call raise(), which a module
    hasn't: the division routines (used from 0.16, for averages and the
