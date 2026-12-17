@@ -15,6 +15,9 @@ the GPU busy. MWC 103 caps the ARM clock while its workers run.
 - 0.21 (claim cleans by address only, `*EtnaRender claimclean`) is in
   0.22 too; 0.21 itself wasn't run on the ARMX6.
 - Kit 21: as kit 20, for 0.22.
+  On the ARMX6 (17 Dec, 22:49-22:53): Check 22, Coherence 12 (1,533 MB,
+  0 words wrong), Extras 23; no whole-cache cleans; `gpuclock 2` ran
+  the GPU at 264 MHz.
 
 ## 0.21 (17 December 2026) - claim cleans by address only, and a switch
 
