@@ -1309,7 +1309,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 21 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 22 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1803,7 +1803,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.21: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.22: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2290,6 +2290,24 @@ def cached():
     if h3:
         ioctl(mod, f, 0x40086409, struct.pack("<II", h3, 0))      # DRM_IOCTL_GEM_CLOSE
     mod.command("EtnaRender", "claimclean on", 2)
+    # (0.22) *EtnaRender gpuclock: FSCALE 64 >> n in HI_CLOCK_CONTROL
+    fs = lambda: (m.gpu.get(HI_CLOCK_CONTROL, 0) >> 2) & 0x7F
+    f0 = fs()
+    mod.command("EtnaRender", "gpuclock 2", 2)
+    f2 = fs()
+    m.output = ""
+    mod.command("EtnaRender")
+    div = [l for l in m.output.splitlines() if "divided by:" in l]
+    mod.command("EtnaRender", "gpuclock 8", 2)
+    f8 = fs()
+    e = mod.command("EtnaRender", "gpuclock 3", 2)
+    mod.command("EtnaRender", "gpuclock 1", 2)
+    f1 = fs()
+    check(f0 == 64 and f2 == 32 and f8 == 8 and f1 == 64 and div and "(*EtnaRender gpuclock), running at " in div[0],
+          "(0.22) *EtnaRender gpuclock 2, 8, 1: FSCALE %d, %d, %d, %d; %s" % (f0, f2, f8, f1, div))
+    r, fence = submit(mod, f, [NOP, 0])
+    m.run_fe()
+    check(r == 0 and wait_fence(mod, f, fence) == 0, "(0.22) ... and jobs still run")
     m.output = ""
     mod.command("EtnaRender")
     line = [l for l in m.output.splitlines() if l.startswith("Cache errata:")]

@@ -1,5 +1,21 @@
 # Changes
 
+## 0.22 (17 December 2026) - *EtnaRender gpuclock
+
+Multicore found the ARMX6's crashes at 948 and 1020 MHz come with
+brownout flags on the PU rail (the GPU and VPU) and the SoC rail, with
+the LDOs out of bypass: the supply feeding them sags with four cores and
+the GPU busy. MWC 103 caps the ARM clock while its workers run.
+
+- **`*EtnaRender gpuclock 1|2|4|8`** divides the GPU's clock with its
+  FSCALE divider (Linux's thermal cooling does the same on GPUs without
+  dynamic frequency scaling, as the GC2000): less current on the PU rail,
+  less GPU speed. 1 (full) is the default. Kept across GPU resets.
+  `*EtnaRender` shows "divided by" and the clock it runs at.
+- 0.21 (claim cleans by address only, `*EtnaRender claimclean`) is in
+  0.22 too; 0.21 itself wasn't run on the ARMX6.
+- Kit 21: as kit 20, for 0.22.
+
 ## 0.21 (17 December 2026) - claim cleans by address only, and a switch
 
 0 A.D.'s fight r30-6, the first on 0.20, froze after 12 minutes (no

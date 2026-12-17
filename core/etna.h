@@ -480,6 +480,7 @@ int etnaviv_gpu_init (struct etna_dev *gpu);	/* identify, reset, set up */
 int etnaviv_gpu_get_param (struct etna_dev *gpu, u32 param, u64 *value);
 int etnaviv_hw_reset (struct etna_dev *gpu);
 void etnaviv_gpu_hw_init (struct etna_dev *gpu);
+void etnaviv_gpu_set_freq_scale (struct etna_dev *gpu, unsigned scale);	/* (0.22) 0 full .. 3 an eighth */
 void etnaviv_gpu_start_fe (struct etna_dev *gpu, u32 address, u16 prefetch);
 void etnaviv_gpu_start_fe_idleloop (struct etna_dev *gpu);
 int etna_probe (struct etna_dev *gpu);		/* what the core is, without starting it: 0 or -ENXIO */

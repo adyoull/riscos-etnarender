@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 21		/* 0.21 */
+#define VERSION 22		/* 0.22 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -142,7 +142,7 @@ ERROR_BLOCK (err_reason, 0x82400E, "RISC3D asked EtnaRender for something it doe
    which shared &81D38E in the provisional block, have their own */
 ERROR_BLOCK (err_setting, 0x824010, "EtnaRender has no setting of that name");
 ERROR_BLOCK (err_range, 0x824011, "That value is outside the setting's range");
-ERROR_BLOCK (err_syntax, 0x82400F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | sleep on|off | memory [<keep MB> [<ahead MB>]] | upcalls on|off | irqack on|off | claimclean on|off]");
+ERROR_BLOCK (err_syntax, 0x82400F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | sleep on|off | memory [<keep MB> [<ahead MB>]] | upcalls on|off | irqack on|off | claimclean on|off | gpuclock 1|2|4|8]");
 
 /* (0.16) libgcc's division by zero would call raise(), which a module
    hasn't: the division routines (used from 0.16, for averages and the
@@ -1777,6 +1777,20 @@ mod_command_body (int index, const char *tail, int argc)
 	  apply_settings ();
 	  return 0;
 	}
+      if (word_is (tail, "gpuclock"))
+	{
+	  /* (0.22) *EtnaRender gpuclock 1|2|4|8: the GPU's clock divided */
+	  const char *t = tail + 8;
+	  while (*t == ' ')
+	    t++;
+	  unsigned scale = t[0] == '1' ? 0 : t[0] == '2' ? 1 : t[0] == '4' ? 2 : t[0] == '8' ? 3 : 9;
+	  if (scale > 3 || (t[1] > ' '))
+	    return ERR (err_syntax);
+	  if (!dev)
+	    return ERR (err_nogpu);
+	  etnaviv_gpu_set_freq_scale (dev, scale);
+	  return 0;
+	}
       if (word_is (tail, "claimclean"))
 	{
 	  /* (0.21) *EtnaRender claimclean on|off: new write-combined pages
@@ -1873,6 +1887,15 @@ mod_command_body (int index, const char *tail, int argc)
   write_dec (id->varyings_count);
   newline ();
   line ("Core clock (MHz):      ", dev->base_rate_core / 1000000);
+  if (dev->freq_scale)			/* (0.22) */
+    {
+      write0 ("  divided by:          ");
+      write_dec (1u << dev->freq_scale);
+      write0 (" (*EtnaRender gpuclock), running at ");
+      write_dec ((dev->base_rate_core / 1000000) >> dev->freq_scale);
+      write0 (" MHz");
+      newline ();
+    }
   if (imx6_has_shader_clock (imx6_digprog ()))
     line ("Shader clock (MHz):    ", imx6_shader_rate () / 1000000);
   if (no_irq)

@@ -528,6 +528,20 @@ static void etnaviv_gpu_update_clock(struct etna_dev *gpu)
 		gpu->fe_waitcycles = 0xffff;
 }
 
+/* (0.22) *EtnaRender gpuclock: the GPU's clock divided by 2^scale with
+   the FSCALE divider, as Linux's thermal cooling device does (it calls
+   etnaviv_gpu_update_clock with gpu->lock held, at any time; the GC2000
+   has no dynamic frequency scaling, so this is the divider path). Kept
+   in freq_scale, so a reset brings it back too. Less current on the
+   i.MX6's PU rail (GPU and VPU) for the same work, at less speed. */
+void etnaviv_gpu_set_freq_scale(struct etna_dev *gpu, unsigned scale)
+{
+	if (scale > 3)
+		scale = 3;
+	gpu->freq_scale = scale;
+	etnaviv_gpu_update_clock(gpu);
+}
+
 int etnaviv_hw_reset(struct etna_dev *gpu)
 {
 	u32 control, idle;
