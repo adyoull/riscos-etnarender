@@ -1,5 +1,19 @@
 # Changes
 
+## Kit 22 (18 December 2026) - the YUV tiler (no module change: 0.22)
+
+riscos-ffmpeg asked whether ReelEGL could show the ARMX6's VPU pictures
+through the GPU without CPU copies. The GC2000 can't sample linear
+textures (minor features 1 bit 22 clear), but has a YUV tiler (features
+bit 13). `EtnaCheck yuv` (kit Obey YUV) imports a 4:2:0 picture from the
+program's own memory, planes at offsets that aren't page-aligned, and
+runs the tiler with the states Mesa's etna_try_yuv_blit sends (register
+addresses from the etnaviv rnndb, state_3d.xml: YUV_CONFIG &1678 to
+YUV_DEST_STRIDE &169C), then checks every pixel against YUY2 tiled 4x4
+and linear, U/V either way. The model has a tiler as the kit supposes,
+so the build checks the kit's sums and the driver's relocations; the
+hardware decides the rest.
+
 ## 0.22 (17 December 2026) - *EtnaRender gpuclock
 
 Multicore found the ARMX6's crashes at 948 and 1020 MHz come with

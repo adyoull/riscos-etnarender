@@ -13,11 +13,12 @@
 #define SIM_SCREEN_PA 0x30000000u	/* (0.06) the screen memory */
 #define SIM_SCREEN_BYTES 0x400000u	/* 4 MB */
 #define SIM_USER_PA 0x38000000u		/* (0.15) a program's memory, for imports */
-#define SIM_USER_BYTES 0x100000u	/* 1 MB */
+#define SIM_USER_BYTES (2u << 20)	/* (kit 22) 2 MB: a 720p picture */
 
 struct simgpu
 {
-  int stale_clear;		/* (kit 18) SIM_STALE: this clear leaves one word stale */
+  int stale_clear;
+  int yuv_tiles;			/* (kit 22) */		/* (kit 18) SIM_STALE: this clear leaves one word stale */
   uint32_t regs[0x4000 / 4];		/* the core's registers */
   uint32_t state[0x10000];		/* what load states last wrote, by state number */
   int running;				/* the front end has been started and not ended */

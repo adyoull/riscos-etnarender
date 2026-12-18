@@ -1539,11 +1539,188 @@ coherence_test (unsigned secs)
 	  && stats[ST_BUS_ERRORS] == 0, "no timeouts, resets, MMU faults or bus errors");
 }
 
+/* (kit 22) The YUV tiler, for zero-copy video (riscos-ffmpeg's ReelEGL,
+   18 Dec 2026): a 4:2:0 picture in the program's own memory, imported
+   (GEM_USERPTR) as the VPU's buffers would be, with the planes at
+   offsets that aren't page-aligned; the GPU's YUV tiler (features bit
+   13, YUV420_TILER) told to write it as YUY2 into a buffer, with the
+   states Mesa's etna_try_yuv_blit sends (Gmeiner, 2019): YUV_CONFIG
+   (&1678: enable, source format in bits 4-5), YUV_WINDOW_SIZE, the
+   plane bases and strides (&1680-&1694), YUV_DEST_BASE and _STRIDE
+   (&1698, &169C), RS_SOURCE_STRIDE 0, RS_CLEAR_CONTROL 0, RS_KICKER,
+   then YUV_CONFIG 0. What the GPU wrote is compared with YUY2 laid out
+   in 4x4 tiles and linearly, with U and V either way round, so a
+   wrong guess at the layout still shows what the tiler did. Two
+   source formats: 0 (three planes, Y U V) and 1 (two, Y and UV: NV12,
+   as Mesa's tiler path names it). */
+#define VIVS_YUV_CONFIG 0x01678
+#define VIVS_YUV_WINDOW_SIZE 0x0167C
+#define VIVS_YUV_Y_BASE 0x01680
+#define VIVS_YUV_Y_STRIDE 0x01684
+#define VIVS_YUV_U_BASE 0x01688
+#define VIVS_YUV_U_STRIDE 0x0168C
+#define VIVS_YUV_V_BASE 0x01690
+#define VIVS_YUV_V_STRIDE 0x01694
+#define VIVS_YUV_DEST_BASE 0x01698
+#define VIVS_YUV_DEST_STRIDE 0x0169C
+
+static uint8_t
+yuv_y (unsigned x, unsigned y)
+{
+  return (uint8_t) (16 + ((x * 7 + y * 13) % 220));
+}
+
+static uint8_t
+yuv_u (unsigned cx, unsigned cy)
+{
+  return (uint8_t) (32 + ((cx * 5 + cy * 3) % 192));
+}
+
+static uint8_t
+yuv_v (unsigned cx, unsigned cy)
+{
+  return (uint8_t) (40 + ((cx * 11 + cy * 7) % 176));
+}
+
+/* the YUY2 byte pair a pixel should have: Y, then U (even x) or V */
+static uint16_t
+yuy2_px (unsigned x, unsigned y, int swap)
+{
+  uint8_t c = ((x & 1) ^ swap) ? yuv_v (x / 2, y / 2) : yuv_u (x / 2, y / 2);
+  return (uint16_t) (yuv_y (x, y) | (c << 8));
+}
+
+static uint32_t
+yuy2_compare (const uint16_t *got, unsigned w, unsigned h, int tiled, int swap)
+{
+  uint32_t right = 0;
+  for (unsigned y = 0; y < h; y++)
+    for (unsigned x = 0; x < w; x++)
+      {
+	unsigned i = tiled ? ((y / 4) * (w / 4) + x / 4) * 16 + (y % 4) * 4 + x % 4 : y * w + x;
+	right += got[i] == yuy2_px (x, y, swap);
+      }
+  return right;
+}
+
+static int
+yuv_one (unsigned w, unsigned h, unsigned format)
+{
+  unsigned ysize = w * h, csize = (w / 2) * (h / 2);
+  uint32_t bytes = (ysize + 2 * csize + 4095) & ~4095u;
+  uint8_t *mem = sys_user_memory (bytes);
+  if (!result (mem != 0, "memory for the picture"))
+    return 0;
+  /* the picture: Y, then U and V (format 0) or UV interleaved (1) */
+  for (unsigned y = 0; y < h; y++)
+    for (unsigned x = 0; x < w; x++)
+      mem[y * w + x] = yuv_y (x, y);
+  for (unsigned cy = 0; cy < h / 2; cy++)
+    for (unsigned cx = 0; cx < w / 2; cx++)
+      if (format == 0)
+	{
+	  mem[ysize + cy * (w / 2) + cx] = yuv_u (cx, cy);
+	  mem[ysize + csize + cy * (w / 2) + cx] = yuv_v (cx, cy);
+	}
+      else
+	{
+	  mem[ysize + cy * w + cx * 2] = yuv_u (cx, cy);
+	  mem[ysize + cy * w + cx * 2 + 1] = yuv_v (cx, cy);
+	}
+  struct drm_etnaviv_gem_userptr up = { (uintptr_t) mem, bytes, ETNA_USERPTR_READ, 0 };
+  int r = io (IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up);
+  if (!result (r == 0 && up.handle, "the picture imported (GEM_USERPTR)"))
+    return 0;
+  uint32_t *dst = 0, dbytes = w * h * 2;
+  uint32_t dh = new_bo_flags ((dbytes + 4095) & ~4095u, ETNA_BO_WC, &dst);
+  if (!result (dh != 0, "a buffer for the YUY2 result"))
+    {
+      close_bo (up.handle);
+      return 0;
+    }
+  for (uint32_t i = 0; i < dbytes / 4; i++)
+    dst[i] = 0xEEEEEEEE;
+
+  uint32_t s[64], n = 0, fence = 0;
+  struct drm_etnaviv_gem_submit_bo bos[2] = {
+    { ETNA_SUBMIT_BO_READ, up.handle, 0 }, { ETNA_SUBMIT_BO_WRITE, dh, 0 } };
+  struct drm_etnaviv_gem_submit_reloc rel[4];
+  memset (rel, 0, sizeof rel);
+  unsigned nr = 0;
+#define RELOC(bo, off) (rel[nr].submit_offset = n * 4, rel[nr].reloc_idx = (bo), \
+			rel[nr].reloc_offset = (off), nr++, s[n++] = 0)
+  s[n++] = LOAD (VIVS_YUV_CONFIG, 1); s[n++] = (format << 4) | 1;
+  s[n++] = LOAD (VIVS_YUV_WINDOW_SIZE, 1); s[n++] = (h << 16) | w;
+  s[n++] = LOAD (VIVS_YUV_Y_BASE, 1); RELOC (0, 0);
+  s[n++] = LOAD (VIVS_YUV_Y_STRIDE, 1); s[n++] = w;
+  s[n++] = LOAD (VIVS_YUV_U_BASE, 1); RELOC (0, ysize);
+  s[n++] = LOAD (VIVS_YUV_U_STRIDE, 1); s[n++] = format == 0 ? w / 2 : w;
+  s[n++] = LOAD (VIVS_YUV_V_BASE, 1); RELOC (0, format == 0 ? ysize + csize : ysize);
+  s[n++] = LOAD (VIVS_YUV_V_STRIDE, 1); s[n++] = format == 0 ? w / 2 : w;
+  s[n++] = LOAD (VIVS_YUV_DEST_BASE, 1); RELOC (1, 0);
+  s[n++] = LOAD (VIVS_YUV_DEST_STRIDE, 1); s[n++] = w * 2 * 4;	/* a row of 4x4 tiles */
+  s[n++] = LOAD (VIVS_RS_SOURCE_STRIDE, 1); s[n++] = 0;
+  s[n++] = LOAD (VIVS_RS_CLEAR_CONTROL, 1); s[n++] = 0;
+  s[n++] = LOAD (VIVS_RS_KICKER, 1); s[n++] = 0xbadabeeb;
+  s[n++] = LOAD (VIVS_YUV_CONFIG, 1); s[n++] = 0;
+#undef RELOC
+  unsigned t0 = now_cs ();
+  r = submit (s, n, bos, 2, rel, nr, &fence);
+  r = r ? r : wait_fence (fence, 300);
+  unsigned t = now_cs () - t0;
+  say ("  %ux%u, source format %u: the job answered %d (%u cs)\n", w, h, format, r, t);
+  int ok = 0;
+  if (result (r == 0, "the tiler's job finished"))
+    {
+      const uint16_t *got = (const uint16_t *) dst;
+      uint32_t untouched = 0;
+      for (uint32_t i = 0; i < dbytes / 4; i++)
+	untouched += dst[i] == 0xEEEEEEEE;
+      uint32_t px = w * h;
+      uint32_t tl = yuy2_compare (got, w, h, 1, 0), tls = yuy2_compare (got, w, h, 1, 1);
+      uint32_t ln = yuy2_compare (got, w, h, 0, 0), lns = yuy2_compare (got, w, h, 0, 1);
+      say ("  of %u pixels right as YUY2: tiled %u (U and V swapped %u), linear %u (swapped %u);"
+	   " words left untouched %u of %u\n", (unsigned) px, (unsigned) tl, (unsigned) tls,
+	   (unsigned) ln, (unsigned) lns, (unsigned) untouched, (unsigned) (dbytes / 4));
+      say ("  the first words: %08X %08X %08X %08X %08X %08X %08X %08X\n",
+	   (unsigned) dst[0], (unsigned) dst[1], (unsigned) dst[2], (unsigned) dst[3],
+	   (unsigned) dst[4], (unsigned) dst[5], (unsigned) dst[6], (unsigned) dst[7]);
+      say ("  wanted (tiled):  %04X%04X %04X%04X %04X%04X %04X%04X\n",
+	   yuy2_px (1, 0, 0), yuy2_px (0, 0, 0), yuy2_px (3, 0, 0), yuy2_px (2, 0, 0),
+	   yuy2_px (1, 1, 0), yuy2_px (0, 1, 0), yuy2_px (3, 1, 0), yuy2_px (2, 1, 0));
+      ok = tl == px || tls == px || ln == px || lns == px;
+      result (untouched < dbytes / 4, "the tiler wrote the buffer");
+      result (ok, "the picture came out as YUY2 (one of the four layouts, every pixel)");
+    }
+  close_bo (dh);
+  close_bo (up.handle);
+  return ok;
+}
+
+static void
+yuv_test (void)
+{
+  say ("YUV tiler (kit 22): an imported 4:2:0 picture to YUY2 by the GPU, the CPU idle\n");
+  int has = (param (ETNAVIV_PARAM_GPU_FEATURES_0) & 0x2000) != 0;
+  say ("  YUV420_TILER (features bit 13): %s\n", has ? "yes" : "no");
+  if (!result (has, "the GPU has a YUV tiler"))
+    return;
+  counters ("before");
+  yuv_one (64, 32, 0);
+  yuv_one (64, 32, 1);
+  yuv_one (256, 64, 0);
+  yuv_one (1280, 720, 0);
+  counters ("after");
+  result (stats[ST_TIMEOUTS] == 0 && stats[ST_RESETS] == 0 && stats[ST_MMU_FAULTS] == 0
+	  && stats[ST_BUS_ERRORS] == 0, "no timeouts, resets, MMU faults or bus errors");
+}
+
 int
 main (int argc, char **argv)
 {
   int hang = 0, platform = 0, presents = 0, speeds = 0, splits = 0, extras = 0;
   unsigned coherence = 0;		/* (kit 18) seconds */
+  int yuv = 0;				/* (kit 22) */
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
       hang = 1;
@@ -1557,6 +1734,8 @@ main (int argc, char **argv)
       extras = 1;
     else if (!strcmp (argv[i], "extras-sleep"))
       extras = 2;
+    else if (!strcmp (argv[i], "yuv"))
+      yuv = 1;
     else if (!strcmp (argv[i], "coherence"))
       {
 	coherence = 60;
@@ -1579,7 +1758,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 21)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 22)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
@@ -1665,6 +1844,11 @@ main (int argc, char **argv)
   if (extras)
     {
       extras_test (extras == 2);
+      goto done;
+    }
+  if (yuv)
+    {
+      yuv_test ();
       goto done;
     }
   if (coherence)
@@ -1770,7 +1954,7 @@ done:
     sys_close (file);
   say ("\n");
   sys_status ();
-  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : presents ? " present" : speeds ? " speed" : splits ? " split" : extras ? " extras" : coherence ? " coherence" : "",
+  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : presents ? " present" : speeds ? " speed" : splits ? " split" : extras ? " extras" : coherence ? " coherence" : yuv ? " yuv" : "",
        passed, failed);
   if (out)
     fclose (out);

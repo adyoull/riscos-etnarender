@@ -212,6 +212,39 @@ sim_layout_offset (uint32_t layout, uint32_t stride, uint32_t padded_h,
    counted as an error: a width not a multiple of 16, a height not of
    4, an address off a 16-pixel boundary (a 4x4 tile's for a tiled
    source), formats that differ, a tiled destination. */
+/* (kit 22) the YUV tiler, as EtnaCheck's yuv test supposes it works
+   (Mesa's etna_try_yuv_blit): planar 4:2:0 (source format 0: Y, U, V;
+   1: Y, UV) to YUY2 in 4x4 tiles of 16-bit pixels, a pixel pair's
+   chroma from the 4:2:0 sample above it. The hardware is the judge:
+   this only lets the kit's sums and the driver's relocations be checked
+   on the model. */
+static void
+yuv_tile (void)
+{
+  uint32_t cfg = sim.state[0x1678 / 4], win = sim.state[0x167C / 4];
+  uint32_t w = win & 0xffff, h = win >> 16, fmt = (cfg >> 4) & 3;
+  uint32_t yb = sim.state[0x1680 / 4], ys = sim.state[0x1684 / 4];
+  uint32_t ub = sim.state[0x1688 / 4], us = sim.state[0x168C / 4];
+  uint32_t vb = sim.state[0x1690 / 4], vs = sim.state[0x1694 / 4];
+  uint32_t db = sim.state[0x1698 / 4];
+  sim.yuv_tiles++;
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++)
+      {
+	uint8_t *yp = sim_gpu_ptr (yb + y * ys + x, 0);
+	uint32_t cx = x / 2, cy = y / 2;
+	uint8_t *cp = (x & 1) == 0
+	  ? sim_gpu_ptr (fmt == 1 ? ub + cy * us + cx * 2 : ub + cy * us + cx, 0)
+	  : sim_gpu_ptr (fmt == 1 ? vb + cy * vs + cx * 2 + 1 : vb + cy * vs + cx, 0);
+	uint32_t i = ((y / 4) * (w / 4) + x / 4) * 16 + (y % 4) * 4 + x % 4;
+	uint8_t *dp = sim_gpu_ptr (db + i * 2, 1);
+	if (!yp || !cp || !dp)
+	  return bad ("YUV tiler: through an unmapped page", yb);
+	dp[0] = *yp;
+	dp[1] = *cp;
+      }
+}
+
 static void
 rs_copy (void)
 {
@@ -489,7 +522,9 @@ load_state (uint32_t st, uint32_t value)
     case VIVS_GL_PIPE_SELECT: sim.pipe_selects++; break;
     case VIVS_GL_SEMAPHORE_TOKEN: sim.semaphore = 1; break;
     case VIVS_RS_KICKER:
-      if (value == 0xbeebbeeb)
+      if (sim.state[0x1678 / 4] & 1)
+	yuv_tile ();			/* (kit 22) any value, as Mesa's 0xbadabeeb */
+      else if (value == 0xbeebbeeb)
 	rs_kick ();
       break;
     }

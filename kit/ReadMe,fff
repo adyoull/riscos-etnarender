@@ -1,4 +1,4 @@
-EtnaRender test kit 21 (EtnaRender 0.22, 17 December 2026)
+EtnaRender test kit 22 (EtnaRender 0.22, 18 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -114,6 +114,18 @@ buffer memory kept between buffers, so the second lot is quicker; a
 program saying ahead how much memory it will want; fences a program can
 read without asking the driver; and the program's own memory used by
 the processor directly (an import).
+
+What YUV tests (kit 22)
+-----------------------
+Whether the graphics processor's YUV tiler can turn a video picture
+into a texture with the ARM idle, for zero-copy video (ReelEGL). A
+4:2:0 picture is put in the program's own memory and imported, as a
+video decoder's buffer would be, with its colour planes at offsets that
+aren't page-aligned; the tiler is told to write it as YUY2. Four
+pictures: 64x32 with three planes and with two (NV12), 256x64, 1280x720.
+Each result is compared with YUY2 in 4x4 tiles and laid out linearly,
+with U and V either way round, so the Results show what the tiler did
+even if its layout isn't the one expected.
 
 What Coherence tests (kit 18)
 -----------------------------
