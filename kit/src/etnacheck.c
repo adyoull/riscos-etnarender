@@ -1603,6 +1603,15 @@ yuy2_compare (const uint16_t *got, unsigned w, unsigned h, int tiled, int swap)
   return right;
 }
 
+/* (kit 23) what's sent around the tiler, to find why the hardware's PE
+   stays busy after it (kit 22: every tiler job's picture right, but the
+   job's end, FE waiting on PE, never came, so each was reset):
+   0 Mesa's states as they are; 1 both RS pipe offsets zeroed first (one
+   pipe); 2 the RS window and pipe 1's offset set as a two-pipe clear
+   would (h/2); 3 Mesa's, then the FE stalled on the PE before
+   YUV_CONFIG 0; 4 as 1, plus RS_CONFIG and RS_EXTRA_CONFIG 0. */
+static unsigned yuv_variant;
+
 static int
 yuv_one (unsigned w, unsigned h, unsigned format)
 {
@@ -1649,6 +1658,22 @@ yuv_one (unsigned w, unsigned h, unsigned format)
   unsigned nr = 0;
 #define RELOC(bo, off) (rel[nr].submit_offset = n * 4, rel[nr].reloc_idx = (bo), \
 			rel[nr].reloc_offset = (off), nr++, s[n++] = 0)
+  if (yuv_variant == 1 || yuv_variant == 4)
+    {
+      s[n++] = LOAD (VIVS_RS_PIPE_OFFSET (0), 2); s[n++] = 0; s[n++] = 0; s[n++] = 0xdeadbeef;
+    }
+  if (yuv_variant == 4)
+    {
+      s[n++] = LOAD (VIVS_RS_CONFIG, 1); s[n++] = 0;
+      s[n++] = LOAD (VIVS_RS_EXTRA_CONFIG, 1); s[n++] = 0;
+    }
+  if (yuv_variant == 2)
+    {
+      s[n++] = LOAD (VIVS_RS_PIPE_OFFSET (0), 2);
+      s[n++] = 0; s[n++] = VIVS_RS_PIPE_OFFSET_Y (h / 2); s[n++] = 0xdeadbeef;
+      s[n++] = LOAD (VIVS_RS_WINDOW_SIZE, 1);
+      s[n++] = VIVS_RS_WINDOW_SIZE_WIDTH (w) | VIVS_RS_WINDOW_SIZE_HEIGHT (h / 2);
+    }
   s[n++] = LOAD (VIVS_YUV_CONFIG, 1); s[n++] = (format << 4) | 1;
   s[n++] = LOAD (VIVS_YUV_WINDOW_SIZE, 1); s[n++] = (h << 16) | w;
   s[n++] = LOAD (VIVS_YUV_Y_BASE, 1); RELOC (0, 0);
@@ -1662,13 +1687,20 @@ yuv_one (unsigned w, unsigned h, unsigned format)
   s[n++] = LOAD (VIVS_RS_SOURCE_STRIDE, 1); s[n++] = 0;
   s[n++] = LOAD (VIVS_RS_CLEAR_CONTROL, 1); s[n++] = 0;
   s[n++] = LOAD (VIVS_RS_KICKER, 1); s[n++] = 0xbadabeeb;
+  if (yuv_variant == 3)
+    {
+      s[n++] = LOAD (0x03808, 1); s[n++] = 0x701;		/* GL_SEMAPHORE_TOKEN: FE from PE */
+      s[n++] = 0x48000000; s[n++] = 0x701;			/* STALL */
+    }
   s[n++] = LOAD (VIVS_YUV_CONFIG, 1); s[n++] = 0;
 #undef RELOC
-  unsigned t0 = now_cs ();
+  unsigned t0 = now_cs (), to0 = stats[ST_TIMEOUTS];
   r = submit (s, n, bos, 2, rel, nr, &fence);
   r = r ? r : wait_fence (fence, 300);
   unsigned t = now_cs () - t0;
-  say ("  %ux%u, source format %u: the job answered %d (%u cs)\n", w, h, format, r, t);
+  unsigned to = stats[ST_TIMEOUTS] - to0;
+  say ("  %ux%u, source format %u, way %u: the job answered %d (%u cs), timed out %u times\n",
+       w, h, format, yuv_variant, r, t, to);
   int ok = 0;
   if (result (r == 0, "the tiler's job finished"))
     {
@@ -1695,6 +1727,22 @@ yuv_one (unsigned w, unsigned h, unsigned format)
   close_bo (dh);
   close_bo (up.handle);
   return ok;
+}
+
+static void
+yuv_probe (void)
+{
+  say ("YUV tiler ways (kit 23): which states around the tiler let its job end\n");
+  counters ("before");
+  for (yuv_variant = 0; yuv_variant <= 4; yuv_variant++)
+    {
+      unsigned to0 = stats[ST_TIMEOUTS];
+      yuv_one (64, 32, 0);
+      yuv_one (256, 64, 0);
+      say ("  way %u: %u timeouts\n", yuv_variant, (unsigned) (stats[ST_TIMEOUTS] - to0));
+    }
+  yuv_variant = 0;
+  counters ("after");
 }
 
 static void
@@ -1736,6 +1784,8 @@ main (int argc, char **argv)
       extras = 2;
     else if (!strcmp (argv[i], "yuv"))
       yuv = 1;
+    else if (!strcmp (argv[i], "yuvprobe"))
+      yuv = 2;
     else if (!strcmp (argv[i], "coherence"))
       {
 	coherence = 60;
@@ -1848,7 +1898,10 @@ main (int argc, char **argv)
     }
   if (yuv)
     {
-      yuv_test ();
+      if (yuv == 2)
+	yuv_probe ();
+      else
+	yuv_test ();
       goto done;
     }
   if (coherence)

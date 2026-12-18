@@ -14,6 +14,18 @@ and linear, U/V either way. The model has a tiler as the kit supposes,
 so the build checks the kit's sums and the driver's relocations; the
 hardware decides the rest.
 
+**On the ARMX6 (18 Dec, 09:14-09:20):** the tiler's output is right,
+pixel for pixel, as YUY2 in 4x4 tiles (16-bit pixels, the pair's
+chroma from the 4:2:0 sample above; U at even x): 1280x720 and 256x64
+from three planes (source format 0), 64x32 from NV12 (format 1). The
+first job after loading once gave a black picture (Y 0, chroma &80);
+a second run had every picture right. **But no tiler job ends:** the
+FE waits at the job's end for the PE (idle &7FFFFFFA: FE and PE busy),
+so each is timed out and the GPU reset (1 s). `EtnaCheck yuvprobe`
+(kit 23 work) tried five setups around the tiler (both RS pipe offsets
+0; a two-pipe window; an FE-PE stall before YUV_CONFIG 0; RS_CONFIG
+and EXTRA_CONFIG 0): all the same.
+
 ## 0.22 (17 December 2026) - *EtnaRender gpuclock
 
 Multicore found the ARMX6's crashes at 948 and 1020 MHz come with
