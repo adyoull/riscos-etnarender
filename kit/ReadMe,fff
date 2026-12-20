@@ -1,4 +1,4 @@
-EtnaRender test kit 22 (EtnaRender 0.22, 18 December 2026)
+EtnaRender test kit 23 (EtnaRender 0.23, 20 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -114,6 +114,14 @@ buffer memory kept between buffers, so the second lot is quicker; a
 program saying ahead how much memory it will want; fences a program can
 read without asking the driver; and the program's own memory used by
 the processor directly (an import).
+
+What PClean tests (kit 23)
+--------------------------
+Presents from memory the ARM writes through its caches, as a web
+browser's frames are: 300 small changed rectangles presented with
+EtnaRender 0.23's CLEAN_SRC, which cleans what each reads out of the
+caches first (every changed pixel must reach the screen), then 300
+without it, which shows how many arrive stale (reported, not failed).
 
 What YUV tests (kit 22)
 -----------------------

@@ -263,6 +263,11 @@ struct etna_stats
   uint32_t sub_bytes_lo, sub_bytes_hi;	/* the streams' bytes (64 bits) */
   uint32_t sub_bos;			/* BOs listed */
   uint32_t sub_relocs;			/* addresses filled in */
+  /* 0.23 */
+  uint32_t present_cleans;		/* presents with CLEAN_SRC that cleaned their source */
+  uint32_t present_clean_ranges;	/* the ranges cleaned by address */
+  uint32_t present_clean_kb;		/* and their KB */
+  uint32_t present_clean_wholes;	/* the whole cache instead (at the threshold) */
 };
 
 /* (0.13) A present's ragged edges, copied by the CPU once its job has

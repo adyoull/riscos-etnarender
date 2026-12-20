@@ -42,6 +42,11 @@ struct drm_riscos_present
 #define DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64	0x200u	/* 64x64-pixel supertiles of 4x4 tiles */
 #define DRM_RISCOS_PRESENT_SRC_MULTI_PIPE	0x400u	/* (with one of the two above) split
 							   between two pixel pipes, top and bottom halves */
+/* (EtnaRender 0.23, asked by Strada) clean the source's bytes that the
+   rectangles read out of the processor's caches first (a cached import,
+   written by the CPU), by address, instead of a GEM_CPU_FINI of the
+   whole buffer. 0.22 and earlier refuse it (EINVAL): try, and fall back */
+#define DRM_RISCOS_PRESENT_CLEAN_SRC	0x800u
 #define DRM_IOCTL_RISCOS_PRESENT	_IOC (_IOC_WRITE, DRM_RISCOS_IOCTL_BASE, 0x04, sizeof (struct drm_riscos_present))
 /* the same with out_sync written back (EtnaRender) */
 #define DRM_IOCTL_RISCOS_PRESENT_FENCE	_IOC (_IOC_READ | _IOC_WRITE, DRM_RISCOS_IOCTL_BASE, 0x04, sizeof (struct drm_riscos_present))

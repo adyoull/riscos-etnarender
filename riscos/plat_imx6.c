@@ -698,6 +698,12 @@ plat_ticks (void)
 /* (0.11) *EtnaRender cache <KB>: from what size the whole cache is
    cleaned instead of the range (0: the kernel's threshold again) */
 uint32_t
+plat_cache_threshold (void)
+{
+  return cache_threshold ? cache_threshold : 1u << 20;
+}
+
+uint32_t
 imx6_cache_threshold (int set, uint32_t bytes)
 {
   if (set)

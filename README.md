@@ -6,7 +6,7 @@ in the DualLite and Solo), written after Linux's etnaviv driver. It is a
 GPU driver for [RISC3D](https://github.com/adyoull/riscos-risc3d), as
 V3DRender is for the Raspberry Pi 4.
 
-**Status: 0.22, 17 December 2026. Runs on real hardware.** Tested on
+**Status: 0.23, 20 December 2026. Runs on real hardware.** Tested on
 an R-Comp ARMX6 (i.MX6 Quad, GC2000 rev 5108, RISC OS 5.31) with
 riscos-mesa's etnaviv (Mesa 26.1.6) through RISC3D: OpenGL 2.1, OpenGL
 ES 2.0 and 1.1 programs draw on the GPU (ClassiCube, YSFlight,
@@ -51,6 +51,9 @@ Since the first runs:
   `*EtnaRender claimclean on|off`.
 - 0.22: `*EtnaRender gpuclock 1|2|4|8` divides the GPU's clock (less
   current on the i.MX6's PU rail).
+- 0.23: presents can clean just the source rectangles they read out of
+  the CPU's caches (`DRM_RISCOS_PRESENT_CLEAN_SRC`, and RISC3D 0.17's
+  `CPU_WROTE`); RISC3D 0.17's Wait, GPUCaps and Release (reasons 12-14).
 
 The SWI chunk (&5B040) and error block (&824000) are EtnaRender's own,
 allocated by RISC OS Allocations on 17 December 2026 (0.20 moved to

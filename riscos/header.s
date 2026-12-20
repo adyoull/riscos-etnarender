@@ -30,7 +30,7 @@ module_start:
 	.word	flags - module_start
 
 title:	.asciz	"EtnaRender"
-help:	.asciz	"EtnaRender\t0.22 (17 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
+help:	.asciz	"EtnaRender\t0.23 (20 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
 swi_names:
 	.asciz	"EtnaRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
 	.align	2

@@ -25,6 +25,7 @@ void mod_service (regs *r);
 oserror *mod_command (int index, const char *tail, int argc);
 
 /* Calls a SWI (the X bit is added): r->r[0..9] in and out. */
+int escape_pending (void);		/* (EtnaRender 0.23) */
 oserror *swix_regs (unsigned swi, regs *r);
 
 #define OS_WriteC		0x00

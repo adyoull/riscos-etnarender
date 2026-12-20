@@ -123,6 +123,15 @@ swix_regs:
 	movvc	r0, #0
 	ldmfd	sp!, {r1, r4-r11, pc}
 
+@ (EtnaRender 0.23) int escape_pending(void): 1 if an Escape condition
+@ is pending (XOS_ReadEscapeState: C set), else 0
+	.global	escape_pending
+escape_pending:
+	swi	0x2002C				@ XOS_ReadEscapeState
+	movcc	r0, #0
+	movcs	r0, #1
+	mov	pc, lr
+
 	.pushsection .data.got_base, "aw"
 	.align	2
 got_base:

@@ -1,0 +1,8 @@
+| PClean: after Check has passed (kit 23). Presents of a cached import
+| the CPU writes, the changed rectangle only: with CLEAN_SRC (EtnaRender
+| 0.23) every pixel must arrive; without it, stale cache lines may show.
+| Appends to Results.
+RMEnsure EtnaRender 0.23 Error Run Check first
+WimpSlot -min 12000K -max 12000K
+Run <Obey$Dir>.EtnaCheck presentclean -o <Obey$Dir>.Results
+EtnaRender { >> <Obey$Dir>.Results }

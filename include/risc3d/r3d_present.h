@@ -43,6 +43,30 @@ struct r3d_present
 #define R3D_PRESENT_VSYNC 1u
 #define R3D_PRESENT_SCALE 2u
 #define R3D_PRESENT_BILINEAR 4u
+/* RISC3D 0.17 (its unified spec, 20 Dec 2026; EtnaRender 0.23) */
+#define R3D_PRESENT_CPU_WROTE 8u	/* the CPU may have written the source: made visible first */
+#define R3D_PRESENT_FENCE 16u		/* a fence at offset 60 for RISC3D_Wait (EtnaRender: always) */
+
+#define R3D_DRIVER_WAIT 12		/* r1 = file, r2 = fence, r3 = timeout (cs; 0 polls, -1 for ever) */
+#define R3D_DRIVER_CAPS 13		/* r1 = file (or 0), r2 -> buffer, r3 = size -> r2 = bytes filled */
+#define R3D_DRIVER_RELEASE 14		/* r1 = file, r2 = a handle from RISC3D_Import */
+#define R3D_FLAG_WAIT_CAPS (1u << 9)	/* at RISC3D_Register: reasons 12, 13 and 14 answered */
+
+struct r3d_gpu_caps			/* 40 bytes; only ever added to at the end */
+{
+  uint32_t size;			/*  0: bytes filled */
+  uint32_t layouts;			/*  4: bit n: present takes R3D_LAYOUT n */
+  uint32_t formats;			/*  8: bit 0 ABGR8888, 1 XBGR8888, 2 ARGB8888, 3 XRGB8888, 4 RGB565 */
+  uint32_t present_flags;		/* 12: the R3D_PRESENT_* bits taken */
+  uint16_t align_x, align_y;		/* 16: the copy the GPU does in full, screen pixels */
+  uint32_t src_rows;			/* 20: a linear source's height a multiple of this (1: no rule) */
+  uint32_t src_pitch_align;		/* 24: bytes a linear source row a multiple of */
+  uint32_t page;			/* 28: RISC3D_Import's page size */
+  uint32_t features;			/* 32: bit 0 VSYNC queued; 1 sync objects; 2 FENCE + Wait;
+					   3 Import and Release; 4 -ESTALE; 5 may give -EBUSY;
+					   6 SCALE from a linear source */
+  uint32_t max_rects;			/* 36: most rectangles a present takes (0: no limit) */
+};
 
 #define R3D_LAYOUT_LINEAR 0
 #define R3D_LAYOUT_V3D_1 1		/* 1-2: V3D's UIF forms (names here EtnaRender's) */

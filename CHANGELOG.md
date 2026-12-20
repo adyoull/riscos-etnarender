@@ -1,5 +1,37 @@
 # Changes
 
+## 0.23 (20 December 2026) - clean only what a present reads; RISC3D 0.17
+
+Strada presents each browser frame from a cached import its CPU writes.
+Without cleaning, lines still dirty in L1/L2 reached the screen stale
+(8-pixel dashes in what had just changed); its CPU_FINI of the whole
+2-4 MB frame is over the 1 MB threshold, so the whole cache was cleaned
+every frame (2.4-3.3 ms).
+
+- **`DRM_RISCOS_PRESENT_CLEAN_SRC` (0x800)** on 'R' 4: the bytes the
+  rectangles read cleaned out of the caches just before the copy, by
+  address (a row at a time, or a rectangle's span when its rows cover
+  half the stride or more), in the caller's context; the whole cache
+  once only when the rectangles come to the threshold. Tiled sources:
+  the whole buffer. Write-combined buffers: nothing. 0.22 refused 0x800
+  (EINVAL), so a program can try it and fall back.
+- `*EtnaRender`: "sources cleaned: N presents (CLEAN_SRC): N ranges,
+  N KB; the whole cache N times". Stats words 103-106.
+- **RISC3D 0.17's driver side** (its unified spec of 20 December, "go
+  for your next version"): register flags bit 9 (&3E9); reason 9 takes
+  `R3D_PRESENT_CPU_WROTE` (8: the same cleaning as CLEAN_SRC) and
+  `R3D_PRESENT_FENCE` (16: the fence at 60, as always); a probe (handle
+  0, no rectangles) ignores the source's fields; reason 12 RISC3D_Wait
+  (the wait's own EINTR asked again; -EINTR only for Escape, through a
+  new `escape_pending` (XOS_ReadEscapeState)); reason 13 RISC3D_GPUCaps
+  (layouts &61/&1E1, formats &1F, flags &18, 16 x 4, features &0C,
+  max_rects 256; whole words only); reason 14 RISC3D_Release (GEM_CLOSE
+  of an import's handle). 'R' 4's probe with handle 0 no longer checks
+  the format either.
+- Kit 23: PClean (`EtnaCheck presentclean`): 300 changed rectangles of a
+  cached import the CPU writes, presented with CLEAN_SRC (every pixel
+  must arrive), then 300 without (stale lines shown, not a failure).
+
 ## Kit 22 (18 December 2026) - the YUV tiler (no module change: 0.22)
 
 riscos-ffmpeg asked whether ReelEGL could show the ARMX6's VPU pictures

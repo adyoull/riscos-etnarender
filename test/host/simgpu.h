@@ -48,6 +48,8 @@ struct simgpu
   /* (0.09) cached BOs */
   int no_cache;				/* plat_cache_ok says no */
   int cache_ops;			/* plat_cache_clean_inval calls */
+  uint32_t clean_off[64], clean_len[64];	/* (0.23) the last ranges cleaned in the program's memory */
+  int clean_n;
   uint8_t cached[SIM_AREA_PAGES];	/* pages mapped cached */
   int errors;				/* things a real GPU would have got wrong */
   char last_log[128];

@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 22		/* 0.22 */
+#define VERSION 23		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -76,7 +76,7 @@
 #define RISC3D_Register		0x5AF81		/* allocated 18 Nov 2026 */
 #define OS_SWINumberFromString	0x39
 #define TaskManager_TaskNameFromHandle 0x42680
-#define R3D_FLAGS (1u | 1u << 3 | 1u << 5 | 1u << 6 | 1u << 7 | R3D_FLAG_PRESENT)	/* a DRM device; hardware; statistics; (0.07) counters; (0.15) settings; (0.06) present, reserve, import */
+#define R3D_FLAGS (1u | 1u << 3 | 1u << 5 | 1u << 6 | 1u << 7 | R3D_FLAG_PRESENT | R3D_FLAG_WAIT_CAPS)	/* a DRM device; hardware; statistics; (0.07) counters; (0.15) settings; (0.06) present, reserve, import */
 #define OS_AddCallBack		0x54	/* (0.15) */
 #define OS_RemoveCallBack	0x5F
 #define OS_ReadMemMapInfo	0x51
@@ -851,6 +851,80 @@ driver_call_body (regs *r)
 	  : (unsigned) etna_import_r3d (dev, (int) r->r[1] - 1, r->r[2], r->r[3], r->r[4], &h, &iova);
 	r->r[1] = h;
 	r->r[2] = iova;
+	return 0;
+      }
+    case R3D_DRIVER_WAIT:
+      /* (0.23, RISC3D 0.17's RISC3D_Wait) r1 = file, r2 = a fence (a
+	 present's, or any etnaviv fence of the file's), r3 = timeout in cs
+	 (0 polls, -1 for ever) -> r0 = 0, -ETIMEDOUT (110), -EINTR (4:
+	 Escape only) or another negated errno. The program's own wait
+	 (OS_UpCall 6, as its other waits); the wait's own EINTR (it gave
+	 way to other threads) is asked again here. A reset ends the
+	 wait: its fences pass */
+      {
+	int f = (int) r->r[1] - 1;
+	uint32_t seq = r->r[2], cs = r->r[3];
+	int ret;
+	if (!inited || !etna_file_valid (dev, f))
+	  ret = -ETNA_EINVAL;
+	else if (!seq || etna_fence_done (dev, seq))
+	  ret = 0;
+	else if (cs == 0)
+	  ret = -ETNA_ETIMEDOUT;
+	else
+	  {
+	    uint32_t t = cs == 0xffffffffu ? 0x7fffffffu
+	      : plat_time_cs () + (cs > 0x3fffffffu ? 0x3fffffffu : cs);
+	    struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
+	    do
+	      {
+		ret = etna_wait_fence_file (dev, f, seq, &ts);
+		if (ret == -ETNA_EINTR && escape_pending ())
+		  break;
+	      }
+	    while (ret == -ETNA_EINTR);
+	  }
+	r->r[0] = (unsigned) ret;
+	return 0;
+      }
+    case R3D_DRIVER_CAPS:
+      /* (0.23, RISC3D 0.17's RISC3D_GPUCaps) r1 = file (or 0), r2 ->
+	 buffer, r3 = its size -> r0 = 0, r2 = bytes filled (whole words) */
+      {
+	struct r3d_gpu_caps c;
+	memset (&c, 0, sizeof c);
+	c.layouts = 1u << R3D_LAYOUT_LINEAR | 1u << R3D_LAYOUT_VIV_TILED | 1u << R3D_LAYOUT_VIV_SUPERTILED;
+	if (inited && dev->identity.pixel_pipes >= 2)
+	  c.layouts |= 1u << R3D_LAYOUT_VIV_SPLIT_TILED | 1u << R3D_LAYOUT_VIV_SPLIT_SUPERTILED;
+	c.formats = 0x1f;		/* ABGR, XBGR, ARGB, XRGB 8888, RGB565 */
+	c.present_flags = R3D_PRESENT_CPU_WROTE | R3D_PRESENT_FENCE;
+	c.align_x = 16, c.align_y = 4;	/* the RS's 16 x 4 blocks; the edges by the CPU */
+	c.src_rows = 1;
+	c.src_pitch_align = 1;
+	c.page = 4096;
+	c.features = 1u << 2 | 1u << 3;	/* FENCE + Wait; Import and Release */
+	c.max_rects = ETNA_PRESENT_MAX_RECTS;
+	uint32_t n = (r->r[3] < sizeof c ? r->r[3] : sizeof c) & ~3u;
+	if (n && !r->r[2])
+	  {
+	    r->r[0] = (unsigned) -ETNA_EFAULT;
+	    return 0;
+	  }
+	c.size = n;
+	memcpy ((void *) r->r[2], &c, n);
+	r->r[0] = 0;
+	r->r[2] = n;
+	return 0;
+      }
+    case R3D_DRIVER_RELEASE:
+      /* (0.23, RISC3D 0.17's RISC3D_Release) r1 = file, r2 = a handle
+	 from RISC3D_Import -> r0 = 0 or a negated errno. As GEM_CLOSE:
+	 the GPU's last use of the memory ends first (up to 2 s) */
+      {
+	int f = (int) r->r[1] - 1;
+	struct drm_gem_close gc = { r->r[2], 0 };
+	r->r[0] = !inited || !etna_file_valid (dev, f) ? (unsigned) -ETNA_EINVAL
+	  : (unsigned) etna_ioctl (dev, f, DRM_IOCTL_GEM_CLOSE, &gc);
 	return 0;
       }
     }
@@ -2039,6 +2113,16 @@ mod_command_body (int index, const char *tail, int argc)
   write0 (" dropped for a new screen mode)");
   newline ();
   line ("  waits for the GPU:   ", s->present_waits);
+  write0 ("  sources cleaned:     ");	/* (0.23) CLEAN_SRC */
+  write_dec (s->present_cleans);
+  write0 (" presents (CLEAN_SRC): ");
+  write_dec (s->present_clean_ranges);
+  write0 (" ranges, ");
+  write_dec (s->present_clean_kb);
+  write0 (" KB; the whole cache ");
+  write_dec (s->present_clean_wholes);
+  write0 (" times");
+  newline ();
   write0 ("  screen mapped:       ");
   write_dec (s->screen_maps);
   write0 (" times; its address found ");

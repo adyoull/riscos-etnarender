@@ -1304,12 +1304,12 @@ def main():
     # the vector and RISC3D
     check(m.vector and m.vector[0] == 41 and (1, 41) in m.hal_calls, "device 41 claimed and enabled")
     d = m.risc3d
-    check(d is not None and d["flags"] == 0x1E9 and d["ioctl"] == 0x5B043 and d["drm"] == "etnaviv",
+    check(d is not None and d["flags"] == 0x3E9 and d["ioctl"] == 0x5B043 and d["drm"] == "etnaviv",
           "registered with RISC3D (&5AF81) as a DRM device with hardware text, statistics, counters (%s)" % d)
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 22 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 23 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1793,7 +1793,7 @@ def first_use():
     check(not m.areas and m.vector is None and not m.hal_calls, "at load: no memory areas, no interrupt")
     check(m.gpc_writes and m.ccm[0x18] == 0x0C020204, "... the power and clock are on")
     check(m.gpu_resets == 0 and not m.fe_running and not m.gpu_errors, "... the core read, not reset or started")
-    check(m.risc3d is not None and m.risc3d["flags"] == 0x1E9, "... registered with RISC3D")
+    check(m.risc3d is not None and m.risc3d["flags"] == 0x3E9, "... registered with RISC3D")
     check(m.vars.get("EtnaRender$Step") == "ready", "EtnaRender$Step says ready")
     steps = [l.split(": ", 1)[1] for l in log().splitlines()]
     check(steps[:3] == ["1 checks", "options: NoWFI Log RAM::0.$.EtnaLog", "RISC OS calls this machine: " + (m.name or "")],
@@ -1803,7 +1803,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.22: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.23: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2585,6 +2585,41 @@ def presents():
     check(r3d(sync=(5, 0), rects=[rect])[0] == -22, "a sync object: -EINVAL")
     check(r3d(reason=11)[0] == -22, "reason 11 with a present's arguments: -EINVAL (0.15: imports are taken)")
 
+    # (0.23) RISC3D 0.17: flags bit 9; CPU_WROTE and FENCE taken, others
+    # still refused; the probe ignores the source's fields
+    check(d["flags"] & 0x200, "(0.23) registered with reasons 12-14 (flags bit 9)")
+    res, fence, at60 = r3d(flags=0x18, rects=[rect])
+    check(res == 0 and fence and at60 == fence and wait_fence(mod, f, fence, 50) == 0,
+          "(0.23) CPU_WROTE | FENCE: taken, the fence at 60 (%d)" % res)
+    check(r3d(flags=0x20, rects=[rect])[0] == -22, "(0.23) an unknown flag (32): still -EINVAL")
+    check(r3d(handle=0, fmt=0xDEADBEEF, layout=99, w=0, hh=0)[:2] == (0, 0),
+          "(0.23) a probe with handle 0: the source's fields ignored")
+    # reason 13: the caps, whole and short
+    CAPS = SCRATCH + 0x7C00
+    m.uc.mem_write(CAPS, b"\xEE" * 64)
+    o, v, _ = m.call(d["entry"], {0: 13, 1: f, 2: CAPS, 3: 64, 12: d["r12"]})
+    c = struct.unpack("<4I2H5I", bytes(m.uc.mem_read(CAPS, 40)))
+    check(not v and o[0] == 0 and o[2] == 40 and c[0] == 40 and c[1] in (0x61, 0x1E1) and c[2] == 0x1F
+          and c[3] == 0x18 and c[4:6] == (16, 4) and c[6:9] == (1, 1, 4096) and c[9] == 0x0C and c[10] == 256
+          and bytes(m.uc.mem_read(CAPS + 40, 4)) == b"\xEE" * 4,
+          "(0.23) reason 13: the caps (%s)" % (c,))
+    m.uc.mem_write(CAPS, b"\xEE" * 64)
+    o, v, _ = m.call(d["entry"], {0: 13, 1: 0, 2: CAPS, 3: 10, 12: d["r12"]})
+    check(not v and o[0] == 0 and o[2] == 8 and m.word(CAPS) == 8 and bytes(m.uc.mem_read(CAPS + 8, 4)) == b"\xEE" * 4,
+          "(0.23) ... a 10-byte buffer: two whole words, no file needed")
+    # reason 12: a fence that has passed; one that hasn't, polled
+    o, v, _ = m.call(d["entry"], {0: 12, 1: f, 2: fence, 3: 0, 12: d["r12"]})
+    check(not v and o[0] == 0, "(0.23) reason 12: a passed fence: 0")
+    m.fe_auto = False
+    r9, fence2 = submit(mod, f, [NOP, 0])
+    o, v, _ = m.call(d["entry"], {0: 12, 1: f, 2: fence2, 3: 0, 12: d["r12"]})
+    check(not v and r9 == 0 and o[0] == (1 << 32) - 110, "(0.23) ... a fence not yet passed, polled: -ETIMEDOUT")
+    m.run_fe()
+    m.fe_auto = True
+    check(wait_fence(mod, f, fence2, 50) == 0, "(0.23) ... and then it passes")
+    o, v, _ = m.call(d["entry"], {0: 12, 1: 999, 2: 1, 3: 0, 12: d["r12"]})
+    check(not v and o[0] == (1 << 32) - 22, "(0.23) ... not a file: -EINVAL")
+
     # (0.15) reason 10: RISC3D_Reserve, r2 bytes, r3 flags (1 now)
     o, v, _ = m.call(d["entry"], {0: 10, 1: f, 2: 2 << 20, 3: 1, 12: d["r12"]})
     check(not v and o[0] == 0 and o[1] >= 2048, "reason 10: 2 MB reserved now (%d, %d KB)" % (o[0], o[1]))
@@ -2720,6 +2755,13 @@ def presents():
     check(m.word(ent) == 0x38000000, "... the GPU's page table points at its page (&%X)" % m.word(ent))
     o, v, _ = m.call(d["entry"], {0: 11, 1: f, 2: USER + 2, 3: 4096, 4: 0, 12: d["r12"]})
     check(not v and o[0] == (1 << 32) - 22, "... not page-aligned: -EINVAL")
+    # (0.23) reason 14: RISC3D_Release, the import's handle given back
+    o, v, _ = m.call(d["entry"], {0: 11, 1: f, 2: USER + 8192, 3: 4096, 4: 1, 12: d["r12"]})
+    rh = o[1]
+    o, v, _ = m.call(d["entry"], {0: 14, 1: f, 2: rh, 12: d["r12"]})
+    check(not v and rh and o[0] == 0, "(0.23) reason 14: an import released (handle %d)" % rh)
+    o, v, _ = m.call(d["entry"], {0: 14, 1: f, 2: rh, 12: d["r12"]})
+    check(not v and o[0] != 0, "(0.23) ... and not twice (%d)" % (o[0] - (1 << 32)))
     blk = SCRATCH + 0x7E00
     m.uc.mem_write(blk, struct.pack("<3I", 0, USER, 0x38000000))
     m.call(mod.base + mod.service, {0: 0, 1: 0x8E, 2: blk, 3: 1, 12: m.pw})
@@ -2730,7 +2772,7 @@ def presents():
     check(m.word(ent) == 0x3A000000, "a page moved: the table follows (&%X)" % m.word(ent))
     m.output = ""
     mod.command("EtnaRender")
-    check("Imports:               2 taken; RISC OS moved their pages 1 times (2 pages)" in m.output,
+    check("Imports:               3 taken; RISC OS moved their pages 1 times (2 pages)" in m.output,  # (0.23: one more, released)
           "*EtnaRender: the imports\n" + "".join(l + "\n" for l in m.output.splitlines() if "Imports" in l))
 
     # the status

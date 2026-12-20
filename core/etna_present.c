@@ -678,6 +678,13 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
       goto out;
     }
   ret = check_screen (gpu, &scr);
+  /* (0.23, RISC3D 0.17) handle 0 and no rectangles: a probe of the
+     screen alone; the source's fields are ignored */
+  if (!ret && !n && !p->handle)
+    {
+      gpu->stats.present_checks++;
+      goto out;
+    }
   if (!ret)
     ret = check_source (gpu, f, p, &s);
   if (ret)
@@ -997,6 +1004,104 @@ _Static_assert (sizeof (struct etna_present_rect) == sizeof (struct drm_riscos_p
 		&& offsetof (struct etna_present_rect, src_y) == offsetof (struct drm_riscos_present_rect, src_y),
 		"the request's rectangles are the driver's");
 
+/* (0.23) CLEAN_SRC: the bytes of a raster source the rectangles read,
+   cleaned (and invalidated) out of the CPU's caches by address, in the
+   caller's context (an import's addresses are the program's own): a row
+   at a time, or a rectangle's whole span when its rows cover most of
+   the stride; the whole cache once, instead, when they come to the
+   threshold or more. Nothing for a buffer the CPU doesn't cache. Tiled
+   sources: the whole buffer (by address, or the whole cache). */
+static int
+present_clean (struct etna_dev *gpu, int f, uint32_t handle, int raster, uint32_t width, uint32_t height,
+	       uint32_t stride, const struct drm_riscos_present_rect *r, uint32_t n)
+{
+  int bo = etna_lookup_bo (gpu, f, handle);
+  if (bo < 0)
+    return -ETNA_ENOENT;
+  struct etna_bo *b = &gpu->bos[bo];
+  if (!b->cached)
+    return 0;
+  const char *cpu = etna_bo_cpu (gpu, bo);
+  uint32_t size = b->npages * ETNA_PAGE;
+  if (!cpu)
+    return 0;
+  gpu->stats.present_cleans++;
+  if (n > 256)
+    n = 256;
+  if (!r)
+    return -ETNA_EFAULT;
+  /* what the rectangles read, clipped to the source */
+  uint64_t total = 0;
+  if (raster && stride)
+    for (uint32_t i = 0; i < n; i++)
+      {
+	int32_t x0 = r[i].src_x, y0 = r[i].src_y, x1 = x0 + r[i].width, y1 = y0 + r[i].height;
+	x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0;
+	x1 = x1 > (int32_t) width ? (int32_t) width : x1;
+	y1 = y1 > (int32_t) height ? (int32_t) height : y1;
+	if (x1 > x0 && y1 > y0)
+	  total += (uint64_t) (y1 - y0) * (uint32_t) (x1 - x0) * 4;
+      }
+  else
+    total = size;
+  if (total >= plat_cache_threshold ())
+    {
+      plat_cache_clean_inval (gpu, cpu, size);	/* the whole cache */
+      gpu->stats.present_clean_wholes++;
+      return 0;
+    }
+  if (!raster || !stride)
+    {
+      plat_cache_clean_inval (gpu, cpu, size);
+      gpu->stats.present_clean_ranges++;
+      gpu->stats.present_clean_kb += size >> 10;
+      return 0;
+    }
+  for (uint32_t i = 0; i < n; i++)
+    {
+      int32_t x0 = r[i].src_x, y0 = r[i].src_y, x1 = x0 + r[i].width, y1 = y0 + r[i].height;
+      x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0;
+      x1 = x1 > (int32_t) width ? (int32_t) width : x1;
+      y1 = y1 > (int32_t) height ? (int32_t) height : y1;
+      if (x1 <= x0 || y1 <= y0)
+	continue;
+      uint32_t row = (uint32_t) (x1 - x0) * 4;
+      uint64_t first = (uint64_t) y0 * stride + (uint32_t) x0 * 4;
+      uint64_t span_end = (uint64_t) (y1 - 1) * stride + (uint32_t) x1 * 4;
+      if (span_end > size)
+	span_end = size;
+      if (first >= span_end)
+	continue;
+      if (row * 2 >= stride || y1 - y0 == 1)
+	{
+	  plat_cache_clean_inval (gpu, cpu + first, (uint32_t) (span_end - first));
+	  gpu->stats.present_clean_ranges++;
+	  gpu->stats.present_clean_kb += (uint32_t) ((span_end - first) >> 10);
+	}
+      else
+	for (int32_t y = y0; y < y1; y++)
+	  {
+	    uint64_t a = (uint64_t) y * stride + (uint32_t) x0 * 4;
+	    if (a + row > size)
+	      break;
+	    plat_cache_clean_inval (gpu, cpu + a, row);
+	    gpu->stats.present_clean_ranges++;
+	  }
+      if (!(row * 2 >= stride || y1 - y0 == 1))
+	gpu->stats.present_clean_kb += (uint32_t) (((uint64_t) row * (uint32_t) (y1 - y0)) >> 10);
+    }
+  return 0;
+}
+
+static int
+present_clean_src (struct etna_dev *gpu, int f, const struct drm_riscos_present *p)
+{
+  int raster = !(p->flags & (DRM_RISCOS_PRESENT_SRC_TILED_4X4 | DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64
+			     | DRM_RISCOS_PRESENT_SRC_UIF));
+  return present_clean (gpu, f, p->handle, raster, p->width, p->height, p->uif_height_or_stride,
+			uptr (p->rects), p->rect_count);
+}
+
 int
 etna_present_ioctl (struct etna_dev *gpu, int f, struct drm_riscos_present *p)
 {
@@ -1006,8 +1111,10 @@ etna_present_ioctl (struct etna_dev *gpu, int f, struct drm_riscos_present *p)
   p->out_sync = 0;
   if (p->flags & DRM_RISCOS_PRESENT_VSYNC)
     ret = -ETNA_EOPNOTSUPP;
-  else if ((p->flags & ~layouts) || p->in_sync)
+  else if ((p->flags & ~(layouts | DRM_RISCOS_PRESENT_CLEAN_SRC)) || p->in_sync)
     ret = -ETNA_EINVAL;
+  if (!ret && (p->flags & DRM_RISCOS_PRESENT_CLEAN_SRC) && p->rect_count)
+    ret = present_clean_src (gpu, f, p);	/* (0.23) */
   if (ret)
     {
       gpu->stats.presents++;
@@ -1050,9 +1157,14 @@ etna_present_r3d (struct etna_dev *gpu, int f, struct r3d_present *p, uint32_t *
   };
   if (!ret && (b.flags & R3D_PRESENT_VSYNC))
     ret = -ETNA_EOPNOTSUPP;
-  else if (!ret && (b.flags || b.in_sync || b.out_sync))
+  else if (!ret && ((b.flags & ~(R3D_PRESENT_CPU_WROTE | R3D_PRESENT_FENCE)) || b.in_sync || b.out_sync))
     ret = -ETNA_EINVAL;		/* SCALE, BILINEAR, unknown; no sync objects here */
-  if (!ret)
+  /* (0.23, RISC3D 0.17) a probe (handle 0, no rectangles) looks at the
+     screen alone: the layout, format and sizes aren't checked */
+  int probe = !ret && !b.handle && !b.rect_count;
+  if (probe)
+    src.format = 0, src.width = src.height = src.stride = 0;
+  if (!ret && !probe)
     switch (b.layout)
       {
       case R3D_LAYOUT_LINEAR:
@@ -1084,6 +1196,20 @@ etna_present_r3d (struct etna_dev *gpu, int f, struct r3d_present *p, uint32_t *
       default:
 	ret = -ETNA_EINVAL;		/* V3D's UIF, VC4's, anything else */
       }
+  if (ret)
+    {
+      gpu->stats.presents++;
+      gpu->stats.present_refused++;
+      return ret;
+    }
+  /* (0.23, RISC3D 0.17) CPU_WROTE: the bytes the rectangles read
+     cleaned out of the CPU's caches first, by address (the program's
+     own, so in its context; the ARMops reach every core's cache, after
+     the 764369 DSB), as 'R' 4's CLEAN_SRC. FENCE: the fence goes back
+     at offset 60, as it always has here */
+  if ((b.flags & R3D_PRESENT_CPU_WROTE) && b.rect_count && b.handle)
+    ret = present_clean (gpu, f, b.handle, b.layout == R3D_LAYOUT_LINEAR, b.width, b.height, b.pitch,
+			 uptr (b.rects), b.rect_count);
   if (ret)
     {
       gpu->stats.presents++;

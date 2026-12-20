@@ -1456,7 +1456,7 @@ test_present (void)
   p.flags = DRM_RISCOS_PRESENT_VSYNC;
   CHECK (present (f, &p, 0) == -ETNA_EOPNOTSUPP);
   static const uint32_t badflags[] = { DRM_RISCOS_PRESENT_SRC_UIF, DRM_RISCOS_PRESENT_SRC_UIF_XOR,
-    DRM_RISCOS_PRESENT_SCALE, DRM_RISCOS_PRESENT_LINEAR, 0x800, DRM_RISCOS_PRESENT_SRC_MULTI_PIPE };
+    DRM_RISCOS_PRESENT_SCALE, DRM_RISCOS_PRESENT_LINEAR, 0x1000 /* (0.23: 0x800 is CLEAN_SRC, which 0.22 refused) */, DRM_RISCOS_PRESENT_SRC_MULTI_PIPE };
   for (unsigned i = 0; i < sizeof badflags / sizeof badflags[0]; i++)
     {
       p = base, p.rects = (uintptr_t) r, p.rect_count = 1, p.flags = badflags[i];
@@ -2291,6 +2291,105 @@ test_import (void)
   CHECK (gpu->stats.imports == 3 && sim.errors == 0);
 }
 
+/* (0.23) DRM_RISCOS_PRESENT_CLEAN_SRC (Strada's ask, 20 Dec 2026): a
+   cached import the CPU wrote, presented; only the bytes the rectangles
+   read cleaned, by address, before the copy */
+static void
+test_present_clean_src (void)
+{
+  start ();
+  CHECK (etna_init (gpu) == 0);
+  int f = etna_open (gpu, 0);
+  screen (320, 240, 1280, 4, 1, 0, 0);
+  sim.user_mem = aligned_alloc (ETNA_PAGE, SIM_USER_BYTES);
+  memset (sim.user_mem, 0x55, SIM_USER_BYTES);
+  memset (sim.user_pa, 0, sizeof sim.user_pa);
+  uint32_t sw = 256, sh = 64, stride = 1024;
+  struct drm_etnaviv_gem_userptr up = { (uintptr_t) sim.user_mem, stride * sh, ETNA_USERPTR_READ, 0 };
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up) == 0 && up.handle);
+  struct drm_riscos_present p;
+  struct drm_riscos_present_rect r[2];
+  memset (&p, 0, sizeof p);
+  p.handle = up.handle, p.format = DRM_FORMAT_XBGR8888, p.width = sw, p.height = sh;
+  p.uif_height_or_stride = stride, p.flags = DRM_RISCOS_PRESENT_CLEAN_SRC;
+  p.rects = (uintptr_t) r;
+
+  /* a narrow rectangle: its rows, one range each */
+  r[0] = (struct drm_riscos_present_rect) { 0, 0, 16, 8, 8, 4 };
+  p.rect_count = 1;
+  sim.clean_n = 0;
+  CHECK (present (f, &p, 0) == 0 && p.out_sync);
+  CHECK (sim.clean_n == 8 && sim.clean_off[0] == 4 * stride + 32 && sim.clean_len[0] == 64
+	 && sim.clean_off[7] == 11 * stride + 32);
+  CHECK (gpu->stats.present_cleans == 1 && gpu->stats.present_clean_ranges == 8);
+  CHECK (wait_fence (f, p.out_sync, 10) == 0);
+
+  /* rows covering most of the stride: one span */
+  r[0] = (struct drm_riscos_present_rect) { 0, 0, 200, 10, 0, 20 };
+  r[1] = (struct drm_riscos_present_rect) { 0, 100, 1, 1, 255, 63 };	/* one pixel: one range */
+  p.rect_count = 2;
+  sim.clean_n = 0;
+  CHECK (present (f, &p, 0) == 0);
+  CHECK (sim.clean_n == 2 && sim.clean_off[0] == 20 * stride && sim.clean_len[0] == 9 * stride + 800
+	 && sim.clean_off[1] == 63 * stride + 255 * 4 && sim.clean_len[1] == 4);
+  CHECK (wait_fence (f, p.out_sync, 10) == 0);
+
+  /* clipped to the source: a rectangle off its edge cleans nothing */
+  r[0] = (struct drm_riscos_present_rect) { 0, 0, 16, 16, 300, 0 };
+  p.rect_count = 1;
+  sim.clean_n = 0;
+  present (f, &p, 0);
+  CHECK (sim.clean_n == 0);
+
+  /* a buffer of the driver's own (write-combined): no cleaning */
+  uint32_t *cpu;
+  uint32_t h = new_bo (f, stride * sh, &cpu);
+  p.handle = h;
+  r[0] = (struct drm_riscos_present_rect) { 0, 0, 16, 8, 0, 0 };
+  int ops = sim.cache_ops;
+  CHECK (present (f, &p, 0) == 0 && sim.cache_ops == ops);
+  CHECK (wait_fence (f, p.out_sync, 10) == 0);
+
+  /* at the threshold or more: the whole cache once (1 MB source, all of it) */
+  uint32_t bw = 512, bh = 520, bstride = 2048;
+  struct drm_etnaviv_gem_userptr up2 = { (uintptr_t) sim.user_mem + ETNA_PAGE * 16 * 4, bstride * bh,
+					  ETNA_USERPTR_READ, 0 };
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up2), &up2) == 0);
+  p.handle = up2.handle, p.width = bw, p.height = bh, p.uif_height_or_stride = bstride;
+  r[0] = (struct drm_riscos_present_rect) { 0, 0, 320, 240, 0, 0 };
+  r[1] = (struct drm_riscos_present_rect) { 0, 0, 512, 400, 0, 100 };
+  p.rect_count = 2;
+  uint32_t wholes = gpu->stats.present_clean_wholes;
+  sim.clean_n = 0;
+  CHECK (present (f, &p, 0) == 0 && gpu->stats.present_clean_wholes == wholes + 1 && sim.clean_n == 1);
+  CHECK (wait_fence (f, p.out_sync, 10) == 0);
+
+  /* (RISC3D 0.17) reason 9's flags (its rectangles are a 32-bit
+     pointer: the emulator test presents through it) */
+  {
+    struct r3d_present b;
+    uint32_t fence = 0;
+    memset (&b, 0, sizeof b);
+    b.size = 64, b.handle = up.handle, b.format = DRM_FORMAT_XBGR8888, b.layout = R3D_LAYOUT_LINEAR;
+    b.pitch = stride, b.width = sw, b.height = sh, b.flags = R3D_PRESENT_CPU_WROTE | R3D_PRESENT_FENCE;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == 0 && fence == 0);	/* no rectangles: a check */
+    b.flags = 32;			/* unknown: refused */
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == -ETNA_EINVAL);
+    memset (&b, 0, sizeof b);		/* the probe: handle 0, nothing else looked at */
+    b.size = 64, b.format = 0xdeadbeef, b.layout = 99;
+    CHECK (etna_present_r3d (gpu, f, &b, &fence) == 0 && fence == 0);
+  }
+
+  /* other unknown flags: still refused, as 0.22 refuses this one */
+  p.flags = DRM_RISCOS_PRESENT_CLEAN_SRC | 0x1000u;
+  CHECK (present (f, &p, 0) == -ETNA_EINVAL);
+  etna_close (gpu, f);
+  etna_fini (gpu);
+  free (sim.user_mem);
+  sim.user_mem = 0;
+  CHECK (sim.errors == 0);
+}
+
 int
 main (void)
 {
@@ -2311,6 +2410,7 @@ main (void)
   test_command_memory ();
   test_upcalls_off ();
   test_import ();
+  test_present_clean_src ();
   printf ("sim: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

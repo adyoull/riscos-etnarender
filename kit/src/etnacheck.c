@@ -1763,12 +1763,94 @@ yuv_test (void)
 	  && stats[ST_BUS_ERRORS] == 0, "no timeouts, resets, MMU faults or bus errors");
 }
 
+/* (kit 23, EtnaRender 0.23) DRM_RISCOS_PRESENT_CLEAN_SRC, Strada's ask:
+   a cached import the CPU writes (as Strada's frame memory), with only
+   the rectangle that changed presented each round. With CLEAN_SRC the
+   driver cleans what the rectangle reads out of the caches first, and
+   every pixel on the screen must be the new colour; without it (0.22's
+   way when the program makes no CPU_FINI), lines still dirty in the
+   caches reach the screen stale, as the dashes Strada's owner saw. */
+#define PC_W 256
+#define PC_H 128
+static void
+present_clean_test (void)
+{
+  say ("Presents of a cached import the CPU writes (kit 23): CLEAN_SRC\n");
+  const char *e = sys_screen (&scr.base, &scr.stride, &scr.width, &scr.height, &scr.bpp,
+			      &scr.rgb, &scr.is565);
+  if (!result (!e, e ? e : "the screen's mode read") || !result (scr.bpp == 4, "a 32 bpp screen"))
+    return;
+  uint32_t *mem = sys_user_memory (PC_W * PC_H * 4);
+  if (!result (mem != 0, "memory for the source"))
+    return;
+  for (uint32_t i = 0; i < PC_W * PC_H; i++)
+    mem[i] = src_word (pat (i % PC_W, i / PC_W));
+  struct drm_etnaviv_gem_userptr up = { (uintptr_t) mem, PC_W * PC_H * 4, ETNA_USERPTR_READ, 0 };
+  if (!result (io (IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up) == 0 && up.handle, "the memory imported"))
+    return;
+  const uint32_t X0 = 64, Y0 = 64;
+  dirty (X0, Y0, PC_W, PC_H);
+  counters ("before");
+  unsigned seed = 12345;
+  for (int phase = 0; phase < 2; phase++)
+    {
+      uint32_t wrong = 0, wrong_rounds = 0, pixels = 0, refused = 0;
+      for (int k = 0; k < 300; k++)
+	{
+	  seed = seed * 1103515245u + 12345u;
+	  uint32_t rw = 8 + (seed >> 8) % 57, rh = 1 + (seed >> 16) % 32;
+	  uint32_t rx = (seed >> 4) % (PC_W - rw), ry = (seed >> 20) % (PC_H - rh);
+	  uint32_t colour = pat ((uint32_t) k, (uint32_t) phase);
+	  for (uint32_t y = ry; y < ry + rh; y++)
+	    for (uint32_t x = rx; x < rx + rw; x++)
+	      mem[y * PC_W + x] = src_word (colour);
+	  struct drm_riscos_present_rect r = { (int32_t) (X0 + rx), (int32_t) (Y0 + ry), (int32_t) rw,
+					       (int32_t) rh, (int32_t) rx, (int32_t) ry };
+	  struct drm_riscos_present p;
+	  memset (&p, 0, sizeof p);
+	  p.handle = up.handle, p.format = src_format (), p.width = PC_W, p.height = PC_H;
+	  p.uif_height_or_stride = PC_W * 4, p.rect_count = 1, p.rects = (uintptr_t) &r;
+	  p.flags = phase == 0 ? DRM_RISCOS_PRESENT_CLEAN_SRC : 0;
+	  if (io (DRM_IOCTL_RISCOS_PRESENT_FENCE, &p))
+	    {
+	      refused++;
+	      continue;
+	    }
+	  if (p.out_sync)
+	    wait_fence (p.out_sync, 300);
+	  uint32_t bad = 0, want = scr_colour (colour);
+	  for (uint32_t y = 0; y < rh; y++)
+	    for (uint32_t x = 0; x < rw; x++)
+	      bad += scr_px (X0 + rx + x, Y0 + ry + y) != want;
+	  wrong += bad;
+	  wrong_rounds += bad != 0;
+	  pixels += rw * rh;
+	}
+      say ("  %s: 300 rounds, %u pixels, %u wrong in %u rounds; %u refused\n",
+	   phase == 0 ? "with CLEAN_SRC" : "without (no cleaning: stale lines show)",
+	   (unsigned) pixels, (unsigned) wrong, (unsigned) wrong_rounds, (unsigned) refused);
+      if (phase == 0)
+	{
+	  result (!refused, "every present with CLEAN_SRC taken (EtnaRender 0.23 or later)");
+	  result (!wrong, "every changed pixel reached the screen");
+	}
+    }
+  counters ("after");
+  close_bo (up.handle);
+  e = sys_redraw (dirty_x0, dirty_y0, dirty_x1 - dirty_x0, dirty_y1 - dirty_y0);
+  if (e)
+    say ("  (the screen not redrawn: %s)\n", e);
+  result (stats[ST_TIMEOUTS] == 0 && stats[ST_RESETS] == 0 && stats[ST_MMU_FAULTS] == 0
+	  && stats[ST_BUS_ERRORS] == 0, "no timeouts, resets, MMU faults or bus errors");
+}
+
 int
 main (int argc, char **argv)
 {
   int hang = 0, platform = 0, presents = 0, speeds = 0, splits = 0, extras = 0;
   unsigned coherence = 0;		/* (kit 18) seconds */
   int yuv = 0;				/* (kit 22) */
+  int pclean = 0;			/* (kit 23) */
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
       hang = 1;
@@ -1786,6 +1868,8 @@ main (int argc, char **argv)
       yuv = 1;
     else if (!strcmp (argv[i], "yuvprobe"))
       yuv = 2;
+    else if (!strcmp (argv[i], "presentclean"))
+      pclean = 1;
     else if (!strcmp (argv[i], "coherence"))
       {
 	coherence = 60;
@@ -1808,7 +1892,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 22)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 23)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
@@ -1894,6 +1978,11 @@ main (int argc, char **argv)
   if (extras)
     {
       extras_test (extras == 2);
+      goto done;
+    }
+  if (pclean)
+    {
+      present_clean_test ();
       goto done;
     }
   if (yuv)
@@ -2007,7 +2096,7 @@ done:
     sys_close (file);
   say ("\n");
   sys_status ();
-  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : presents ? " present" : speeds ? " speed" : splits ? " split" : extras ? " extras" : coherence ? " coherence" : yuv ? " yuv" : "",
+  say ("EtnaCheck%s: %d passed, %d failed\n", hang ? " hang" : presents ? " present" : speeds ? " speed" : splits ? " split" : extras ? " extras" : coherence ? " coherence" : yuv ? " yuv" : pclean ? " presentclean" : "",
        passed, failed);
   if (out)
     fclose (out);

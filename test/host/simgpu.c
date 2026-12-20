@@ -793,6 +793,12 @@ plat_cache_ok (void)
   return !sim.no_cache;
 }
 
+uint32_t
+plat_cache_threshold (void)
+{
+  return 1u << 20;
+}
+
 /* (0.09) the range must be within the area, on cached pages, whole pages */
 void
 plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)
@@ -803,8 +809,12 @@ plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)
   if (sim.user_mem && (const uint8_t *) p >= sim.user_mem && (const uint8_t *) p < sim.user_mem + SIM_USER_BYTES)
     {
       uintptr_t u = (uintptr_t) ((const uint8_t *) p - sim.user_mem);
-      if (u % 4096 || bytes % 4096 || u + bytes > SIM_USER_BYTES)
-	bad ("a cache clean not over whole pages of the program's memory", (uint32_t) u);
+      /* (0.23) any range of it (a present's CLEAN_SRC cleans what its
+	 rectangles read) */
+      if (u + bytes > SIM_USER_BYTES || !bytes)
+	bad ("a cache clean outside the program's memory", (uint32_t) u);
+      if (sim.clean_n < 64)
+	sim.clean_off[sim.clean_n] = (uint32_t) u, sim.clean_len[sim.clean_n] = bytes, sim.clean_n++;
       return;
     }
   uintptr_t off = (uintptr_t) ((const uint8_t *) p - sim.area);

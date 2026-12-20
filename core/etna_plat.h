@@ -25,6 +25,7 @@ void plat_pages_release (struct etna_dev *gpu, uint32_t first, uint32_t n);
    GPU's. Not with interrupts off. */
 int plat_cache_ok (void);
 void plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes);
+uint32_t plat_cache_threshold (void);	/* (0.23) bytes from which a clean is of the whole cache */
 /* (0.13) the same, safe in the interrupt (no SWI, not timed) */
 void plat_cache_clean_inval_irq (struct etna_dev *gpu, const void *p, uint32_t bytes);
 /* after claim: the page's physical address (MMU version 1's entries are
