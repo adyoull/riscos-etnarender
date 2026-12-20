@@ -655,6 +655,9 @@ etna_present_edges_drop (struct etna_dev *gpu)
   plat_irq_restore (is);
 }
 
+static int present_clean (struct etna_dev *gpu, int f, uint32_t handle, int raster, uint32_t width,
+			  uint32_t height, uint32_t stride, const struct drm_riscos_present_rect *r, uint32_t n);
+
 int
 etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
 	      const struct etna_present_rect *rects, uint32_t n, uint32_t *fence)
@@ -677,6 +680,27 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
       ret = -ETNA_EFAULT;
       goto out;
     }
+  /* (0.25, RISC3D 0.18's IN_FENCE) the copy comes after that fence's
+     job, from any file. The GPU's part needs nothing: one queue, in
+     order, each job's end waiting for the PE, and this job's start
+     flushing and waiting again. A fence not yet issued: EINVAL; one
+     whose job a reset lost: EIO, nothing presented (the program plots
+     that frame another way) */
+  if (p->in_fence)
+    {
+      if ((int32_t) (p->in_fence - gpu->next_fence) > 0)
+	{
+	  ret = -ETNA_EINVAL;
+	  goto out;
+	}
+      if (etna_fence_lost (gpu, p->in_fence))
+	{
+	  ret = -ETNA_EIO;
+	  goto out;
+	}
+      gpu->stats.present_in_fences++;
+    }
+
   ret = check_screen (gpu, &scr);
   /* (0.23, RISC3D 0.17) handle 0 and no rectangles: a probe of the
      screen alone; the source's fields are ignored */
@@ -706,7 +730,6 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
 	ret = -ETNA_EINVAL;
 	goto out;
       }
-
   /* Can the GPU write this screen from this source at all? Same depth;
      32 bpp without alpha (R and B swapped if need be); 16 bpp 5:6:5 in
      the source's order; the screen's rows and the source's on 16-pixel
@@ -941,6 +964,10 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
 	 source; and (0.13) any earlier present's edges still to come,
 	 which must land first */
       uint32_t wait = seq ? seq : gpu->bos[s.bo].last_write_seq;
+      /* (0.25) and the in-fence: another file's job may have written
+	 the source through its own BO, which this one doesn't hear of */
+      if (p->in_fence && (int32_t) (p->in_fence - wait) > 0)
+	wait = p->in_fence;
       for (int k = 0; k < ETNA_EDGE_SLOTS; k++)
 	if (gpu->edges[k].pending && (int32_t) (gpu->edges[k].seq - wait) > 0)
 	  wait = gpu->edges[k].seq;
@@ -949,11 +976,26 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
       if (etna_wait_fence (gpu, wait, 0))
 	{
 	  gpu->stats.present_waits++;
+	  gpu->stats.present_in_fence_waits += p->in_fence && wait == p->in_fence;
 	  ret = etna_wait_fence (gpu, wait, &ts);
 	  if (ret)
 	    goto out;
 	}
       etna_present_edges (gpu);
+      if (p->in_fence && !staging)
+	{
+	  /* (0.25) the GPU wrote the source, perhaps through another
+	     file's BO, so its CPU lines may be old: cleaned and
+	     invalidated first (by the cost plan), then read. A reset that
+	     lost the job meanwhile: EIO, if the CPU was to copy it all */
+	  if (!seq && etna_fence_lost (gpu, p->in_fence))
+	    {
+	      ret = -ETNA_EIO;
+	      goto out;
+	    }
+	  present_clean (gpu, f, p->handle, s.layout ? 0 : s.bpp, s.width, s.height, s.src_stride,
+			 (const struct drm_riscos_present_rect *) rects, n);
+	}
       const uint8_t *src = etna_bo_cpu (gpu, staging ? staging : s.bo);
       for (u32 i = 0; i < n; i++)
 	{
@@ -1016,7 +1058,7 @@ _Static_assert (sizeof (struct etna_present_rect) == sizeof (struct drm_riscos_p
    span from the first byte to the last. 0 if it reads nothing. */
 static int
 clean_rect (const struct drm_riscos_present_rect *r, uint32_t width, uint32_t height, uint32_t stride,
-	    uint32_t size, uint32_t *first, uint32_t *rowb, uint32_t *rows, uint32_t *span)
+	    uint32_t bpp, uint32_t size, uint32_t *first, uint32_t *rowb, uint32_t *rows, uint32_t *span)
 {
   int32_t x0 = r->src_x, y0 = r->src_y;
   int64_t x1 = (int64_t) x0 + r->width, y1 = (int64_t) y0 + r->height;
@@ -1025,7 +1067,7 @@ clean_rect (const struct drm_riscos_present_rect *r, uint32_t width, uint32_t he
   y1 = y1 > (int64_t) height ? (int64_t) height : y1;
   if (x1 <= x0 || y1 <= y0)
     return 0;
-  uint64_t f = (uint64_t) y0 * stride + (uint32_t) x0 * 4, row = (uint64_t) (x1 - x0) * 4;
+  uint64_t f = (uint64_t) y0 * stride + (uint64_t) (uint32_t) x0 * bpp, row = (uint64_t) (x1 - x0) * bpp;
   if (f + row > size)
     return 0;
   uint64_t n = (uint64_t) (y1 - y0);
@@ -1036,6 +1078,7 @@ clean_rect (const struct drm_riscos_present_rect *r, uint32_t width, uint32_t he
   return 1;
 }
 
+/* raster: a raster source's bytes a pixel (4 or 2); 0: a tiled one (the whole BO) */
 static int
 present_clean (struct etna_dev *gpu, int f, uint32_t handle, int raster, uint32_t width, uint32_t height,
 	       uint32_t stride, const struct drm_riscos_present_rect *r, uint32_t n)
@@ -1069,7 +1112,7 @@ present_clean (struct etna_dev *gpu, int f, uint32_t handle, int raster, uint32_
     for (uint32_t i = 0; i < n; i++)
       {
 	uint32_t first, rowb, rows, span;
-	if (!clean_rect (&r[i], width, height, stride, size, &first, &rowb, &rows, &span))
+	if (!clean_rect (&r[i], width, height, stride, raster, size, &first, &rowb, &rows, &span))
 	  continue;
 	uint64_t by_rows = (uint64_t) rows * k->range_ns + (((uint64_t) rowb * rows * k->kb_ns) >> 10);
 	uint64_t by_span = k->range_ns + (((uint64_t) span * k->kb_ns) >> 10);
@@ -1099,7 +1142,7 @@ present_clean (struct etna_dev *gpu, int f, uint32_t handle, int raster, uint32_
   for (uint32_t i = 0; i < n; i++)
     {
       uint32_t first, rowb, rows, span;
-      if (!clean_rect (&r[i], width, height, stride, size, &first, &rowb, &rows, &span))
+      if (!clean_rect (&r[i], width, height, stride, raster, size, &first, &rowb, &rows, &span))
 	continue;
       uint64_t by_rows = (uint64_t) rows * k->range_ns + (((uint64_t) rowb * rows * k->kb_ns) >> 10);
       uint64_t by_span = k->range_ns + (((uint64_t) span * k->kb_ns) >> 10);
@@ -1126,7 +1169,8 @@ present_clean_src (struct etna_dev *gpu, int f, const struct drm_riscos_present 
 {
   int raster = !(p->flags & (DRM_RISCOS_PRESENT_SRC_TILED_4X4 | DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64
 			     | DRM_RISCOS_PRESENT_SRC_UIF));
-  return present_clean (gpu, f, p->handle, raster, p->width, p->height, p->uif_height_or_stride,
+  return present_clean (gpu, f, p->handle, raster ? (p->format == DRM_FORMAT_RGB565 ? 2 : 4) : 0,
+			p->width, p->height, p->uif_height_or_stride,
 			uptr (p->rects), p->rect_count);
 }
 
@@ -1139,7 +1183,8 @@ etna_present_ioctl (struct etna_dev *gpu, int f, struct drm_riscos_present *p)
   p->out_sync = 0;
   if (p->flags & DRM_RISCOS_PRESENT_VSYNC)
     ret = -ETNA_EOPNOTSUPP;
-  else if ((p->flags & ~(layouts | DRM_RISCOS_PRESENT_CLEAN_SRC)) || p->in_sync)
+  else if ((p->flags & ~(layouts | DRM_RISCOS_PRESENT_CLEAN_SRC | DRM_RISCOS_PRESENT_IN_FENCE))
+	   || (p->in_sync && !(p->flags & DRM_RISCOS_PRESENT_IN_FENCE)))
     ret = -ETNA_EINVAL;
   if (!ret && (p->flags & DRM_RISCOS_PRESENT_CLEAN_SRC) && p->rect_count)
     ret = present_clean_src (gpu, f, p);	/* (0.23) */
@@ -1156,6 +1201,7 @@ etna_present_ioctl (struct etna_dev *gpu, int f, struct drm_riscos_present *p)
       | (p->flags & DRM_RISCOS_PRESENT_SRC_SUPERTILED_64X64 ? ETNA_LAYOUT_SUPERTILED_64X64 : 0)
       | (p->flags & DRM_RISCOS_PRESENT_SRC_MULTI_PIPE ? ETNA_LAYOUT_MULTI_PIPE : 0),
     .padded_height = p->pad,
+    .in_fence = p->flags & DRM_RISCOS_PRESENT_IN_FENCE ? p->in_sync : 0,	/* (0.25) */
   };
   return etna_present (gpu, f, &src, uptr (p->rects), p->rect_count, &p->out_sync);
 }
@@ -1185,8 +1231,12 @@ etna_present_r3d (struct etna_dev *gpu, int f, struct r3d_present *p, uint32_t *
   };
   if (!ret && (b.flags & R3D_PRESENT_VSYNC))
     ret = -ETNA_EOPNOTSUPP;
-  else if (!ret && ((b.flags & ~(R3D_PRESENT_CPU_WROTE | R3D_PRESENT_FENCE)) || b.in_sync || b.out_sync))
+  else if (!ret && ((b.flags & ~(R3D_PRESENT_CPU_WROTE | R3D_PRESENT_FENCE | R3D_PRESENT_IN_FENCE))
+		     || (b.in_sync && !(b.flags & R3D_PRESENT_IN_FENCE)) || b.out_sync))
     ret = -ETNA_EINVAL;		/* SCALE, BILINEAR, unknown; no sync objects here */
+  /* (0.25, RISC3D 0.18) IN_FENCE: in_sync is a fence of this GPU's */
+  if (!ret && (b.flags & R3D_PRESENT_IN_FENCE))
+    src.in_fence = b.in_sync;
   /* (0.23, RISC3D 0.17) a probe (handle 0, no rectangles) looks at the
      screen alone: the layout, format and sizes aren't checked */
   int probe = !ret && !b.handle && !b.rect_count;
@@ -1236,7 +1286,8 @@ etna_present_r3d (struct etna_dev *gpu, int f, struct r3d_present *p, uint32_t *
      the 764369 DSB), as 'R' 4's CLEAN_SRC. FENCE: the fence goes back
      at offset 60, as it always has here */
   if ((b.flags & R3D_PRESENT_CPU_WROTE) && b.rect_count && b.handle)
-    ret = present_clean (gpu, f, b.handle, b.layout == R3D_LAYOUT_LINEAR, b.width, b.height, b.pitch,
+    ret = present_clean (gpu, f, b.handle, b.layout == R3D_LAYOUT_LINEAR ? (b.format == DRM_FORMAT_RGB565 ? 2 : 4) : 0,
+			 b.width, b.height, b.pitch,
 			 uptr (b.rects), b.rect_count);
   if (ret)
     {
@@ -1248,4 +1299,32 @@ etna_present_r3d (struct etna_dev *gpu, int f, struct r3d_present *p, uint32_t *
   if (!ret && size >= 64)
     p->fence = *fence;
   return ret;
+}
+
+/* (0.25, RISC3D 0.18's RISC3D_CPURead) The CPU is about to read bytes
+   the GPU wrote (after a wait has seen the fence pass): any lines the
+   caches hold of them, from before the GPU wrote, are dropped. Cleaned
+   and invalidated (a pure invalidate would lose the CPU's own writes to
+   the other bytes of a line at either end), by address in the caller's
+   context, or the whole cache once if that costs less (the 0.24 plan). */
+int
+etna_cpu_read (struct etna_dev *gpu, const void *p, uint32_t bytes)
+{
+  gpu->stats.cpu_reads++;
+  if (!bytes)
+    return 0;
+  if (!p || (uintptr_t) p + bytes < (uintptr_t) p)
+    return -ETNA_EFAULT;
+  const struct plat_clean_cost *k = plat_clean_cost ();
+  uint64_t ns = k->range_ns + (((uint64_t) bytes * k->kb_ns) >> 10);
+  if (ns >= k->whole_ns)
+    {
+      plat_cache_clean_inval_whole (gpu);
+      gpu->stats.cpu_read_wholes++;
+      return 0;
+    }
+  plat_cache_range_dsb ();
+  plat_cache_clean_inval_range (gpu, p, bytes);
+  gpu->stats.cpu_read_kb += (bytes + 1023) >> 10;
+  return 0;
 }

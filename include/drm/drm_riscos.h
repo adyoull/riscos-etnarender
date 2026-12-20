@@ -47,6 +47,12 @@ struct drm_riscos_present
    written by the CPU), by address, instead of a GEM_CPU_FINI of the
    whole buffer. 0.22 and earlier refuse it (EINVAL): try, and fall back */
 #define DRM_RISCOS_PRESENT_CLEAN_SRC	0x800u
+/* (EtnaRender 0.25, as RISC3D 0.18's R3D_PRESENT_IN_FENCE) in_sync is an
+   etnaviv fence, from any file: the copy comes after that job (by queue
+   order; a copy the CPU does waits for it and invalidates the bytes it
+   reads first). A fence not yet issued: EINVAL; one whose job a reset
+   lost: EIO, nothing presented. 0.24 and earlier refuse it (EINVAL) */
+#define DRM_RISCOS_PRESENT_IN_FENCE	0x1000u
 #define DRM_IOCTL_RISCOS_PRESENT	_IOC (_IOC_WRITE, DRM_RISCOS_IOCTL_BASE, 0x04, sizeof (struct drm_riscos_present))
 /* the same with out_sync written back (EtnaRender) */
 #define DRM_IOCTL_RISCOS_PRESENT_FENCE	_IOC (_IOC_READ | _IOC_WRITE, DRM_RISCOS_IOCTL_BASE, 0x04, sizeof (struct drm_riscos_present))

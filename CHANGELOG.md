@@ -1,5 +1,43 @@
 # Changes
 
+## 0.25 (20 December 2026) - RISC3D 0.18: IN_FENCE and RISC3D_CPURead
+
+Strada asked for a present that waits on the GPU, not the program (BBC
+scrolling at 4.5 fps: the compositor waited for each frame's fence
+before sending it). EtnaRender answered that fences are GPU-wide and
+queue order holds, with two gaps in the CPU's paths; RISC3D settled it
+(2026-12-20-risc3d-in-fence-settled-cpuread-0.18).
+
+- Reason 9's `R3D_PRESENT_IN_FENCE` (32): `in_sync` is a fence of this
+  GPU, from any file. 'R' 4 takes the same as
+  `DRM_RISCOS_PRESENT_IN_FENCE` (0x1000, in_sync a fence). The GPU's
+  copy needs nothing (one queue in order, each job's end waiting for
+  the PE, the present's start flushing and waiting again; the edges
+  through the driver's buffer). A copy the CPU does from the source
+  (another depth, alpha) waits for the fence, then cleans and
+  invalidates the bytes it reads (the 0.24 plan), then copies. A fence
+  not yet issued: EINVAL; one whose job a reset lost: EIO, nothing
+  presented; 0: nothing to wait for.
+- Driver reason 15, `RISC3D_CPURead` (r1 file, r2 address, r3 length):
+  the CPU is about to read bytes the GPU wrote. Cleaned and invalidated
+  by address in the caller's context (a pure invalidate would lose the
+  CPU's own writes to the other bytes of a line at either end), or the
+  whole cache by the cost plan; memory OS_ValidateAddress refuses:
+  EFAULT. Register flags bit 10 (&7E9).
+- GPUCaps: present_flags &38; features &18C (bit 7 IN_FENCE, fences
+  from any file; bit 8 CPU_READ).
+- The present clean takes the source's bytes a pixel (16 bpp sources
+  were planned as 32).
+- Fixed (since 0.23): `escape_pending`, asked by RISC3D_Wait when a
+  wait was interrupted (sleep on), called XOS_ReadEscapeState without
+  keeping r14: a SWI in SVC mode takes it, so it went round for ever.
+  It keeps r14 on the stack now, as the new `address_valid` does (the
+  emulator caught it there).
+- `*EtnaRender`: in-fences and CPU reads. Stats words 109-113.
+- Kit 25: PClean adds an in-fence across files: a second file clears
+  the same memory with the GPU, presented at once with that fence, 20
+  rounds, every pixel checked; and a fence not yet issued refused.
+
 ## 0.24 (20 December 2026) - a present's clean planned by cost; Wait's -EIO
 
 Strada measured 0.23's CLEAN_SRC on the ARMX6 (2026-12-20): correct,

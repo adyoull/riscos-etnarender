@@ -81,6 +81,7 @@ echo "EtnaCheck speed: $(grep -c passed: out/obj/checkhost-speed.txt) passed on 
 out/checkhost presentclean > out/obj/checkhost-pclean.txt || true
 grep -q "with CLEAN_SRC: 300 rounds, [0-9]* pixels, 0 wrong in 0 rounds; 0 refused" out/obj/checkhost-pclean.txt \
   && grep -q "passed: every pixel of the big rectangle reached the screen" out/obj/checkhost-pclean.txt \
+  && grep -q "passed: every pixel of the other file's clear reached the screen" out/obj/checkhost-pclean.txt \
   || { cat out/obj/checkhost-pclean.txt; echo "the presentclean test: not as expected"; exit 1; }
 echo "EtnaCheck presentclean: every changed pixel presented on the model"
 # (kit 22) the YUV tiler test on the model (its tiler as the kit supposes)

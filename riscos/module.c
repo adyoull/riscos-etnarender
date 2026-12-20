@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 24		/* 0.23 */
+#define VERSION 25		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -76,7 +76,7 @@
 #define RISC3D_Register		0x5AF81		/* allocated 18 Nov 2026 */
 #define OS_SWINumberFromString	0x39
 #define TaskManager_TaskNameFromHandle 0x42680
-#define R3D_FLAGS (1u | 1u << 3 | 1u << 5 | 1u << 6 | 1u << 7 | R3D_FLAG_PRESENT | R3D_FLAG_WAIT_CAPS)	/* a DRM device; hardware; statistics; (0.07) counters; (0.15) settings; (0.06) present, reserve, import */
+#define R3D_FLAGS (1u | 1u << 3 | 1u << 5 | 1u << 6 | 1u << 7 | R3D_FLAG_PRESENT | R3D_FLAG_WAIT_CAPS | R3D_FLAG_CPU_READ)	/* a DRM device; hardware; statistics; (0.07) counters; (0.15) settings; (0.06) present, reserve, import */
 #define OS_AddCallBack		0x54	/* (0.15) */
 #define OS_RemoveCallBack	0x5F
 #define OS_ReadMemMapInfo	0x51
@@ -903,12 +903,13 @@ driver_call_body (regs *r)
 	if (inited && dev->identity.pixel_pipes >= 2)
 	  c.layouts |= 1u << R3D_LAYOUT_VIV_SPLIT_TILED | 1u << R3D_LAYOUT_VIV_SPLIT_SUPERTILED;
 	c.formats = 0x1f;		/* ABGR, XBGR, ARGB, XRGB 8888, RGB565 */
-	c.present_flags = R3D_PRESENT_CPU_WROTE | R3D_PRESENT_FENCE;
+	c.present_flags = R3D_PRESENT_CPU_WROTE | R3D_PRESENT_FENCE | R3D_PRESENT_IN_FENCE;	/* (0.25) */
 	c.align_x = 16, c.align_y = 4;	/* the RS's 16 x 4 blocks; the edges by the CPU */
 	c.src_rows = 1;
 	c.src_pitch_align = 1;
 	c.page = 4096;
-	c.features = 1u << 2 | 1u << 3;	/* FENCE + Wait; Import and Release */
+	c.features = 1u << 2 | 1u << 3	/* FENCE + Wait; Import and Release */
+	  | R3D_CAPS_IN_FENCE | R3D_CAPS_CPU_READ;	/* (0.25, RISC3D 0.18) */
 	c.max_rects = ETNA_PRESENT_MAX_RECTS;
 	uint32_t n = (r->r[3] < sizeof c ? r->r[3] : sizeof c) & ~3u;
 	if (n && !r->r[2])
@@ -931,6 +932,24 @@ driver_call_body (regs *r)
 	struct drm_gem_close gc = { r->r[2], 0 };
 	r->r[0] = !inited || !etna_file_valid (dev, f) ? (unsigned) -ETNA_EINVAL
 	  : (unsigned) etna_ioctl (dev, f, DRM_IOCTL_GEM_CLOSE, &gc);
+	return 0;
+      }
+    case R3D_DRIVER_CPU_READ:
+      /* (0.25, RISC3D 0.18's RISC3D_CPURead) r1 = file, r2 = address,
+	 r3 = length -> r0 = 0 or a negated errno. The CPU is about to
+	 read bytes the GPU wrote (the program has seen the fence pass):
+	 their old lines go from the caches, by address in the caller's
+	 context (it needn't be an import of this file), or the whole
+	 cache. The range must be valid memory (OS_ValidateAddress): EFAULT */
+      {
+	int f = (int) r->r[1] - 1;
+	uint32_t a = r->r[2], len = r->r[3];
+	if (!inited || !etna_file_valid (dev, f))
+	  r->r[0] = (unsigned) -ETNA_EINVAL;
+	else if (len && (a + len < a || !address_valid (a, a + len)))
+	  r->r[0] = (unsigned) -ETNA_EFAULT;
+	else
+	  r->r[0] = (unsigned) etna_cpu_read (dev, (const void *) (uintptr_t) a, len);
 	return 0;
       }
     }
@@ -2146,6 +2165,21 @@ mod_command_body (int index, const char *tail, int argc)
   newline ();
   line ("  waits for the GPU:   ", s->present_waits);
   line ("  fences lost (-EIO):  ", s->waits_lost);	/* (0.24) RISC3D_Wait after a reset */
+  /* (0.25) */
+  write0 ("  in-fences:           ");
+  write_dec (s->present_in_fences);
+  write0 (" presents (");
+  write_dec (s->present_in_fence_waits);
+  write0 (" CPU copies waited for one)");
+  newline ();
+  write0 ("  CPU reads:           ");
+  write_dec (s->cpu_reads);
+  write0 (" (RISC3D_CPURead): ");
+  write_dec (s->cpu_read_kb);
+  write0 (" KB by range; the whole cache ");
+  write_dec (s->cpu_read_wholes);
+  write0 (" times");
+  newline ();
   write0 ("  sources cleaned:     ");	/* (0.23) CLEAN_SRC */
   write_dec (s->present_cleans);
   write0 (" presents (CLEAN_SRC): ");

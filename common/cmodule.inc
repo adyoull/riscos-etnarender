@@ -127,10 +127,23 @@ swix_regs:
 @ is pending (XOS_ReadEscapeState: C set), else 0
 	.global	escape_pending
 escape_pending:
+	str	lr, [sp, #-4]!			@ (0.25) a SWI in SVC mode takes r14
 	swi	0x2002C				@ XOS_ReadEscapeState
 	movcc	r0, #0
 	movcs	r0, #1
-	mov	pc, lr
+	ldr	pc, [sp], #4
+
+@ (EtnaRender 0.25) int address_valid(uint32_t start, uint32_t end): 1 if
+@ start up to end (not including it) is memory (XOS_ValidateAddress)
+	.global	address_valid
+address_valid:
+	str	lr, [sp, #-4]!			@ a SWI in SVC mode takes r14
+	swi	0x2003A				@ XOS_ValidateAddress
+	movvs	r0, #0
+	ldrvs	pc, [sp], #4
+	movcc	r0, #1
+	movcs	r0, #0
+	ldr	pc, [sp], #4
 
 	.pushsection .data.got_base, "aw"
 	.align	2

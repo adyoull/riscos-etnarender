@@ -1,4 +1,4 @@
-EtnaRender test kit 24 (EtnaRender 0.24, 20 December 2026)
+EtnaRender test kit 25 (EtnaRender 0.25, 20 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -128,6 +128,11 @@ how long the presents took and how EtnaRender 0.24 cleaned them (row
 by row, one span, or the whole cache, whichever it worked out costs
 least). *EtnaRender's "clean planned with" line gives the costs it
 measured when it loaded.
+Kit 25 adds an in-fence: a second file (as a web page's own task)
+clears the same memory with the GPU, and the test presents it at once
+with that clear's fence, without waiting (EtnaRender 0.25's IN_FENCE,
+RISC3D 0.18's). Every pixel must be the clear's colour, 20 times, half
+of them out of step with the 16 x 4 grid.
 
 What YUV tests (kit 22)
 -----------------------

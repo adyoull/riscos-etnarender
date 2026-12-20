@@ -26,6 +26,7 @@ oserror *mod_command (int index, const char *tail, int argc);
 
 /* Calls a SWI (the X bit is added): r->r[0..9] in and out. */
 int escape_pending (void);		/* (EtnaRender 0.23) */
+int address_valid (unsigned start, unsigned end);	/* (EtnaRender 0.25) XOS_ValidateAddress */
 oserror *swix_regs (unsigned swi, regs *r);
 
 #define OS_WriteC		0x00

@@ -271,6 +271,12 @@ struct etna_stats
   /* 0.24 */
   uint32_t waits_lost;			/* RISC3D_Waits answered -EIO: the job lost in a reset */
   uint32_t present_clean_spans;		/* rectangles cleaned as one span, not row by row */
+  /* 0.25 */
+  uint32_t present_in_fences;		/* presents with an in-fence */
+  uint32_t present_in_fence_waits;	/* ... whose CPU part waited for it */
+  uint32_t cpu_reads;			/* RISC3D_CPURead calls */
+  uint32_t cpu_read_kb;			/* ... KB invalidated by range */
+  uint32_t cpu_read_wholes;		/* ... the whole cache instead */
 };
 
 /* (0.13) A present's ragged edges, copied by the CPU once its job has
@@ -609,6 +615,7 @@ struct etna_present_src
   uint32_t stride;			/* bytes a row of pixels (tiled: Mesa's level stride) */
   uint32_t layout;			/* ETNA_LAYOUT_*, 0: raster */
   uint32_t padded_height;		/* tiled: Mesa's padded height; raster: 0 */
+  uint32_t in_fence;			/* (0.25) the copy after this fence (any file); 0: none */
 };
 struct etna_present_rect { int32_t dst_x, dst_y, width, height, src_x, src_y; };
 /* rects: n of them (0: only a check that a present would be taken), in
@@ -630,6 +637,10 @@ int etna_present_ioctl (struct etna_dev *gpu, int file, struct drm_riscos_presen
 struct r3d_present;
 int etna_present_r3d (struct etna_dev *gpu, int file, struct r3d_present *p, uint32_t *fence);
 void etna_present_fini (struct etna_dev *gpu);
+/* (0.25, RISC3D 0.18's RISC3D_CPURead) the CPU is about to read bytes
+   the GPU wrote, at p in the caller's context: cleaned and invalidated
+   from the caches, by the cost plan (a range or the whole cache) */
+int etna_cpu_read (struct etna_dev *gpu, const void *p, uint32_t bytes);
 
 /* etna_pctr.c (0.07): the performance counters. Each takes interrupts
    off itself. */

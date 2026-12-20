@@ -7,9 +7,9 @@ finds the driver through RISC3D.
 ## Through RISC3D
 
 EtnaRender registers with RISC3D_Register (&5AF81, found by name): r4 =
-&3E9 (bit 0 a DRM device, bit 3 hardware text, bit 5 statistics, (0.08)
+&7E9 (bit 0 a DRM device, bit 3 hardware text, bit 5 statistics, (0.08)
 bit 6 counters, (0.15) bit 7 settings, (0.06) bit 8 the present, (0.23)
-bit 9 reasons 12-14), r5 =
+bit 9 reasons 12-14, (0.25) bit 10 reason 15), r5 =
 its ioctl SWI (EtnaRender_Ioctl, &5B043), r6 -> "etnaviv".
 RISC3D_Info gives those back; RISC3D_Open gives an EtnaRender file in
 r1; RISC3D_Close closes it. It registers again when a RISC3D arrives
@@ -25,8 +25,9 @@ r1; RISC3D_Close closes it. It registers again when a RISC3D arrives
 | 7 counters (0.08) | RISC3D_Counters: see below |
 | 5 desktop 2D | not offered |
 | 12 wait (0.23, RISC3D 0.17, flags bit 9) | RISC3D_Wait: r1 file, r2 fence (a present's, at offset 60, or any of the file's), r3 timeout in cs (0 polls, -1 for ever) -> r0 0, -110 (ETIMEDOUT), -4 (EINTR: Escape only) or -errno. The program's own wait (OS_UpCall 6); the wait's own EINTR is asked again inside. A reset ends it. (0.24) A fence whose job the reset ended without running gives -5 (EIO: not done, and won't be); jobs the reset ran again give 0 when they end |
-| 13 caps (0.23) | RISC3D_GPUCaps: r1 file (or 0), r2 -> buffer, r3 size -> r2 bytes filled (whole words, at most 40). EtnaRender: layouts &61 (&1E1 with two pixel pipes), formats &1F, present flags &18 (CPU_WROTE, FENCE), align 16 x 4, src_rows 1, pitch align 1, page 4096, features &0C (FENCE + Wait; Import and Release), max_rects 256 |
+| 13 caps (0.23) | RISC3D_GPUCaps: r1 file (or 0), r2 -> buffer, r3 size -> r2 bytes filled (whole words, at most 40). EtnaRender: layouts &61 (&1E1 with two pixel pipes), formats &1F, present flags &38 (CPU_WROTE, FENCE, (0.25) IN_FENCE), align 16 x 4, src_rows 1, pitch align 1, page 4096, features &18C (FENCE + Wait; Import and Release; (0.25) bit 7 IN_FENCE, fences good from any file; bit 8 CPU_READ), max_rects 256 |
 | 14 release (0.23) | RISC3D_Release: r1 file, r2 a handle from RISC3D_Import -> r0 0 or -errno; as GEM_CLOSE (the GPU's last use of the memory ends first, up to 2 s) |
+| 15 CPU read (0.25, RISC3D 0.18, flags bit 10) | RISC3D_CPURead: r1 file, r2 address, r3 length -> r0 0 or -errno. The CPU is about to read bytes the GPU wrote (call it after a wait saw the fence pass): cleaned and invalidated by address in the caller's context (needn't be an import of this file), or the whole cache by the cost plan. Memory OS_ValidateAddress refuses: -14 (EFAULT); length 0: 0 |
  Files are closed when the Wimp task that opened them ends; a
 command-line program must close its own (as with V3DRender).
 
@@ -309,6 +310,16 @@ RISC3D's GPU-agnostic call (RISC3D 0.16 on):
   core's cache and the L2, after the 764369 DSB; the whole cache once
   above `*EtnaRender cache`); `FENCE` (16): taken (the fence is written
   at 60 with or without it). Any other bit: `-EINVAL`.
+- (0.25, RISC3D 0.18) `IN_FENCE` (32): `in_sync` (offset 48) is a fence
+  of this GPU's, from any file (another task's Mesa context, say): the
+  copy comes after that job. The GPU's part by queue order (one queue,
+  each job's end waiting for the PE, the present's start flushing and
+  waiting again; the ragged edges through the driver's buffer); a copy
+  the CPU does from the source (another depth, alpha) waits for the
+  fence, cleans and invalidates what it reads, then copies. Not yet
+  issued: -EINVAL; its job lost in a reset: -EIO, nothing presented; 0:
+  nothing to wait for. Without the flag, in_sync must be 0. 'R' 4 takes
+  the same as `DRM_RISCOS_PRESENT_IN_FENCE` (0x1000).
 - (0.23) **A probe:** `handle` 0 and `rect_count` 0 asks only whether
   this screen can be presented to; format, layout and sizes are ignored.
 - **Offset 60 (`fence`)**, as RISC3D settled it:
@@ -462,7 +473,9 @@ steps' microseconds in that order, 99-100 the bytes (low, high), 101 BOs,
 clock)" if it has none. (0.23) 103 presents with CLEAN_SRC that cleaned,
 104 ranges cleaned, 105 their KB, 106 whole-cache cleans instead.
 (0.24) 107 RISC3D_Waits answered -EIO (a reset lost the job), 108
-rectangles cleaned as one span.
+rectangles cleaned as one span. (0.25) 109 presents with an in-fence,
+110 their CPU copies that waited for it, 111 RISC3D_CPURead calls, 112
+their KB by range, 113 their whole-cache cleans.
 
 ## Mesa versions
 

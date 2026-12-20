@@ -46,11 +46,18 @@ struct r3d_present
 /* RISC3D 0.17 (its unified spec, 20 Dec 2026; EtnaRender 0.23) */
 #define R3D_PRESENT_CPU_WROTE 8u	/* the CPU may have written the source: made visible first */
 #define R3D_PRESENT_FENCE 16u		/* a fence at offset 60 for RISC3D_Wait (EtnaRender: always) */
+/* RISC3D 0.18 (2026-12-20-risc3d-in-fence-settled-cpuread-0.18; EtnaRender 0.25) */
+#define R3D_PRESENT_IN_FENCE 32u	/* in_sync is a fence of this GPU (any file): the copy comes after it */
 
 #define R3D_DRIVER_WAIT 12		/* r1 = file, r2 = fence, r3 = timeout (cs; 0 polls, -1 for ever) */
 #define R3D_DRIVER_CAPS 13		/* r1 = file (or 0), r2 -> buffer, r3 = size -> r2 = bytes filled */
 #define R3D_DRIVER_RELEASE 14		/* r1 = file, r2 = a handle from RISC3D_Import */
 #define R3D_FLAG_WAIT_CAPS (1u << 9)	/* at RISC3D_Register: reasons 12, 13 and 14 answered */
+#define R3D_DRIVER_CPU_READ 15		/* (RISC3D 0.18) r1 = file, r2 = address, r3 = length: the CPU
+					   is about to read what the GPU wrote there */
+#define R3D_FLAG_CPU_READ (1u << 10)	/* at RISC3D_Register: reason 15 answered */
+#define R3D_CAPS_IN_FENCE (1u << 7)	/* features: IN_FENCE taken; fences good from any file */
+#define R3D_CAPS_CPU_READ (1u << 8)	/* features: RISC3D_CPURead answered */
 
 struct r3d_gpu_caps			/* 40 bytes; only ever added to at the end */
 {

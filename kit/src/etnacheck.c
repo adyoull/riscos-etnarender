@@ -70,6 +70,7 @@ enum { ST_JOBS, ST_IRQS, ST_IRQS_EMPTY, ST_EVENTS, ST_TIMEOUTS, ST_RESETS, ST_RE
        ST_SUB_CHECK, ST_SUB_RELOCS, ST_SUB_COPY_OUT, ST_SUB_QUEUE, ST_SUB_BYTES_LO, ST_SUB_BYTES_HI,
        ST_CLEANS = 103 /* 0.23 on */, ST_CLEAN_RANGES, ST_CLEAN_KB, ST_CLEAN_WHOLES,
        ST_WAITS_LOST = 107 /* 0.24 on */, ST_CLEAN_SPANS,
+       ST_IN_FENCES = 109 /* 0.25 on */, ST_IN_FENCE_WAITS, ST_CPU_READS,
        ST_SUB_BOS, ST_SUB_RELOCS_N };
 
 static FILE *out;
@@ -1772,6 +1773,100 @@ yuv_test (void)
    every pixel on the screen must be the new colour; without it (0.22's
    way when the program makes no CPU_FINI), lines still dirty in the
    caches reach the screen stale, as the dashes Strada's owner saw. */
+/* (kit 25) RISC3D 0.18's IN_FENCE, as Strada will use it: another
+   file (the web task's) clears a cached import of the program's memory
+   with the GPU; this file presents the same memory, imported here too,
+   at once with the clear's fence as its in-fence, without waiting.
+   Queue order must put the clear first. The CPU has read the memory
+   just before (its lines in the caches), which the GPU's copy doesn't
+   see. Every other round out of step (the edges through the driver's
+   buffer). 20 rounds, every pixel checked. */
+#define PF_W 256
+#define PF_H 64
+static void
+present_in_fence_test (void)
+{
+  say ("  An in-fence (kit 25): another file's GPU clear presented at once, not waited for\n");
+  if (driver_version < 25)
+    {
+      say ("  (EtnaRender 0.25 or later: not tested)\n");
+      return;
+    }
+  int mine = file, other = -1;
+  const char *e = sys_open (&other);
+  if (!result (!e, "a second file (the other task's)"))
+    return;
+  uint32_t *mem = sys_user_memory (PF_W * PF_H * 4);
+  if (!result (mem != 0, "memory for the source"))
+    {
+      sys_close (other);
+      return;
+    }
+  memset (mem, 0, PF_W * PF_H * 4);
+  struct drm_etnaviv_gem_userptr ub = { (uintptr_t) mem, PF_W * PF_H * 4, ETNA_USERPTR_READ | ETNA_USERPTR_WRITE, 0 };
+  file = other;
+  int rb = io (IOC (RW, DRM_ETNAVIV_GEM_USERPTR, ub), &ub);
+  file = mine;
+  struct drm_etnaviv_gem_userptr ua = { (uintptr_t) mem, PF_W * PF_H * 4, ETNA_USERPTR_READ, 0 };
+  int ra = io (IOC (RW, DRM_ETNAVIV_GEM_USERPTR, ua), &ua);
+  if (!result (!rb && ub.handle && !ra && ua.handle, "the memory imported by both files"))
+    {
+      sys_close (other);
+      return;
+    }
+  const uint32_t X0 = 64, Y0 = 64;
+  dirty (X0, Y0, PF_W + 16, PF_H);
+  uint32_t f0 = stats[ST_IN_FENCES];
+  uint32_t wrong = 0, wrong_rounds = 0, refused = 0, sum = 0;
+  for (int k = 0; k < 20; k++)
+    {
+      /* the CPU reads it (lines in the caches, from before the GPU writes) */
+      for (uint32_t i = 0; i < PF_W * PF_H; i += 8)
+	sum += mem[i];
+      uint32_t colour = pat ((uint32_t) k * 11 + 5, 9), fence = 0;
+      file = other;
+      int rc = clear (ub.handle, 0, PF_W, PF_H, src_word (colour), &fence);
+      file = mine;
+      uint32_t dx = X0 + (k & 1);	/* odd rounds out of step: the edges */
+      struct drm_riscos_present_rect r = { (int32_t) dx, (int32_t) Y0, PF_W, PF_H, 0, 0 };
+      struct drm_riscos_present p;
+      memset (&p, 0, sizeof p);
+      p.handle = ua.handle, p.format = src_format (), p.width = PF_W, p.height = PF_H;
+      p.uif_height_or_stride = PF_W * 4, p.rect_count = 1, p.rects = (uintptr_t) &r;
+      p.flags = DRM_RISCOS_PRESENT_IN_FENCE, p.in_sync = fence;
+      int ret = rc ? rc : io (DRM_IOCTL_RISCOS_PRESENT_FENCE, &p);
+      if (ret)
+	{
+	  refused++;
+	  continue;
+	}
+      wait_fence (p.out_sync ? p.out_sync : fence, 300);
+      uint32_t bad = 0, want = scr_colour (colour);
+      for (uint32_t y = 0; y < PF_H; y++)
+	for (uint32_t x = 0; x < PF_W; x++)
+	  bad += scr_px (dx + x, Y0 + y) != want;
+      wrong += bad;
+      wrong_rounds += bad != 0;
+    }
+  say ("  20 rounds of %u pixels: %u wrong in %u rounds; %u refused; %u presents with an in-fence"
+       " (the CPU's sum %u)\n", (unsigned) (PF_W * PF_H), (unsigned) wrong, (unsigned) wrong_rounds,
+       (unsigned) refused, (unsigned) (stats[ST_IN_FENCES] - f0), (unsigned) (sum & 0xff));
+  result (!refused && !wrong, "every pixel of the other file's clear reached the screen");
+  /* a fence not yet issued: refused */
+  struct drm_riscos_present_rect r = { (int32_t) X0, (int32_t) Y0, 16, 4, 0, 0 };
+  struct drm_riscos_present p;
+  memset (&p, 0, sizeof p);
+  p.handle = ua.handle, p.format = src_format (), p.width = PF_W, p.height = PF_H;
+  p.uif_height_or_stride = PF_W * 4, p.rect_count = 1, p.rects = (uintptr_t) &r;
+  p.flags = DRM_RISCOS_PRESENT_IN_FENCE, p.in_sync = stats[ST_JOBS] + 1000000;
+  result (io (DRM_IOCTL_RISCOS_PRESENT_FENCE, &p) == -22, "a fence not yet issued: refused (EINVAL)");
+  close_bo (ua.handle);
+  file = other;
+  close_bo (ub.handle);
+  file = mine;
+  sys_close (other);
+}
+
 #define PC_W 256
 #define PC_H 128
 
@@ -1849,7 +1944,7 @@ present_clean_big (void)
 static void
 present_clean_test (void)
 {
-  say ("Presents of a cached import the CPU writes (kits 23 and 24): CLEAN_SRC\n");
+  say ("Presents of a cached import the CPU writes (kits 23 and 24): CLEAN_SRC; an in-fence (kit 25)\n");
   const char *e = sys_screen (&scr.base, &scr.stride, &scr.width, &scr.height, &scr.bpp,
 			      &scr.rgb, &scr.is565);
   if (!result (!e, e ? e : "the screen's mode read") || !result (scr.bpp == 4, "a 32 bpp screen"))
@@ -1911,6 +2006,7 @@ present_clean_test (void)
     }
   close_bo (up.handle);
   present_clean_big ();			/* (kit 24) */
+  present_in_fence_test ();		/* (kit 25) */
   counters ("after");
   e = sys_redraw (dirty_x0, dirty_y0, dirty_x1 - dirty_x0, dirty_y1 - dirty_y0);
   if (e)
@@ -1967,7 +2063,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 24)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 25)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
