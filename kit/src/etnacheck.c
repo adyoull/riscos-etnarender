@@ -68,6 +68,8 @@ enum { ST_JOBS, ST_IRQS, ST_IRQS_EMPTY, ST_EVENTS, ST_TIMEOUTS, ST_RESETS, ST_RE
        ST_IMPORTS, ST_PAGE_MOVES, ST_PAGES_MOVED, ST_IMPORT_WAITS,
        ST_SUB_TIMED = 90 /* 0.16 on */, ST_SUB_SERVICE, ST_SUB_ROOM, ST_SUB_LOOKUP, ST_SUB_COPY_IN,
        ST_SUB_CHECK, ST_SUB_RELOCS, ST_SUB_COPY_OUT, ST_SUB_QUEUE, ST_SUB_BYTES_LO, ST_SUB_BYTES_HI,
+       ST_CLEANS = 103 /* 0.23 on */, ST_CLEAN_RANGES, ST_CLEAN_KB, ST_CLEAN_WHOLES,
+       ST_WAITS_LOST = 107 /* 0.24 on */, ST_CLEAN_SPANS,
        ST_SUB_BOS, ST_SUB_RELOCS_N };
 
 static FILE *out;
@@ -1772,10 +1774,82 @@ yuv_test (void)
    caches reach the screen stale, as the dashes Strada's owner saw. */
 #define PC_W 256
 #define PC_H 128
+
+/* (kit 24) One big rectangle a frame, as Strada's scrolling page: 600 x
+   400 of a 1280-pixel-wide source (rows of 2,400 bytes in a 5,120-byte
+   stride, which 0.23 cleaned row by row: 400 ranges, each after a DSB).
+   50 rounds with CLEAN_SRC, every pixel checked; the time taken and how
+   EtnaRender cleaned (0.24 plans by cost: rows, one span, or the whole
+   cache). */
+#define PB_W 1280
+#define PB_H 400
+static void
+present_clean_big (void)
+{
+  say ("  One big rectangle a frame (kit 24): 600 x 400 of a 1280 x 400 source\n");
+  uint32_t *mem = sys_user_memory (PB_W * PB_H * 4);
+  if (!result (mem != 0, "memory for the big source"))
+    return;
+  memset (mem, 0, PB_W * PB_H * 4);
+  struct drm_etnaviv_gem_userptr up = { (uintptr_t) mem, PB_W * PB_H * 4, ETNA_USERPTR_READ, 0 };
+  if (!result (io (IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up) == 0 && up.handle, "the big source imported"))
+    return;
+  const uint32_t X0 = 64, Y0 = 64;
+  uint32_t rw = 600, rh = 400;
+  if (X0 + rw > scr.width)
+    rw = scr.width - X0;
+  if (Y0 + rh > scr.height)
+    rh = scr.height - Y0;
+  dirty (X0, Y0, rw, rh);
+  uint32_t c0 = stats[ST_CLEANS], r0 = stats[ST_CLEAN_RANGES], k0 = stats[ST_CLEAN_KB],
+    w0 = stats[ST_CLEAN_WHOLES], s0 = driver_version >= 24 ? stats[ST_CLEAN_SPANS] : 0;
+  uint32_t wrong = 0, wrong_rounds = 0, refused = 0, cs = 0;
+  for (int k = 0; k < 50; k++)
+    {
+      uint32_t colour = pat ((uint32_t) k * 7 + 3, 5);
+      uint32_t word = src_word (colour);
+      for (uint32_t y = 0; y < rh; y++)
+	for (uint32_t x = 0; x < rw; x++)
+	  mem[y * PB_W + 100 + x] = word;
+      struct drm_riscos_present_rect r = { (int32_t) X0, (int32_t) Y0, (int32_t) rw, (int32_t) rh, 100, 0 };
+      struct drm_riscos_present p;
+      memset (&p, 0, sizeof p);
+      p.handle = up.handle, p.format = src_format (), p.width = PB_W, p.height = PB_H;
+      p.uif_height_or_stride = PB_W * 4, p.rect_count = 1, p.rects = (uintptr_t) &r;
+      p.flags = DRM_RISCOS_PRESENT_CLEAN_SRC;
+      unsigned t0 = now_cs ();
+      int ret = io (DRM_IOCTL_RISCOS_PRESENT_FENCE, &p);
+      cs += now_cs () - t0;
+      if (ret)
+	{
+	  refused++;
+	  continue;
+	}
+      if (p.out_sync)
+	wait_fence (p.out_sync, 300);
+      uint32_t bad = 0, want = scr_colour (colour);
+      for (uint32_t y = 0; y < rh; y++)
+	for (uint32_t x = 0; x < rw; x++)
+	  bad += scr_px (X0 + x, Y0 + y) != want;
+      wrong += bad;
+      wrong_rounds += bad != 0;
+    }
+  uint32_t n = stats[ST_CLEANS] - c0;
+  say ("  50 rounds, %u pixels each: %u wrong in %u rounds; %u refused\n", (unsigned) (rw * rh),
+       (unsigned) wrong, (unsigned) wrong_rounds, (unsigned) refused);
+  say ("  the presents took %u cs in all (cleaning and starting the copy)\n", (unsigned) cs);
+  say ("  cleaned: %u presents, %u ranges (%u spans), %u KB, the whole cache %u times\n", (unsigned) n,
+       (unsigned) (stats[ST_CLEAN_RANGES] - r0),
+       (unsigned) (driver_version >= 24 ? stats[ST_CLEAN_SPANS] - s0 : 0),
+       (unsigned) (stats[ST_CLEAN_KB] - k0), (unsigned) (stats[ST_CLEAN_WHOLES] - w0));
+  result (!refused && !wrong, "every pixel of the big rectangle reached the screen");
+  close_bo (up.handle);
+}
+
 static void
 present_clean_test (void)
 {
-  say ("Presents of a cached import the CPU writes (kit 23): CLEAN_SRC\n");
+  say ("Presents of a cached import the CPU writes (kits 23 and 24): CLEAN_SRC\n");
   const char *e = sys_screen (&scr.base, &scr.stride, &scr.width, &scr.height, &scr.bpp,
 			      &scr.rgb, &scr.is565);
   if (!result (!e, e ? e : "the screen's mode read") || !result (scr.bpp == 4, "a 32 bpp screen"))
@@ -1835,8 +1909,9 @@ present_clean_test (void)
 	  result (!wrong, "every changed pixel reached the screen");
 	}
     }
-  counters ("after");
   close_bo (up.handle);
+  present_clean_big ();			/* (kit 24) */
+  counters ("after");
   e = sys_redraw (dirty_x0, dirty_y0, dirty_x1 - dirty_x0, dirty_y1 - dirty_y0);
   if (e)
     say ("  (the screen not redrawn: %s)\n", e);
@@ -1892,7 +1967,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 23)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 24)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");

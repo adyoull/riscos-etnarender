@@ -799,6 +799,34 @@ plat_cache_threshold (void)
   return 1u << 20;
 }
 
+/* (0.24) */
+const struct plat_clean_cost *
+plat_clean_cost (void)
+{
+  static const struct plat_clean_cost defaults = { 20000, 6500, 2700000, 0 };
+  return sim.clean_cost.whole_ns ? &sim.clean_cost : &defaults;
+}
+
+void
+plat_cache_range_dsb (void)
+{
+  sim.clean_dsbs++;
+}
+
+void
+plat_cache_clean_inval_range (struct etna_dev *gpu, const void *p, uint32_t bytes)
+{
+  plat_cache_clean_inval (gpu, p, bytes);
+}
+
+void
+plat_cache_clean_inval_whole (struct etna_dev *gpu)
+{
+  (void) gpu;
+  sim.cache_ops++;
+  sim.clean_wholes++;
+}
+
 /* (0.09) the range must be within the area, on cached pages, whole pages */
 void
 plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)

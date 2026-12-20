@@ -156,6 +156,7 @@ class IMX6(Machine):
         uc.mem_write(ARMOP_DSB, struct.pack("<I", 0xE12FFF1E))
         self.cache_ranges, self.cache_alls, self.no_armops, self.dsbs = [], 0, no_armops, 0
         self.wc_cleans, self.range_after_dsb, self.last_armop = [], [], 0   # (0.19)
+        self.dsb_seen = False
         uc.hook_add(1 << 2, self._armop, begin=ARMOP_RANGE, end=ARMOP_DSB)
         uc.mem_map(IRQ_STACK, 0x10000)
         self.areas = {}          # number -> dict(base, pages, claimed{idx: pa}, mapped{idx: idx})
@@ -514,8 +515,9 @@ class IMX6(Machine):
     def _armop(self, uc, address, size, ud):
         if address == ARMOP_RANGE:
             r0, r1 = uc.reg_read(REGS[0]), uc.reg_read(REGS[1])
-            # (0.19) every range clean comes right after a DSB (764369)
-            self.range_after_dsb.append(self.last_armop == ARMOP_DSB)
+            # (0.19) every range clean comes right after a DSB (764369);
+            # (0.24) or in a run of them after one (a present's plan)
+            self.range_after_dsb.append(self.last_armop in (ARMOP_DSB, ARMOP_RANGE) and self.dsb_seen)
             # (0.19) a range of write-combined pages: a first-claim clean
             if self._wc_range(r0, r1):
                 self.wc_cleans.append((r0, r1))
@@ -525,6 +527,7 @@ class IMX6(Machine):
             self.cache_alls += 1
         elif address == ARMOP_DSB:
             self.dsbs += 1
+            self.dsb_seen = True
         self.last_armop = address
 
     def _wc_range(self, start, end):
@@ -983,7 +986,12 @@ BUF = SCRATCH + 0x4000
 def load(tail="NoWFI", **kw):
     m = IMX6(**kw)
     mod = Module(m, DATA, 0x20010000)
-    return m, mod, initialise(mod, tail)
+    r = initialise(mod, tail)
+    # (0.24) the load measures a present clean's costs (RMA, by range and
+    # whole): the tests below count from after it
+    m.load_cleans = (len(m.cache_ranges), m.cache_alls)
+    m.cache_ranges, m.cache_alls = [], 0
+    return m, mod, r
 
 
 def ioc(direction, nr, size):
@@ -1309,7 +1317,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 23 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 24 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1519,14 +1527,25 @@ def main():
     check(stat(4) == 1 and stat(5) == 1 and stat(6) == 1, "1 timeout, 1 reset, 1 job run again")
     check(m.fe_starts == 2 and m.gpu.get(HI_INTR_ENBL) == 0xFFFFFFFF, "the front end restarted, interrupts on")
     check(wait_fence(mod, f, 9) == 0, "the hung job's fence is let go")
+    d3 = m.risc3d
+    o, v, _ = m.call(d3["entry"], {0: 12, 1: f, 2: 9, 3: 0, 12: d3["r12"]})
+    check(not v and o[0] == (1 << 32) - 5, "(0.24) but RISC3D_Wait says -EIO for it: the reset lost it")
     check(m.gpu_irq(), "the GPU runs the job that was behind it")
     check(wait_fence(mod, f, 10) == 0, "the good job finished")
+    o, v, _ = m.call(d3["entry"], {0: 12, 1: f, 2: 10, 3: 0, 12: d3["r12"]})
+    check(not v and o[0] == 0, "(0.24) ... and 0 for the one run again")
     check(stat(4) == 1 and stat(5) == 1, "and no second reset")
     m.output = ""
     mod.command("EtnaRender")
     check("First hang: job 9" in m.output and "Log: recover hung GPU!" in m.output, "*EtnaRender shows the hang")
+    check("  fences lost (-EIO):  1" in m.output, "(0.24) ... and the lost fence")
+    check("  clean planned with:  a range " in m.output and "(measured)" in m.output,
+          "(0.24) ... and the clean's costs, measured at load")
     hang_line = [l for l in m.output.split("\n") if l.startswith("  at &")]
     check(hang_line and "&48000000 &00000701" in hang_line[0], "... with the STALL it stopped at: %s" % hang_line)
+    m.output = ""
+    mod.command("EtnaRender", "cleancost", 1)
+    check("clean planned with:  a range " in m.output, "(0.24) *EtnaRender cleancost measures again")
     check(not m.gpu_errors, "the GPU saw nothing wrong: %s" % m.gpu_errors[:3])
 
     # (0.05) the kit's hang test: on the ARMX6 a lone STALL didn't hang
@@ -1803,7 +1822,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.23: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.24: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")

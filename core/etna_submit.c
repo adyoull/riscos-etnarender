@@ -41,6 +41,20 @@ etna_fence_done (struct etna_dev *gpu, uint32_t seq)
   return !fence_after (seq, gpu->completed_fence);
 }
 
+/* (0.24) RISC3D 0.17: a fence whose job a reset ended (the hung one, or
+   all of them when the reset was asked for) is "not done, and won't
+   be": RISC3D_Wait says -EIO. Jobs the reset ran again aren't lost. */
+int
+etna_fence_lost (struct etna_dev *gpu, uint32_t seq)
+{
+  if (!seq)
+    return 0;
+  for (int i = 0; i < ETNA_MAX_JOBS; i++)
+    if (gpu->lost_seq[i] == seq)
+      return 1;
+  return 0;
+}
+
 static int
 event_alloc (struct etna_dev *gpu)
 {
@@ -164,6 +178,7 @@ recover (struct etna_dev *gpu, struct etna_job *guilty, int all)
 	{
 	  job->guilty = job == guilty;
 	  job->failed = 1;
+	  gpu->lost_seq[gpu->lost_next++ % ETNA_MAX_JOBS] = job->seq;	/* (0.24) */
 	  job->event = -1;
 	  if (fence_after (job->seq, gpu->completed_fence))
 	    gpu->completed_fence = job->seq;

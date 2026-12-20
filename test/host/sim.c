@@ -643,6 +643,9 @@ test_hang (void)
   CHECK (gpu->files[f].resets == 1 && gpu->files[f2].resets == 0);
   CHECK (test_fence (f, 2) == 0);		/* the hung job's fence is let go too */
   CHECK (gpu->completed_fence == 4);
+  /* (0.24) but it was lost (RISC3D_Wait: -EIO); those run again weren't */
+  CHECK (etna_fence_lost (gpu, 2) && !etna_fence_lost (gpu, 3) && !etna_fence_lost (gpu, 4)
+	 && !etna_fence_lost (gpu, 1) && !etna_fence_lost (gpu, 0));
   /* what was recorded: the job, where the front end was (in the job's stream) */
   struct etna_hang *hg = &gpu->stats.first_hang;
   CHECK (hg->seq == 2 && hg->dma_address == hg->stream_va && hg->stream_bytes == 16);
@@ -2314,22 +2317,39 @@ test_present_clean_src (void)
   p.uif_height_or_stride = stride, p.flags = DRM_RISCOS_PRESENT_CLEAN_SRC;
   p.rects = (uintptr_t) r;
 
-  /* a narrow rectangle: its rows, one range each */
+  /* a narrow rectangle, with ranges cheap to start: its rows, one
+     range each, after one barrier (0.24) */
   r[0] = (struct drm_riscos_present_rect) { 0, 0, 16, 8, 8, 4 };
   p.rect_count = 1;
-  sim.clean_n = 0;
+  sim.clean_cost = (struct plat_clean_cost) { 100, 6500, 2700000, 1 };
+  sim.clean_n = 0, sim.clean_dsbs = 0;
   CHECK (present (f, &p, 0) == 0 && p.out_sync);
   CHECK (sim.clean_n == 8 && sim.clean_off[0] == 4 * stride + 32 && sim.clean_len[0] == 64
-	 && sim.clean_off[7] == 11 * stride + 32);
+	 && sim.clean_off[7] == 11 * stride + 32 && sim.clean_dsbs == 1);
   CHECK (gpu->stats.present_cleans == 1 && gpu->stats.present_clean_ranges == 8);
   CHECK (wait_fence (f, p.out_sync, 10) == 0);
+  /* (0.24) the same with the defaults (a range costs 20 us: about 3 KB
+     of cleaning): one span, first byte to last */
+  memset (&sim.clean_cost, 0, sizeof sim.clean_cost);
+  sim.clean_n = 0, sim.clean_dsbs = 0;
+  CHECK (present (f, &p, 0) == 0);
+  CHECK (sim.clean_n == 1 && sim.clean_off[0] == 4 * stride + 32 && sim.clean_len[0] == 7 * stride + 64
+	 && sim.clean_dsbs == 1 && gpu->stats.present_clean_spans == 1);
+  CHECK (wait_fence (f, p.out_sync, 10) == 0);
+  /* (0.24) a whole cache cheaper than even that: the whole cache, no barrier */
+  sim.clean_cost = (struct plat_clean_cost) { 20000, 6500, 30000, 1 };
+  sim.clean_n = 0, sim.clean_dsbs = 0, sim.clean_wholes = 0;
+  CHECK (present (f, &p, 0) == 0);
+  CHECK (sim.clean_n == 0 && sim.clean_dsbs == 0 && sim.clean_wholes == 1);
+  CHECK (wait_fence (f, p.out_sync, 10) == 0);
+  memset (&sim.clean_cost, 0, sizeof sim.clean_cost);
 
   /* rows covering most of the stride: one span */
   r[0] = (struct drm_riscos_present_rect) { 0, 0, 200, 10, 0, 20 };
   r[1] = (struct drm_riscos_present_rect) { 0, 100, 1, 1, 255, 63 };	/* one pixel: one range */
   p.rect_count = 2;
-  sim.clean_n = 0;
-  CHECK (present (f, &p, 0) == 0);
+  sim.clean_n = 0, sim.clean_dsbs = 0;
+  CHECK (present (f, &p, 0) == 0 && sim.clean_dsbs == 1);
   CHECK (sim.clean_n == 2 && sim.clean_off[0] == 20 * stride && sim.clean_len[0] == 9 * stride + 800
 	 && sim.clean_off[1] == 63 * stride + 255 * 4 && sim.clean_len[1] == 4);
   CHECK (wait_fence (f, p.out_sync, 10) == 0);
@@ -2337,9 +2357,9 @@ test_present_clean_src (void)
   /* clipped to the source: a rectangle off its edge cleans nothing */
   r[0] = (struct drm_riscos_present_rect) { 0, 0, 16, 16, 300, 0 };
   p.rect_count = 1;
-  sim.clean_n = 0;
+  sim.clean_n = 0, sim.clean_dsbs = 0;
   present (f, &p, 0);
-  CHECK (sim.clean_n == 0);
+  CHECK (sim.clean_n == 0 && sim.clean_dsbs == 0);
 
   /* a buffer of the driver's own (write-combined): no cleaning */
   uint32_t *cpu;
@@ -2350,7 +2370,8 @@ test_present_clean_src (void)
   CHECK (present (f, &p, 0) == 0 && sim.cache_ops == ops);
   CHECK (wait_fence (f, p.out_sync, 10) == 0);
 
-  /* at the threshold or more: the whole cache once (1 MB source, all of it) */
+  /* (0.24) more than the whole cache costs (a span of about 500 KB is
+     3.2 ms by the defaults, the whole cache 2.7): the whole cache once */
   uint32_t bw = 512, bh = 520, bstride = 2048;
   struct drm_etnaviv_gem_userptr up2 = { (uintptr_t) sim.user_mem + ETNA_PAGE * 16 * 4, bstride * bh,
 					  ETNA_USERPTR_READ, 0 };
@@ -2360,8 +2381,9 @@ test_present_clean_src (void)
   r[1] = (struct drm_riscos_present_rect) { 0, 0, 512, 400, 0, 100 };
   p.rect_count = 2;
   uint32_t wholes = gpu->stats.present_clean_wholes;
-  sim.clean_n = 0;
-  CHECK (present (f, &p, 0) == 0 && gpu->stats.present_clean_wholes == wholes + 1 && sim.clean_n == 1);
+  sim.clean_n = 0, sim.clean_wholes = 0;
+  CHECK (present (f, &p, 0) == 0 && gpu->stats.present_clean_wholes == wholes + 1 && sim.clean_n == 0
+	 && sim.clean_wholes == 1);
   CHECK (wait_fence (f, p.out_sync, 10) == 0);
 
   /* (RISC3D 0.17) reason 9's flags (its rectangles are a 32-bit

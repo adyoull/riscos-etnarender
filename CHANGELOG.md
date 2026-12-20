@@ -1,5 +1,38 @@
 # Changes
 
+## 0.24 (20 December 2026) - a present's clean planned by cost; Wait's -EIO
+
+Strada measured 0.23's CLEAN_SRC on the ARMX6 (2026-12-20): correct,
+but its scrolling page damages one big rectangle a frame, which 0.23
+cleaned row by row (rows of less than half the stride), 174 ranges each
+after its own 764369 DSB: 6.3 ms a frame where the whole cache takes
+2.7. RISC3D asked that RISC3D_Wait give -EIO for a job a reset lost, as
+the 0.17 spec says.
+
+- CLEAN_SRC and reason 9's CPU_WROTE: the clean is planned by cost.
+  Each rectangle (clipped to the source and the BO) is cleaned row by
+  row or as one span, first byte to last, whichever costs less; the
+  whole cache once if that costs less than the plan. One DSB before the
+  plan's ranges, not one each (erratum 764369 wants a DSB before
+  maintenance by address, with no stores between: Linux's
+  v7_dma_clean_range has one before its loop). The 1 MB threshold no
+  longer applies to presents.
+- The costs (a range's start, a KB, the whole cache) are measured at
+  load with the HAL's fine clock: 64 KB the CPU has just written
+  cleaned as one range, as 64 ranges of 1 KB, and the whole cache, the
+  least of five tries. Defaults without a fine clock: 20 us a range,
+  6.5 us a KB, 2.7 ms the whole cache (from Strada's numbers).
+  `*EtnaRender cleancost` measures again; `*EtnaRender` shows "clean
+  planned with" and counts spans.
+- RISC3D_Wait (reason 12): -EIO (5) for a fence whose job a reset ended
+  without running (the hung job, or every job on a reset asked for).
+  Jobs the reset ran again give 0 when they end. The last 64 lost
+  fences are kept. `*EtnaRender` "fences lost (-EIO)"; stats word 107
+  (108: rectangles cleaned as one span).
+- Kit 24: PClean adds one big rectangle a frame (600 x 400 of a 1280 x
+  400 source, 50 frames, every pixel checked), with the time taken and
+  how it was cleaned.
+
 ## 0.23 (20 December 2026) - clean only what a present reads; RISC3D 0.17
 
 Strada presents each browser frame from a cached import its CPU writes.

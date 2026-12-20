@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 23		/* 0.23 */
+#define VERSION 24		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -142,7 +142,7 @@ ERROR_BLOCK (err_reason, 0x82400E, "RISC3D asked EtnaRender for something it doe
    which shared &81D38E in the provisional block, have their own */
 ERROR_BLOCK (err_setting, 0x824010, "EtnaRender has no setting of that name");
 ERROR_BLOCK (err_range, 0x824011, "That value is outside the setting's range");
-ERROR_BLOCK (err_syntax, 0x82400F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | sleep on|off | memory [<keep MB> [<ahead MB>]] | upcalls on|off | irqack on|off | claimclean on|off | gpuclock 1|2|4|8]");
+ERROR_BLOCK (err_syntax, 0x82400F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | cleancost | sleep on|off | memory [<keep MB> [<ahead MB>]] | upcalls on|off | irqack on|off | claimclean on|off | gpuclock 1|2|4|8]");
 
 /* (0.16) libgcc's division by zero would call raise(), which a module
    hasn't: the division routines (used from 0.16, for averages and the
@@ -859,8 +859,9 @@ driver_call_body (regs *r)
 	 (0 polls, -1 for ever) -> r0 = 0, -ETIMEDOUT (110), -EINTR (4:
 	 Escape only) or another negated errno. The program's own wait
 	 (OS_UpCall 6, as its other waits); the wait's own EINTR (it gave
-	 way to other threads) is asked again here. A reset ends the
-	 wait: its fences pass */
+	 way to other threads) is asked again here. (0.24) A fence whose
+	 job a reset ended without running gives -EIO (5): not done, and
+	 won't be (jobs the reset ran again give 0 when they end) */
       {
 	int f = (int) r->r[1] - 1;
 	uint32_t seq = r->r[2], cs = r->r[3];
@@ -883,6 +884,11 @@ driver_call_body (regs *r)
 		  break;
 	      }
 	    while (ret == -ETNA_EINTR);
+	  }
+	if (!ret && seq && etna_fence_lost (dev, seq))
+	  {
+	    ret = -ETNA_EIO;
+	    dev->stats.waits_lost++;
 	  }
 	r->r[0] = (unsigned) ret;
 	return 0;
@@ -1585,6 +1591,25 @@ mod_init (const char *tail, int instance, void *pw)
 
 /* ---- *commands ---- */
 
+/* (0.24) what a present's clean is planned with */
+static void
+write_clean_cost (void)
+{
+  const struct plat_clean_cost *k = plat_clean_cost ();
+  write0 ("  clean planned with:  a range ");
+  write_dec (k->range_ns / 1000);
+  write0 (".");
+  write_dec ((k->range_ns % 1000) / 100);
+  write0 (" us + ");
+  write_dec (k->kb_ns);
+  write0 (" ns a KB; the whole cache ");
+  write_dec (k->whole_ns / 1000);
+  write0 (" us (");
+  write0 (k->measured ? "measured" : "defaults: no fine clock");
+  write0 (")");
+  newline ();
+}
+
 static void
 line (const char *label, uint32_t v)
 {
@@ -1816,6 +1841,13 @@ mod_command_body (int index, const char *tail, int argc)
     tail++;
   if (argc > 0 && *tail >= ' ')
     {
+      if (word_is (tail, "cleancost"))
+	{
+	  /* (0.24) *EtnaRender cleancost: a present clean's costs measured again */
+	  imx6_clean_cost_measure ();
+	  write_clean_cost ();
+	  return 0;
+	}
       if (word_is (tail, "cache"))
 	{
 	  /* (0.11) *EtnaRender cache [<KB>]: the whole-cache threshold */
@@ -2113,16 +2145,20 @@ mod_command_body (int index, const char *tail, int argc)
   write0 (" dropped for a new screen mode)");
   newline ();
   line ("  waits for the GPU:   ", s->present_waits);
+  line ("  fences lost (-EIO):  ", s->waits_lost);	/* (0.24) RISC3D_Wait after a reset */
   write0 ("  sources cleaned:     ");	/* (0.23) CLEAN_SRC */
   write_dec (s->present_cleans);
   write0 (" presents (CLEAN_SRC): ");
   write_dec (s->present_clean_ranges);
   write0 (" ranges, ");
   write_dec (s->present_clean_kb);
-  write0 (" KB; the whole cache ");
+  write0 (" KB (");
+  write_dec (s->present_clean_spans);
+  write0 (" spans); the whole cache ");
   write_dec (s->present_clean_wholes);
   write0 (" times");
   newline ();
+  write_clean_cost ();			/* (0.24) */
   write0 ("  screen mapped:       ");
   write_dec (s->screen_maps);
   write0 (" times; its address found ");

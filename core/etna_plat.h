@@ -26,6 +26,22 @@ void plat_pages_release (struct etna_dev *gpu, uint32_t first, uint32_t n);
 int plat_cache_ok (void);
 void plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes);
 uint32_t plat_cache_threshold (void);	/* (0.23) bytes from which a clean is of the whole cache */
+/* (0.24) A present's clean, planned by cost: what a range costs to
+   start, what each KB of it costs, and what the whole cache costs
+   (measured at load where there is a fine clock). The plan's ranges go
+   after one barrier (Cortex-A9 erratum 764369 asks for a DSB before
+   maintenance by address, not one per range: Linux's v7_dma_clean_range
+   has one before its loop), each by address and never turned into the
+   whole cache; or the whole cache once. */
+struct plat_clean_cost
+{
+  uint32_t range_ns, kb_ns, whole_ns;
+  uint32_t measured;			/* 0: the defaults */
+};
+const struct plat_clean_cost *plat_clean_cost (void);
+void plat_cache_range_dsb (void);
+void plat_cache_clean_inval_range (struct etna_dev *gpu, const void *p, uint32_t bytes);
+void plat_cache_clean_inval_whole (struct etna_dev *gpu);
 /* (0.13) the same, safe in the interrupt (no SWI, not timed) */
 void plat_cache_clean_inval_irq (struct etna_dev *gpu, const void *p, uint32_t bytes);
 /* after claim: the page's physical address (MMU version 1's entries are

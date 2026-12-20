@@ -24,7 +24,7 @@ r1; RISC3D_Close closes it. It registers again when a RISC3D arrives
 | 6 statistics | `struct r3d_stats` (RISC3D's `r3d_stats.h`): flags memory, clock, clients, resets, (0.08) presents, and the temperature and ARM clock when they can be read; one engine, "3D"; a client per open file with its task, jobs, GPU time and buffer memory. Times are an estimate to the centisecond. Nothing waits |
 | 7 counters (0.08) | RISC3D_Counters: see below |
 | 5 desktop 2D | not offered |
-| 12 wait (0.23, RISC3D 0.17, flags bit 9) | RISC3D_Wait: r1 file, r2 fence (a present's, at offset 60, or any of the file's), r3 timeout in cs (0 polls, -1 for ever) -> r0 0, -110 (ETIMEDOUT), -4 (EINTR: Escape only) or -errno. The program's own wait (OS_UpCall 6); the wait's own EINTR is asked again inside. A reset ends it: its fences pass |
+| 12 wait (0.23, RISC3D 0.17, flags bit 9) | RISC3D_Wait: r1 file, r2 fence (a present's, at offset 60, or any of the file's), r3 timeout in cs (0 polls, -1 for ever) -> r0 0, -110 (ETIMEDOUT), -4 (EINTR: Escape only) or -errno. The program's own wait (OS_UpCall 6); the wait's own EINTR is asked again inside. A reset ends it. (0.24) A fence whose job the reset ended without running gives -5 (EIO: not done, and won't be); jobs the reset ran again give 0 when they end |
 | 13 caps (0.23) | RISC3D_GPUCaps: r1 file (or 0), r2 -> buffer, r3 size -> r2 bytes filled (whole words, at most 40). EtnaRender: layouts &61 (&1E1 with two pixel pipes), formats &1F, present flags &18 (CPU_WROTE, FENCE), align 16 x 4, src_rows 1, pitch align 1, page 4096, features &0C (FENCE + Wait; Import and Release), max_rects 256 |
 | 14 release (0.23) | RISC3D_Release: r1 file, r2 a handle from RISC3D_Import -> r0 0 or -errno; as GEM_CLOSE (the GPU's last use of the memory ends first, up to 2 s) |
  Files are closed when the Wimp task that opened them ends; a
@@ -80,6 +80,11 @@ counters held: what was counted up to it is kept.
 
 `*EtnaRender cache [<KB>]` (0.11) shows or sets from what size a cached
 buffer's cleaning does the whole cache (default 1 MB; 0 puts that back).
+
+`*EtnaRender cleancost` (0.24) measures again what a present's clean
+costs (a range's start, a KB, the whole cache) and shows it; the
+module measures it when it loads. `*EtnaRender` shows it as "clean
+planned with".
 
 `*EtnaRender counters <event> ...` selects from the command line
 (numbers or names, any case), `*EtnaRender counters` shows the totals,
@@ -161,12 +166,15 @@ struct drm_riscos_present
 
 - **`CLEAN_SRC` (0.23, asked by Strada):** for a source the CPU caches
   and writes (a cached import, or a cached BO), the bytes the
-  rectangles read are cleaned out of the CPU's caches (by address, each
-  after the 764369 DSB) just before the copy, in the caller's context:
-  a row at a time, or a rectangle's whole span when its rows cover at
-  least half the stride; if the rectangles come to the cache threshold
-  (`*EtnaRender cache`, 1 MB by default) or more, the whole cache once
-  instead. Tiled sources: the whole buffer. Nothing for a write-combined
+  rectangles read are cleaned out of the CPU's caches just before the
+  copy, in the caller's context. (0.24) Planned by cost: each
+  rectangle (clipped) row by row or as one span from its first byte to
+  its last, whichever costs less, all after one 764369 DSB; or the
+  whole cache once if that costs less than the plan. The costs (a
+  range's start, a KB, the whole cache) are measured when the module
+  loads (`*EtnaRender cleancost` measures again and shows them;
+  defaults without the HAL's fine clock). 0.23 went row by row (a span
+  at half the stride), a DSB each, and the whole cache from 1 MB. Tiled sources: the whole buffer. Nothing for a write-combined
   BO. It replaces a GEM_CPU_FINI of the whole buffer before each present.
   0.22 and earlier refuse the flag with `-EINVAL`: try it, and fall back
   to CPU_PREP/CPU_FINI. `*EtnaRender`'s "sources cleaned" line counts it.
@@ -453,6 +461,8 @@ steps' microseconds in that order, 99-100 the bytes (low, high), 101 BOs,
 102 addresses. Timed by the HAL's counter; "none (the HAL gives no fine
 clock)" if it has none. (0.23) 103 presents with CLEAN_SRC that cleaned,
 104 ranges cleaned, 105 their KB, 106 whole-cache cleans instead.
+(0.24) 107 RISC3D_Waits answered -EIO (a reset lost the job), 108
+rectangles cleaned as one span.
 
 ## Mesa versions
 

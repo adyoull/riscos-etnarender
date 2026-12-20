@@ -50,6 +50,8 @@ struct simgpu
   int cache_ops;			/* plat_cache_clean_inval calls */
   uint32_t clean_off[64], clean_len[64];	/* (0.23) the last ranges cleaned in the program's memory */
   int clean_n;
+  int clean_dsbs, clean_wholes;		/* (0.24) a present's barriers and whole-cache cleans */
+  struct plat_clean_cost clean_cost;	/* (0.24) what plat_clean_cost gives (0s: the module's defaults) */
   uint8_t cached[SIM_AREA_PAGES];	/* pages mapped cached */
   int errors;				/* things a real GPU would have got wrong */
   char last_log[128];

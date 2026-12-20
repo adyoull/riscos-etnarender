@@ -616,6 +616,7 @@ imx6_cache_init (void)
   if (!cache_threshold || cache_threshold > (16u << 20))
     cache_threshold = 1u << 20;
   imx6_ticks_init ();
+  imx6_clean_cost_measure ();		/* (0.24) */
 }
 
 /* ---- (0.16) the fine clock: the HAL's counter ----
@@ -742,6 +743,106 @@ plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)
       imx6_cache_ranges++;
     }
   imx6_cache_cs += plat_time_cs () - t0;
+}
+
+/* ---- (0.24) a present's clean, planned by cost ---- */
+
+void
+plat_cache_range_dsb (void)
+{
+  if (plat_cache_ok ())
+    range_dsb ();
+}
+
+/* by address, after plat_cache_range_dsb (one for a run of these, with
+   no stores between): never the whole cache */
+void
+plat_cache_clean_inval_range (struct etna_dev *gpu, const void *p, uint32_t bytes)
+{
+  (void) gpu;
+  if (!plat_cache_ok () || !bytes)
+    return;
+  armop_clean_inval_range (p, (const char *) p + bytes);
+  imx6_cache_ranges++;
+}
+
+void
+plat_cache_clean_inval_whole (struct etna_dev *gpu)
+{
+  (void) gpu;
+  if (!plat_cache_ok ())
+    return;
+  armop_clean_inval_all ();
+  imx6_cache_wholes++;
+}
+
+/* The defaults, where nothing was measured: from Strada's ARMX6 run of
+   0.23 (174 ranges and 430 KB in 6.3 ms; the whole cache 2.7 ms) */
+static struct plat_clean_cost clean_cost = { 20000, 6500, 2700000, 0 };
+
+const struct plat_clean_cost *
+plat_clean_cost (void)
+{
+  return &clean_cost;
+}
+
+static uint32_t
+ticks_ns (uint32_t ticks)
+{
+  return (uint32_t) ((uint64_t) ticks * 1000000u / hal_ticks_ms);
+}
+
+/* Measured (at load, and *EtnaRender cleancost): 64 KB the CPU has just
+   written cleaned as one range, the same as 64 ranges of 1 KB, and the
+   whole cache; the least of five tries each. A range's start is what
+   the 64 cost more than the one; a KB is the rest of the one range's
+   time over 64. 0 if there's no fine clock or no ARMops (the defaults
+   stay). */
+#define CC_BYTES (64u << 10)
+int
+imx6_clean_cost_measure (void)
+{
+  if (!hal_ticks_ms || !plat_cache_ok ())
+    return 0;
+  uint8_t *buf = rma_claim (CC_BYTES + 32);
+  if (!buf)
+    return 0;
+  uint8_t *b = (uint8_t *) (((uintptr_t) buf + 31) & ~(uintptr_t) 31);
+  uint32_t one = ~0u, many = ~0u, whole = ~0u;
+  for (int t = 0; t < 5; t++)
+    {
+      memset (b, t, CC_BYTES);
+      uint32_t t0 = plat_ticks ();
+      range_dsb ();
+      armop_clean_inval_range (b, b + CC_BYTES);
+      uint32_t d = plat_ticks () - t0;
+      one = d < one ? d : one;
+      memset (b, t + 1, CC_BYTES);
+      t0 = plat_ticks ();
+      range_dsb ();
+      for (uint32_t i = 0; i < CC_BYTES; i += 1024)
+	armop_clean_inval_range (b + i, b + i + 1024);
+      d = plat_ticks () - t0;
+      many = d < many ? d : many;
+      memset (b, t + 2, CC_BYTES);
+      t0 = plat_ticks ();
+      armop_clean_inval_all ();
+      d = plat_ticks () - t0;
+      whole = d < whole ? d : whole;
+    }
+  rma_free (buf);
+  uint32_t one_ns = ticks_ns (one), many_ns = ticks_ns (many), whole_ns = ticks_ns (whole);
+  uint32_t range_ns = many_ns > one_ns ? (many_ns - one_ns) / 63 : 0;
+  uint32_t kb_ns = one_ns > range_ns ? (one_ns - range_ns) / 64 : 0;
+  /* a clock too coarse to tell (or a whole clean that took nothing):
+     keep the defaults */
+  if (!whole_ns || (!range_ns && !kb_ns))
+    return 0;
+  clean_cost.range_ns = range_ns ? range_ns : 1;
+  clean_cost.kb_ns = kb_ns ? kb_ns : 1;
+  clean_cost.whole_ns = whole_ns;
+  clean_cost.measured = 1;
+  return 1;
 }
 
 void

@@ -1,4 +1,4 @@
-EtnaRender test kit 23 (EtnaRender 0.23, 20 December 2026)
+EtnaRender test kit 24 (EtnaRender 0.24, 20 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -122,6 +122,12 @@ browser's frames are: 300 small changed rectangles presented with
 EtnaRender 0.23's CLEAN_SRC, which cleans what each reads out of the
 caches first (every changed pixel must reach the screen), then 300
 without it, which shows how many arrive stale (reported, not failed).
+Kit 24 adds one big rectangle a frame (600 x 400 of a 1280-wide
+picture, as a scrolling web page): 50 frames, every pixel checked, and
+how long the presents took and how EtnaRender 0.24 cleaned them (row
+by row, one span, or the whole cache, whichever it worked out costs
+least). *EtnaRender's "clean planned with" line gives the costs it
+measured when it loaded.
 
 What YUV tests (kit 22)
 -----------------------

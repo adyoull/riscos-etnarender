@@ -1011,6 +1011,31 @@ _Static_assert (sizeof (struct etna_present_rect) == sizeof (struct drm_riscos_p
    the stride; the whole cache once, instead, when they come to the
    threshold or more. Nothing for a buffer the CPU doesn't cache. Tiled
    sources: the whole buffer (by address, or the whole cache). */
+/* (0.24) A rectangle's source bytes, clipped to the source and the BO:
+   the first byte, a row's bytes, the rows (each within the BO), and the
+   span from the first byte to the last. 0 if it reads nothing. */
+static int
+clean_rect (const struct drm_riscos_present_rect *r, uint32_t width, uint32_t height, uint32_t stride,
+	    uint32_t size, uint32_t *first, uint32_t *rowb, uint32_t *rows, uint32_t *span)
+{
+  int32_t x0 = r->src_x, y0 = r->src_y;
+  int64_t x1 = (int64_t) x0 + r->width, y1 = (int64_t) y0 + r->height;
+  x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0;
+  x1 = x1 > (int64_t) width ? (int64_t) width : x1;
+  y1 = y1 > (int64_t) height ? (int64_t) height : y1;
+  if (x1 <= x0 || y1 <= y0)
+    return 0;
+  uint64_t f = (uint64_t) y0 * stride + (uint32_t) x0 * 4, row = (uint64_t) (x1 - x0) * 4;
+  if (f + row > size)
+    return 0;
+  uint64_t n = (uint64_t) (y1 - y0);
+  if (f + (n - 1) * stride + row > size)
+    n = (size - f - row) / stride + 1;	/* the rows within the BO */
+  *first = (uint32_t) f, *rowb = (uint32_t) row, *rows = (uint32_t) n;
+  *span = (uint32_t) ((n - 1) * stride + row);
+  return 1;
+}
+
 static int
 present_clean (struct etna_dev *gpu, int f, uint32_t handle, int raster, uint32_t width, uint32_t height,
 	       uint32_t stride, const struct drm_riscos_present_rect *r, uint32_t n)
@@ -1030,65 +1055,68 @@ present_clean (struct etna_dev *gpu, int f, uint32_t handle, int raster, uint32_
     n = 256;
   if (!r)
     return -ETNA_EFAULT;
-  /* what the rectangles read, clipped to the source */
-  uint64_t total = 0;
+  /* (0.24) planned by cost (Strada measured 0.23 on the ARMX6: one big
+     rectangle cleaned row by row, 174 ranges a frame each after its own
+     DSB, took 6.3 ms where the whole cache took 2.7). For each
+     rectangle, clipped to the source, its rows or one span from its
+     first byte to its last, whichever costs less; then the plan, or the
+     whole cache if that costs less (or the plan is more than 256
+     ranges) */
+  const struct plat_clean_cost *k = plat_clean_cost ();
+  uint64_t plan_ns = 0;
+  uint32_t plan_ranges = 0;
   if (raster && stride)
     for (uint32_t i = 0; i < n; i++)
       {
-	int32_t x0 = r[i].src_x, y0 = r[i].src_y, x1 = x0 + r[i].width, y1 = y0 + r[i].height;
-	x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0;
-	x1 = x1 > (int32_t) width ? (int32_t) width : x1;
-	y1 = y1 > (int32_t) height ? (int32_t) height : y1;
-	if (x1 > x0 && y1 > y0)
-	  total += (uint64_t) (y1 - y0) * (uint32_t) (x1 - x0) * 4;
+	uint32_t first, rowb, rows, span;
+	if (!clean_rect (&r[i], width, height, stride, size, &first, &rowb, &rows, &span))
+	  continue;
+	uint64_t by_rows = (uint64_t) rows * k->range_ns + (((uint64_t) rowb * rows * k->kb_ns) >> 10);
+	uint64_t by_span = k->range_ns + (((uint64_t) span * k->kb_ns) >> 10);
+	if (rows > 1 && by_rows < by_span)
+	  plan_ns += by_rows, plan_ranges += rows;
+	else
+	  plan_ns += by_span, plan_ranges++;
       }
   else
-    total = size;
-  if (total >= plat_cache_threshold ())
+    plan_ns = k->range_ns + (((uint64_t) size * k->kb_ns) >> 10), plan_ranges = 1;
+  if (!plan_ranges)
+    return 0;
+  if (plan_ns >= k->whole_ns || plan_ranges > 256 * 16)
     {
-      plat_cache_clean_inval (gpu, cpu, size);	/* the whole cache */
+      plat_cache_clean_inval_whole (gpu);
       gpu->stats.present_clean_wholes++;
       return 0;
     }
+  plat_cache_range_dsb ();		/* one for the lot (764369) */
   if (!raster || !stride)
     {
-      plat_cache_clean_inval (gpu, cpu, size);
+      plat_cache_clean_inval_range (gpu, cpu, size);
       gpu->stats.present_clean_ranges++;
       gpu->stats.present_clean_kb += size >> 10;
       return 0;
     }
   for (uint32_t i = 0; i < n; i++)
     {
-      int32_t x0 = r[i].src_x, y0 = r[i].src_y, x1 = x0 + r[i].width, y1 = y0 + r[i].height;
-      x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0;
-      x1 = x1 > (int32_t) width ? (int32_t) width : x1;
-      y1 = y1 > (int32_t) height ? (int32_t) height : y1;
-      if (x1 <= x0 || y1 <= y0)
+      uint32_t first, rowb, rows, span;
+      if (!clean_rect (&r[i], width, height, stride, size, &first, &rowb, &rows, &span))
 	continue;
-      uint32_t row = (uint32_t) (x1 - x0) * 4;
-      uint64_t first = (uint64_t) y0 * stride + (uint32_t) x0 * 4;
-      uint64_t span_end = (uint64_t) (y1 - 1) * stride + (uint32_t) x1 * 4;
-      if (span_end > size)
-	span_end = size;
-      if (first >= span_end)
-	continue;
-      if (row * 2 >= stride || y1 - y0 == 1)
+      uint64_t by_rows = (uint64_t) rows * k->range_ns + (((uint64_t) rowb * rows * k->kb_ns) >> 10);
+      uint64_t by_span = k->range_ns + (((uint64_t) span * k->kb_ns) >> 10);
+      if (rows > 1 && by_rows < by_span)
 	{
-	  plat_cache_clean_inval (gpu, cpu + first, (uint32_t) (span_end - first));
-	  gpu->stats.present_clean_ranges++;
-	  gpu->stats.present_clean_kb += (uint32_t) ((span_end - first) >> 10);
+	  for (uint32_t y = 0; y < rows; y++)
+	    plat_cache_clean_inval_range (gpu, cpu + first + y * stride, rowb);
+	  gpu->stats.present_clean_ranges += rows;
+	  gpu->stats.present_clean_kb += (uint32_t) (((uint64_t) rowb * rows) >> 10);
 	}
       else
-	for (int32_t y = y0; y < y1; y++)
-	  {
-	    uint64_t a = (uint64_t) y * stride + (uint32_t) x0 * 4;
-	    if (a + row > size)
-	      break;
-	    plat_cache_clean_inval (gpu, cpu + a, row);
-	    gpu->stats.present_clean_ranges++;
-	  }
-      if (!(row * 2 >= stride || y1 - y0 == 1))
-	gpu->stats.present_clean_kb += (uint32_t) (((uint64_t) row * (uint32_t) (y1 - y0)) >> 10);
+	{
+	  plat_cache_clean_inval_range (gpu, cpu + first, span);
+	  gpu->stats.present_clean_ranges++;
+	  gpu->stats.present_clean_spans += rows > 1;
+	  gpu->stats.present_clean_kb += span >> 10;
+	}
     }
   return 0;
 }

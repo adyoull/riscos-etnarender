@@ -268,6 +268,9 @@ struct etna_stats
   uint32_t present_clean_ranges;	/* the ranges cleaned by address */
   uint32_t present_clean_kb;		/* and their KB */
   uint32_t present_clean_wholes;	/* the whole cache instead (at the threshold) */
+  /* 0.24 */
+  uint32_t waits_lost;			/* RISC3D_Waits answered -EIO: the job lost in a reset */
+  uint32_t present_clean_spans;		/* rectangles cleaned as one span, not row by row */
 };
 
 /* (0.13) A present's ragged edges, copied by the CPU once its job has
@@ -364,6 +367,11 @@ struct etna_dev
   uint32_t next_fence;
   volatile uint32_t completed_fence;
   uint32_t hangcheck_dma_addr, hangcheck_primid, hangcheck_fence;
+  /* (0.24) the fences of jobs a reset ended without running (RISC3D_Wait
+     gives -EIO for them): the last ETNA_MAX_JOBS, as many as can be
+     queued at once */
+  uint32_t lost_seq[ETNA_MAX_JOBS];
+  uint32_t lost_next;
   unsigned freq_scale, fe_waitcycles;
   unsigned flush_seq;			/* the MMU flush the GPU has done */
   /* Linux's etnaviv_iommu_global and the one shared v1 context */
@@ -559,6 +567,7 @@ int etna_lookup_bo (struct etna_dev *gpu, int file, uint32_t handle);
 
 /* etna_submit.c: jobs, fences, the service routine */
 int etna_fence_done (struct etna_dev *gpu, uint32_t seq);
+int etna_fence_lost (struct etna_dev *gpu, uint32_t seq);	/* (0.24) its job ended by a reset, not run */
 int etna_submit (struct etna_dev *gpu, int file, struct drm_etnaviv_gem_submit *args);
 void etna_service (struct etna_dev *gpu);	/* interrupts on, not in an interrupt */
 /* timeout: absolute (see drm.h), or 0 for "don't wait" (-EBUSY) */
