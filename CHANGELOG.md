@@ -32,6 +32,14 @@ the 0.17 spec says.
 - Kit 24: PClean adds one big rectangle a frame (600 x 400 of a 1280 x
   400 source, 50 frames, every pixel checked), with the time taken and
   how it was cleaned.
+- On the ARMX6 (kit 24, 20 Dec): measured at load, a range 15.0 us +
+  5.17 us a KB, the whole cache 1,249 us. PClean 19 passed: the 300
+  small rectangles every pixel right, cleaned as 295 spans and 5 single
+  rows (17 KB a present); the big rectangle every pixel right in 50
+  frames, the whole cache each (rows would have been about 10.8 ms, a
+  span 10.6). Extras 23. Check 21 the first time (the first job's
+  interrupt lost the race to the driver looking: the job was found done
+  first and the GPU's interrupt status already read), 22 run again.
 
 ## 0.23 (20 December 2026) - clean only what a present reads; RISC3D 0.17
 
