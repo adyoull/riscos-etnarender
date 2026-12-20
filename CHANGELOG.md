@@ -37,6 +37,11 @@ queue order holds, with two gaps in the CPU's paths; RISC3D settled it
 - Kit 25: PClean adds an in-fence across files: a second file clears
   the same memory with the GPU, presented at once with that fence, 20
   rounds, every pixel checked; and a fence not yet issued refused.
+- On the ARMX6 (kit 25, 20 Dec, 23:29-23:32; RISC3D 0.17 from the 0.46
+  release loaded): Check 22, PClean 24, Extras 23. The in-fence: 20
+  rounds of another file's GPU clear presented at once, 0 wrong pixels
+  (half out of step), a fence not yet issued refused. Costs measured at
+  load: a range 15.0 us + 5.14 us a KB, the whole cache 1,245 us.
 
 ## 0.24 (20 December 2026) - a present's clean planned by cost; Wait's -EIO
 
