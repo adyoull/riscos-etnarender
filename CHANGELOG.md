@@ -31,6 +31,10 @@ every frame (2.4-3.3 ms).
 - Kit 23: PClean (`EtnaCheck presentclean`): 300 changed rectangles of a
   cached import the CPU writes, presented with CLEAN_SRC (every pixel
   must arrive), then 300 without (stale lines shown, not a failure).
+- On the ARMX6 (kit 23, 20 Dec): Check 22, PClean 16 and Extras 23
+  passed. With CLEAN_SRC 201,597 changed pixels in 300 rounds, 0 wrong
+  (5,487 ranges, 647 KB cleaned, the whole cache never); without it
+  154,475 of 180,324 pixels stale in 299 of 300 rounds.
 
 ## Kit 22 (18 December 2026) - the YUV tiler (no module change: 0.22)
 
