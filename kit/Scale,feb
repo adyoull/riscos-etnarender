@@ -1,0 +1,9 @@
+| Scale: after Video (kit 32). A 1920 x 1080 picture converted and scaled
+| by the 2D core: to 1080p, 1440 x 1080, 1440 x 810, 720p and 540p, into
+| memory and onto the screen, each timed; then kit 32's experiments with
+| the 1440 x 810 case (*EtnaRender 2d exp 0-5), each against 0.30's
+| two passes. Obey it with a label (e.g. "idle" or "VPU decoding") to
+| say what else was running. Appends to Results.
+RMEnsure EtnaRender 0.31 Error Run Check first
+WimpSlot -min 12000K -max 12000K
+Run <Obey$Dir>.EtnaCheck scale-exp -label "%*0" -o <Obey$Dir>.Results

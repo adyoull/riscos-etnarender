@@ -653,6 +653,19 @@ bilinear_kernel (uint32_t *k)
 static uint32_t crop_x, crop_y;
 static int crop_origin_mode;
 
+/* (0.31) kit 32's experiments with a scale that changes the height
+   (*EtnaRender 2d exp <n>): 0 two passes through an A8R8G8B8 buffer (as
+   0.30); 1 the one-pass blit; 2 the one-pass blit with DE_DEST_CONFIG's
+   ONE_PASS_FILTER_BLT command; 3 two passes through a YUY2 buffer; 4 and
+   5 two passes, the vertical one in 16- or 32-pixel columns */
+static int scale_exp;
+
+void
+etna_2d_scale_exp (int mode)
+{
+  scale_exp = mode >= 0 && mode <= 5 ? mode : 0;
+}
+
 void
 etna_2d_crop_mode (int mode)
 {
@@ -678,7 +691,7 @@ vr_pass (struct g2d_stream *s, int vertical, uint32_t src_format, uint32_t y_add
   load (s, VIVS_DE_DEST_STRIDE, dst_stride);
   load (s, VIVS_DE_DEST_ROTATION_CONFIG, 0);
   load (s, VIVS_DE_DEST_CONFIG, dst_config);
-  uint32_t x0 = vertical ? 0 : crop_x, y0 = vertical ? 0 : crop_y;
+  uint32_t x0 = vertical == 1 ? 0 : crop_x, y0 = vertical == 1 ? 0 : crop_y;
   int origin = x0 | y0 ? crop_origin_mode == 0 : 0;
   load (s, VIVS_DE_VR_SOURCE_IMAGE_LOW, VIVS_DE_VR_SOURCE_IMAGE_LOW_LEFT (x0) | VIVS_DE_VR_SOURCE_IMAGE_LOW_TOP (y0));
   load (s, VIVS_DE_VR_SOURCE_IMAGE_HIGH, VIVS_DE_VR_SOURCE_IMAGE_HIGH_RIGHT (x0 + src_w)
@@ -688,8 +701,9 @@ vr_pass (struct g2d_stream *s, int vertical, uint32_t src_format, uint32_t y_add
   load (s, VIVS_DE_VR_TARGET_WINDOW_LOW, VIVS_DE_VR_TARGET_WINDOW_LOW_LEFT (0) | VIVS_DE_VR_TARGET_WINDOW_LOW_TOP (0));
   load (s, VIVS_DE_VR_TARGET_WINDOW_HIGH, VIVS_DE_VR_TARGET_WINDOW_HIGH_RIGHT (dst_w)
 	| VIVS_DE_VR_TARGET_WINDOW_HIGH_BOTTOM (dst_h));
-  load (s, VIVS_DE_VR_CONFIG, vertical ? VIVS_DE_VR_CONFIG_START_VERTICAL_BLIT
-	: VIVS_DE_VR_CONFIG_START_HORIZONTAL_BLIT);
+  /* (0.31) 2: the one-pass blit (kit 32's experiment) */
+  load (s, VIVS_DE_VR_CONFIG, vertical == 2 ? VIVS_DE_VR_CONFIG_START_ONE_PASS_BLIT
+	: vertical ? VIVS_DE_VR_CONFIG_START_VERTICAL_BLIT : VIVS_DE_VR_CONFIG_START_HORIZONTAL_BLIT);
 }
 
 /* ---- the operations ---- */
@@ -800,14 +814,27 @@ emit_convert (struct etna_dev *gpu, struct g2d_stream *s, const struct yuv_src *
   if (!(flags & DRM_RISCOS_2D_F_NO_PE_CONTROL))
     load (s, VIVS_DE_PE_CONTROL, (flags & DRM_RISCOS_2D_F_BT709 ? VIVS_DE_PE_CONTROL_YUV_709 : 0)
 	  | (flags & DRM_RISCOS_2D_F_YUVRGB ? VIVS_DE_PE_CONTROL_YUVRGB_ENABLE : 0));
-  load (s, VIVS_DE_VR_CONFIG_EX, 0);
+  load (s, VIVS_DE_VR_CONFIG_EX, two && scale_exp == 4 ? VIVS_DE_VR_CONFIG_EX_VERTICAL_LINE_WIDTH_PIXELS16
+	: two && scale_exp == 5 ? VIVS_DE_VR_CONFIG_EX_VERTICAL_LINE_WIDTH_PIXELS32 : 0);
   /* the stretch factors: 16.16, (in - 1) / (out - 1) */
   load (s, VIVS_DE_STRETCH_FACTOR_LOW,
 	VIVS_DE_STRETCH_FACTOR_LOW_X (dw > 1 ? ((w - 1) << 16) / (dw - 1) : 1u << 16));
   load (s, VIVS_DE_STRETCH_FACTOR_HIGH,
 	VIVS_DE_STRETCH_FACTOR_HIGH_Y (dh > 1 ? ((h - 1) << 16) / (dh - 1) : 1u << 16));
   load_n (s, VIVS_DE_FILTER_KERNEL (0), kernel, FB_DWORDS);
-  if (two)
+  if (two && (scale_exp == 1 || scale_exp == 2))
+    vr_pass (s, 2, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h, dst, dstride,
+	     dconfig | (scale_exp == 2 ? VIVS_DE_DEST_CONFIG_COMMAND_ONE_PASS_FILTER_BLT : 0), dw, dh);
+  else if (two && scale_exp == 3)
+    {
+      /* YUY2 between the passes: 2 bytes a pixel (the buffer is the
+	 A8R8G8B8 one's size, so there's room) */
+      uint32_t ystride = ((dw + 15) & ~15u) * 2;
+      vr_pass (s, 0, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h,
+	       mid, ystride, VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_YUY2), dw, h);
+      vr_pass (s, 1, DE_FORMAT_YUY2, mid, ystride, 0, 0, 0, 0, dw, h, dst, dstride, dconfig, dw, dh);
+    }
+  else if (two)
     {
       vr_pass (s, 0, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h,
 	       mid, mstride, VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8)

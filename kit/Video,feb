@@ -4,7 +4,7 @@
 | straight onto the screen, pieces through a buffer, an in-fence).
 | Turns the setting video2d on for the test and off after. Not with
 | Turbo Graphics loaded. Appends to Results.
-RMEnsure EtnaRender 0.30 Error Run Check first
+RMEnsure EtnaRender 0.31 Error Run Check first
 WimpSlot -min 6000K -max 6000K
 Run <Obey$Dir>.EtnaCheck video -o <Obey$Dir>.Results
 EtnaRender { >> <Obey$Dir>.Results }

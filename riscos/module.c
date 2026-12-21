@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 30		/* 0.23 */
+#define VERSION 31		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -2051,6 +2051,16 @@ mod_command_body (int index, const char *tail, int argc)
 	  const char *t = tail + 2;
 	  while (*t == ' ')
 	    t++;
+	  if ((t[0] | 32) == 'e' && (t[1] | 32) == 'x')	/* (0.31) "exp <n>": kit 32's */
+	    {
+	      const char *m = t;
+	      while (*m > ' ')
+		m++;
+	      while (*m == ' ')
+		m++;
+	      etna_2d_scale_exp (*m >= '0' && *m <= '5' ? *m - '0' : 0);
+	      return 0;
+	    }
 	  if ((t[0] | 32) == 'c' && (t[1] | 32) == 'r')	/* (0.30) "crop <mode>": the kit's */
 	    {
 	      const char *m = t;

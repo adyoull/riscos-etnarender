@@ -3,7 +3,7 @@
 | copies a picture to the screen), reads the screen back to check them,
 | times 200 presents, then asks the desktop to redraw the area.
 | Takes a few seconds. Appends to Results.
-RMEnsure EtnaRender 0.30 Error Run Check first
+RMEnsure EtnaRender 0.31 Error Run Check first
 WimpSlot -min 4096K -max 4096K
 Run <Obey$Dir>.EtnaCheck present -o <Obey$Dir>.Results
 EtnaRender { >> <Obey$Dir>.Results }

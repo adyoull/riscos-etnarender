@@ -1,5 +1,29 @@
 # Changes
 
+## 0.31 (21 December 2026, an experiment build) - kit 32: 1080p scaled
+
+riscos-ffmpeg found 1080p video scaled to 75% (1440 x 810) reaching
+11-16 pictures a second through the YUV present. The owner said build
+kit 32 to measure it and try faster ways.
+
+- `*EtnaRender 2d exp 0-5` (the kit's): how a scale that changes the
+  height is done. 0, two passes through an A8R8G8B8 buffer (0.30); 1, the
+  one-pass blit (VR_CONFIG START_ONE_PASS_BLIT, which this GC320 doesn't
+  advertise); 2, the same with the ONE_PASS_FILTER_BLT command; 3, two
+  passes through a YUY2 buffer (half the traffic between them); 4 and 5,
+  the vertical pass in 16- or 32-pixel columns.
+- Kit 32: Scale, 1080p to five sizes into memory and onto the screen,
+  each timed, and each experiment against 0.30's way.
+
+On the ARMX6 (21 Dec, 16:50-17:20; kits 32 and 33; not delivered):
+1920 x 1080 I420 to 1920 x 1080: 6.4 ms (6.0 with the VPU decoding);
+to 1440 x 1080: 5.7; to 1440 x 810: 9.5 (9.6 onto the screen); to
+1280 x 720: 7.1 (6.5); to 960 x 540: 9.7. The one-pass blit gives a
+wrong picture on this GC320 (2 ms); YUY2 between the passes is 2.9 ms
+but wrong in places (a real VPU frame: twice the far-out pixels, worst
+254); 32-pixel columns are right and 6% faster (8.9 ms). Kit 33 checked
+that the picture is complete when the request returns. 0.30 reloaded.
+
 ## 0.30 (21 December 2026) - 0.29 with a convert's part given to the VR
 
 0.29 ran on the ARMX6 (kit 30: Check 22/22, GC320 28/28, Video 44/45)

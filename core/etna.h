@@ -708,7 +708,8 @@ struct r3d_present;
 int etna_2d_present_r3d (struct etna_dev *gpu, int f, const struct r3d_present *b, uint32_t size,
 			 uint32_t *fence);
 struct r3d_convert;
-void etna_2d_crop_mode (int mode);	/* (0.30) the kit's: how a convert's part is given to the VR */
+void etna_2d_crop_mode (int mode);
+void etna_2d_scale_exp (int mode);	/* (0.31) kit 32's */	/* (0.30) the kit's: how a convert's part is given to the VR */
 int etna_2d_convert_r3d (struct etna_dev *gpu, int f, struct r3d_convert *c, uint32_t *fence);	/* (0.29) reason 16 */
 int etna_2d_available (struct etna_dev *gpu);	/* the 2D core can be used now: 1 */
 /* etna_present.c: the screen as a 2D destination (its GPU address, mapped) */

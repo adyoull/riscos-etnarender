@@ -3055,6 +3055,139 @@ vpu_test (const char *hold)
 	  && stats[ST_MMU_FAULTS] == 0 && stats[ST_BUS_ERRORS] == 0, "no timeouts, resets, MMU faults or bus errors");
 }
 
+/* ---- (kit 32) a 1080p picture scaled: what each case costs, and kit
+   32's experiments (*EtnaRender 2d exp 1-5) against 0.30's two passes ---- */
+
+/* n conversions, each waited for (the 'R' 0x20 request's own time):
+   best and mean in us; 0 or the request's answer */
+static int
+scale_time (struct drm_riscos_etna_2d *a, int n, uint32_t *best, uint32_t *mean)
+{
+  uint64_t sum = 0;
+  *best = ~0u;
+  for (int k = 0; k < n; k++)
+    {
+      int r = g2d_req (a);
+      if (r)
+	return r;
+      uint32_t us = a->out[DRM_RISCOS_2D_OUT_US];
+      sum += us;
+      *best = us < *best ? us : *best;
+    }
+  *mean = (uint32_t) (sum / (uint64_t) n);
+  return 0;
+}
+
+static void
+scale_test (int experiments, const char *label)
+{
+  say ("A 1920 x 1080 picture scaled (kit 32)%s%s\n", label ? ": " : "", label ? label : "");
+  if (driver_version < 31)
+    {
+      result (0, "EtnaRender 0.31 or later");
+      return;
+    }
+  const char *e = sys_screen (&scr.base, &scr.stride, &scr.width, &scr.height, &scr.bpp, &scr.rgb, &scr.is565);
+  int screen_ok = !e && scr.bpp == 4 && scr.width >= 1920 && scr.height >= 1080;
+  if (!result (video2d (1) != 0, "the setting video2d on"))
+    return;
+  struct drm_riscos_etna_2d a;
+  memset (&a, 0, sizeof a);
+  uint32_t sh = g2d_source (0, 1920, 1080, &a);
+  uint32_t *dc = 0, dh = sh ? new_bo (1920 * 1080 * 4, &dc) : 0;
+  if (!result (sh && dh, "buffers for a 1080p picture"))
+    {
+      video2d (0);
+      return;
+    }
+  static const uint32_t size[][2] = { { 1920, 1080 }, { 1440, 1080 }, { 1440, 810 }, { 1280, 720 }, { 960, 540 } };
+  say ("  case            to memory: best / mean us    to the screen: best / mean us   (10 each, bilinear)\n");
+  int fails = 0;
+  if (screen_ok)
+    dirty (0, 0, 1920, 1080);
+  for (unsigned k = 0; k < sizeof size / sizeof size[0]; k++)
+    {
+      uint32_t b1 = 0, m1 = 0, b2 = 0, m2 = 0;
+      a.op = DRM_RISCOS_2D_YUV, a.flags = DRM_RISCOS_2D_F_BILINEAR;
+      a.dst_handle = dh, a.dst_stride = size[k][0] * 4, a.dst_width = size[k][0], a.dst_height = size[k][1];
+      a.dst_x = a.dst_y = 0;
+      int r1 = scale_time (&a, 10, &b1, &m1), r2 = -1;
+      if (screen_ok)
+	{
+	  a.flags |= DRM_RISCOS_2D_F_DST_SCREEN;
+	  r2 = scale_time (&a, 10, &b2, &m2);
+	}
+      say ("  %4u x %4u     %s%6u / %6u          %s%6u / %6u\n", (unsigned) size[k][0], (unsigned) size[k][1],
+	   r1 ? "!" : " ", (unsigned) b1, (unsigned) m1, r2 ? "!" : " ", (unsigned) b2, (unsigned) m2);
+      fails += r1 != 0 || (screen_ok && r2 != 0);
+    }
+  result (!fails, "every case converted");
+  if (experiments)
+    {
+      /* 1920 x 1080 -> 1440 x 810: 0.30's way, kept, then each
+	 experiment against it */
+      static const char *const exp_name[6] = { "two passes, A8R8G8B8 between (0.30)", "the one-pass blit",
+	"the one-pass blit, ONE_PASS_FILTER_BLT command", "two passes, YUY2 between",
+	"two passes, vertical in 16-pixel columns", "two passes, vertical in 32-pixel columns" };
+      uint32_t *ref = malloc (1440 * 810 * 4);
+      for (int x = 0; ref && x < 6; x++)
+	{
+	  char cmd[32];
+	  snprintf (cmd, sizeof cmd, "EtnaRender 2d exp %d", x);
+	  sys_command (cmd);
+	  memset (dc, 0x5a, 1440 * 810 * 4);
+	  a.op = DRM_RISCOS_2D_YUV, a.flags = DRM_RISCOS_2D_F_BILINEAR;
+	  a.dst_handle = dh, a.dst_stride = 1440 * 4, a.dst_width = 1440, a.dst_height = 810;
+	  uint32_t g0 = stats[ST_G2D_TIMEOUTS];
+	  int r = g2d_req (&a);
+	  /* (kit 33) was it finished when the request said so? The last
+	     pixel, and how many of the last row's, at once and 50 cs on */
+	  volatile uint32_t *last = dc + 1440 * 809;
+	  uint32_t now_last = last[1439], now_row = 0, later_row = 0;
+	  for (int i = 0; i < 1440; i++)
+	    now_row += last[i] != 0x5a5a5a5au;
+	  uint32_t idle = a.out[DRM_RISCOS_2D_OUT_IDLE], us1 = a.out[DRM_RISCOS_2D_OUT_US];
+	  unsigned t1 = now_cs ();
+	  while (now_cs () - t1 < 50)
+	    ;
+	  for (int i = 0; i < 1440; i++)
+	    later_row += last[i] != 0x5a5a5a5au;
+	  say ("  exp %d: request %u us, idle &%08X; the last row written: %u of 1440 at once, %u after 50 cs"
+	       " (last pixel at once &%08X)\n", x, (unsigned) us1, (unsigned) idle, (unsigned) now_row,
+	       (unsigned) later_row, (unsigned) now_last);
+	  uint32_t over8 = 0, worst = 0, best = 0, mean = 0;
+	  if (!r)
+	    {
+	      if (!x)
+		memcpy (ref, dc, 1440 * 810 * 4);
+	      else
+		for (uint32_t i = 0; i < 1440 * 810; i++)
+		  {
+		    uint32_t err = (uint32_t) chan_err (dc[i] & 0xffffff, ref[i] & 0xffffff);
+		    over8 += err > 8;
+		    worst = err > worst ? err : worst;
+		  }
+	      r = scale_time (&a, 10, &best, &mean);
+	    }
+	  say ("  exp %d, %s: answer %d%s; %u of 1166400 pixels more than 8 from 0.30's (worst %u); best %u us, mean %u us\n",
+	       x, exp_name[x], r, stats[ST_G2D_TIMEOUTS] != g0 ? " (timed out: the core reset)" : "",
+	       (unsigned) over8, (unsigned) worst, (unsigned) best, (unsigned) mean);
+	}
+      free (ref);
+      sys_command ("EtnaRender 2d exp 0");
+      result (1, "the experiments run (see above: right if 0 pixels are far out)");
+    }
+  close_bo (dh);
+  close_bo (sh);
+  video2d (0);
+  if (screen_ok)
+    {
+      e = sys_redraw (dirty_x0, dirty_y0, dirty_x1 - dirty_x0, dirty_y1 - dirty_y0);
+      if (e)
+	say ("  (the screen not redrawn: %s)\n", e);
+    }
+}
+
 /* (kit 25) RISC3D 0.18's IN_FENCE, as Strada will use it: another
    file (the web task's) clears a cached import of the program's memory
    with the GPU; this file presents the same memory, imported here too,
@@ -3306,6 +3439,7 @@ main (int argc, char **argv)
   int pclean = 0;			/* (kit 23) */
   int g2dmode = 0;			/* (kit 26) */
   const char *vpu_hold = 0;		/* (kit 29) */
+  const char *scale_label = 0;		/* (kit 32) */
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
       hang = 1;
@@ -3329,6 +3463,12 @@ main (int argc, char **argv)
       g2dmode = 1;
     else if (!strcmp (argv[i], "video"))	/* (kit 27) */
       g2dmode = 2;
+    else if (!strcmp (argv[i], "scale"))	/* (kit 32) */
+      g2dmode = 4;
+    else if (!strcmp (argv[i], "scale-exp"))	/* (kit 32) and the experiments */
+      g2dmode = 5;
+    else if (!strcmp (argv[i], "-label") && i + 1 < argc)
+      scale_label = argv[++i];
     else if (!strcmp (argv[i], "vpu") && i + 1 < argc)	/* (kit 29) */
       g2dmode = 3, vpu_hold = argv[++i];
     else if (!strcmp (argv[i], "coherence"))
@@ -3353,7 +3493,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 31)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 33)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
@@ -3448,7 +3588,9 @@ main (int argc, char **argv)
     }
   if (g2dmode)
     {
-      if (g2dmode == 3)
+      if (g2dmode >= 4)
+	scale_test (g2dmode == 5, scale_label);
+      else if (g2dmode == 3)
 	vpu_test (vpu_hold);
       else if (g2dmode == 2)
 	video_test ();
