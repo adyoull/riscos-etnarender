@@ -44,6 +44,17 @@ it finds.
   down; onto the screen; 720p converted and scaled to 540p, timed.
 - The model has a GC320 (its filter blit nearest, BT.601/709 video
   range, Mesa's 4x4 tiles).
+- On the ARMX6 (kit 26, 21 Dec, 10:33): Check 22, GC320 28, all passed,
+  no timeouts. The GC320 rev &5007, date &20101014, time &02062400 (so
+  Linux's MC_DEBUG_MEMORY fix-up isn't for it), minor features &C1399EFF
+  &020FB2DB 0 0 (2D_TILING and YUV_STANDARD clear). Its interrupt is 42.
+  I420 and NV12 converted within 1 of BT.601; BT.709 within 1 when asked
+  (DE_PE_CONTROL's YUV bit; YUVRGB makes no difference; the register
+  keeps its last value, so it is written every time). A TILED
+  destination comes out in plain rows either way: this core doesn't
+  tile, so GL needs the RS pass. Scaled up and down right (nearest).
+  Onto the screen: every pixel. 720p converted in 6.3 ms (157 a second);
+  720p to 540p (two passes) in 16.2 ms.
 
 ## 0.25 (20 December 2026) - RISC3D 0.18: IN_FENCE and RISC3D_CPURead
 
