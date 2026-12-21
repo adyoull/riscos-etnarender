@@ -109,7 +109,8 @@ struct simgpu
     int claimed, no_claim;		/* its interrupt claimed; claims refused */
     int blits;				/* BIT_BLT rectangles */
     int bilinear_passes;
-    int on_wait_only;			/* (0.29) its work ends only when the driver waits (plat_wait) */			/* filter blits with a kernel not the identity */
+    int on_wait_only;
+    int vsync_claimed;			/* (0.33) the VSync event claimed */			/* (0.29) its work ends only when the driver waits (plat_wait) */			/* filter blits with a kernel not the identity */
   } g2d;
 };
 

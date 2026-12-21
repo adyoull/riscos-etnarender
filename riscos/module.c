@@ -70,6 +70,9 @@
 #define OS_Args			0x09
 #define OS_GBPB			0x0C
 #define OS_SetVarVal		0x24
+#define OS_Byte			0x06
+#define OS_Claim		0x1F
+#define OS_Release		0x20
 #define OS_ClaimDeviceVector	0x4B
 #define OS_ReleaseDeviceVector	0x4C
 #define Wimp_ReadSysInfo	0x400F2
@@ -591,6 +594,41 @@ ticker_c (void)
       if (!swix_regs (OS_AddCallBack, &r))
 	callback_pending = 1;
     }
+}
+
+/* (0.33) the display's VSync event: YUV presents timed to the blank */
+void event_entry (void);
+static int vsync_claimed;
+
+void
+vsync_c (void)
+{
+  if (dev && inited)
+    etna_2d_vsync (dev);
+}
+
+int
+plat_vsync_claim (int on)
+{
+  if (on && !vsync_claimed)
+    {
+      regs c = {{ 0x10 /* EventV */, (unsigned) event_entry, (unsigned) private_word }};
+      if (!swix_regs (OS_Claim, &c))
+	{
+	  regs e = {{ 14, 4 }};		/* OS_Byte 14: enable the VSync event */
+	  swix_regs (OS_Byte, &e);
+	  vsync_claimed = 1;
+	}
+    }
+  else if (!on && vsync_claimed)
+    {
+      regs e = {{ 13, 4 }};		/* OS_Byte 13: disable it again */
+      swix_regs (OS_Byte, &e);
+      regs c = {{ 0x10, (unsigned) event_entry, (unsigned) private_word }};
+      swix_regs (OS_Release, &c);
+      vsync_claimed = 0;
+    }
+  return vsync_claimed;
 }
 
 /* (0.15) the callback (SVC mode, interrupts on): a chunk claimed ahead,
@@ -1778,6 +1816,20 @@ write_2d (void)
       write0 (" held for the 3D core");
       newline ();
     }
+  /* (0.33) presents timed to the blank */
+  if (st->g2d_vsync_presents)
+    {
+      write0 ("  timed to the blank:  ");
+      write_dec (st->g2d_vsync_presents);
+      write0 (" presents; ");
+      write_dec (st->g2d_vsync_started);
+      write0 (" started at the VSync event, ");
+      write_dec (st->g2d_vsync_none);
+      write0 (" at once (no events coming); ");
+      write_dec (dev->g2d.vsyncs);
+      write0 (" events seen");
+      newline ();
+    }
 }
 
 static void
@@ -2081,6 +2133,7 @@ mod_command_body (int index, const char *tail, int argc)
 		  unsigned st = plat_irq_off ();
 		  dev->stats.g2d_timed = dev->stats.g2d_wait_us = dev->stats.g2d_wait_max_us = 0;
 		  dev->stats.g2d_run_us = dev->stats.g2d_run_max_us = 0;
+		  dev->stats.g2d_vsync_presents = dev->stats.g2d_vsync_started = dev->stats.g2d_vsync_none = 0;
 		  dev->stats.g2d_behind = dev->stats.g2d_held_3d = 0;
 		  plat_irq_restore (st);
 		}

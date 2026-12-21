@@ -28,6 +28,9 @@ int plat_2d_irq_asserted (void);
 /* (0.27) its interrupt claimed (on 1) or let go (0): 1 if it's claimed
    now (then etna_2d_irq is called from it) */
 int plat_2d_irq_claim (int on);
+/* (0.33) the display's VSync event (EventV, event 4) on or off: on, it
+   calls etna_2d_vsync. -> 1 claimed */
+int plat_vsync_claim (int on);
 
 /* BO pages: claim and map (writable by programs, not cached, bufferable)
    pages first .. first+n-1 of the area, or unmap and release them.

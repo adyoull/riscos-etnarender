@@ -165,6 +165,12 @@ one waiting on a fence, then 30 720p frames timed. Kits 30 and 31 (EtnaRender
 0.29 and 0.30) add RISC3D's convert into a buffer for GL: a whole frame, a part,
 what it refuses, its in-fence, a 3D clear held in the queue behind a
 720p conversion, and ten conversions queued. Run GC320 first.
+Kit 35 (EtnaRender 0.33) adds presents timed to the display's blank
+(VSYNC): ten whole frames, each waited for (about a frame each if the
+blank is waited for), a scaled frame and one in three pieces, each
+checked on the screen. It says how many started at the VSync event; if
+none did, the display driver raises no VSync events and the presents
+went at once, which is right but worth sending back.
 
 What VPU tests (kit 29)
 

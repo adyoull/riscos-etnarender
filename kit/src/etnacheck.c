@@ -77,7 +77,8 @@ enum { ST_JOBS, ST_IRQS, ST_IRQS_EMPTY, ST_EVENTS, ST_TIMEOUTS, ST_RESETS, ST_RE
        ST_G2D_PRESENTS = 118 /* 0.27 on */, ST_G2D_PRESENTS_WHOLE, ST_G2D_PRESENTS_PIECES,
        ST_G2D_CONVERTS = 121 /* 0.29 on */, ST_JOBS_HELD_2D,
        ST_G2D_TIMED = 123 /* 0.32 on */, ST_G2D_WAIT_US, ST_G2D_WAIT_MAX, ST_G2D_RUN_US, ST_G2D_RUN_MAX,
-       ST_G2D_BEHIND, ST_G2D_HELD_3D };
+       ST_G2D_BEHIND, ST_G2D_HELD_3D, ST_G2D_VSYNC_PRESENTS /* 0.33 on */, ST_G2D_VSYNC_STARTED,
+       ST_G2D_VSYNC_NONE };
 
 static FILE *out;
 static int file, passed, failed;
@@ -2787,6 +2788,53 @@ video_test (void)
       result (!r && f && r3d_wait (f, 300) == 0, "an in-fence taken");
       r = yuv_present (sh, &a, R3D_PRESENT_FULL_RANGE, 0, 0, (const int32_t (*)[6]) one, 1, 0, &f);
       result (r == -22, "full range refused (EINVAL)");
+      if (driver_version >= 33)
+	{
+	  /* (kit 35) VSYNC: timed to the display's blank. The whole frame
+	     (one piece of work at the blank), scaled (the second pass at the
+	     blank) and in pieces (the copies at the blank) */
+	  uint32_t p0 = stats[ST_G2D_VSYNC_PRESENTS], s0 = stats[ST_G2D_VSYNC_STARTED],
+	    n0 = stats[ST_G2D_VSYNC_NONE];
+	  unsigned tv = now_cs ();
+	  int rv = 0, wv = 0;
+	  uint32_t nv = 0;
+	  for (int k = 0; k < 10 && !rv; k++)
+	    {
+	      rv = yuv_present (sh, &a, R3D_PRESENT_VSYNC, 0, 0, (const int32_t (*)[6]) one, 1, 0, &f);
+	      if (!rv)
+		r3d_wait (f, 300);
+	    }
+	  unsigned dv = now_cs () - tv;
+	  if (!rv)
+	    wv = (int) screen_vs_picture (X0, Y0, TP_W, TP_H, 0, 0, TP_W, TP_H, &nv);
+	  int rs = rv ? rv : yuv_present (sh, &a, R3D_PRESENT_VSYNC | R3D_PRESENT_BILINEAR, SW, SH,
+					  (const int32_t (*)[6]) whole, 1, 0, &f);
+	  if (!rs)
+	    r3d_wait (f, 300);
+	  int rp = rs ? rs : yuv_present (sh, &a, R3D_PRESENT_VSYNC | R3D_PRESENT_BILINEAR, SW, SH,
+					  (const int32_t (*)[6]) three, 3, 0, &f);
+	  uint32_t wp = 0, np = 0;
+	  if (!rp)
+	    {
+	      r3d_wait (f, 300);
+	      for (int k = 0; k < 3; k++)
+		for (int32_t y = 0; y < three[k][3]; y++)
+		  for (int32_t x = 0; x < three[k][2]; x++)
+		    {
+		      np++;
+		      wp += chan_err (scr_px ((uint32_t) (three[k][0] + x), (uint32_t) (three[k][1] + y)),
+				      scr_px (X0 + (uint32_t) (three[k][4] + x), Y0 + (uint32_t) (three[k][5] + y))) > 1;
+		    }
+	    }
+	  uint32_t pv = stats[ST_G2D_VSYNC_PRESENTS] - p0, sv = stats[ST_G2D_VSYNC_STARTED] - s0,
+	    zv = stats[ST_G2D_VSYNC_NONE] - n0;
+	  say ("  VSYNC: 10 whole presents, each waited for, %u cs (%u ms each: about a frame each if the blank is waited\n"
+	       "  for); answers %d %d %d; %u timed, %u started at the VSync event, %u at once (no events)\n",
+	       dv, dv, rv, rs, rp, (unsigned) pv, (unsigned) sv, (unsigned) zv);
+	  result (!rv && !rs && !rp && !wv && nv && np && !wp, "VSYNC presents right: whole, scaled, in pieces");
+	  if (!sv)
+	    say ("  (no VSync events came: the display driver may not raise them; presents went at once)\n");
+	}
       /* 720p presents: the time for 30, queued without waiting */
       struct drm_riscos_etna_2d big;
       memset (&big, 0, sizeof big);

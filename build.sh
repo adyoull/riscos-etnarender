@@ -187,6 +187,7 @@ cp out/obj/EtnaRender-0.bin "out/EtnaRender,ffa"
 
 # the module itself in Unicorn, with a stand-in i.MX6 (pip install unicorn)
 if python3 -c "import unicorn" 2>/dev/null; then
+  EVENT_ENTRY=0x$(${T}nm out/obj/EtnaRender.elf | awk '$3=="event_entry"{print $1}') \
   python3 -B test/riscos/test_module.py "out/EtnaRender,ffa" > out/obj/emulator.txt 2>&1 \
     || { grep -A2 "^FAIL\|^Traceback" out/obj/emulator.txt | head -60; tail -1 out/obj/emulator.txt; exit 1; }
   tail -1 out/obj/emulator.txt

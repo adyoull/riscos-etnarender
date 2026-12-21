@@ -332,7 +332,8 @@ RISC3D's GPU-agnostic call (RISC3D 0.16 on):
   only. `flags` SCALE (with `scaled_width` and `scaled_height`, the
   rectangles' src coordinates in the scaled frame), BILINEAR, BT709
   (64), CPU_WROTE, FENCE and IN_FENCE taken; FULL_RANGE (128): -EINVAL;
-  VSYNC: -EOPNOTSUPP. Off, or Turbo Graphics has the core: -ENODEV (19).
+  VSYNC: -EOPNOTSUPP before 0.33 (see below). Off, or another driver
+  has the core: -ENODEV (19).
   One rectangle that is the whole (scaled) frame is converted straight
   onto the screen; otherwise the frame is converted into EtnaRender's
   buffer and each rectangle copied from it (a bit blit). The fence is
@@ -411,9 +412,27 @@ says that work ended. Stats 121 converts, 122 3D jobs held for 2D work.
 **0.32: the 2D core's work timed.** Stats 123 pieces timed, 124 and 125
 the time waiting in the queue (total, longest, us), 126 and 127 the time
 on the core (total, longest, us), 128 made while other 2D work ran, 129
-made with a 3D fence not yet passed, 130 spare. `*EtnaRender` shows them;
+made with a 3D fence not yet passed. `*EtnaRender` shows them;
 `*EtnaRender 2d zero` sets them to 0. Scales that change the height do
 their vertical pass in 32-pixel columns.
+
+**0.33: YUV presents timed to the display's blank.** Reason 9 with a
+YUV format takes `flags` VSYNC (1). The work that writes the screen
+waits in the 2D queue for the next VSync event (RISC OS event 4, which
+EtnaRender claims on EventV and enables with OS_Byte 14 the first time
+it's asked for, and gives back at finalise): a whole-frame present that
+keeps the height is one piece of work at the blank; one that changes
+the height does its first pass at once and the second (into the screen)
+at the blank; a present in pieces converts at once and copies at the
+blank. The GC320 then writes the picture from the top as the beam
+starts there, which it outruns (3-10 ms against a 13-17 ms frame). The
+fence is the screen work's: it passes when the picture is on the
+screen, so a player that waits for it is paced to the display. When no
+VSync event has come in the last 5 cs (a display driver that raises
+none), the work starts at once. Stats 130 VSYNC presents, 131 their
+screen work started at the event, 132 started at once (no events).
+A driver before 0.33 gives -EOPNOTSUPP (95): present again without
+VSYNC. RGB presents still refuse VSYNC.
 
 RISC3D reason 13's caps (0.27): with the setting on and the core free,
 `formats` bits 5 (I420) and 6 (NV12) and `present_flags` SCALE,

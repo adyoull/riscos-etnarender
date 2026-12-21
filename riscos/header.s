@@ -147,6 +147,28 @@ ticker_entry:
 	msr	cpsr_c, r4
 	ldmfd	sp!, {r0-r5, r12, pc}
 
+@ (0.33) EventV: the VSync event (4) calls vsync_c, as the ticker calls
+@ ticker_c; every event is passed on (the return is through lr)
+	.global	event_entry
+event_entry:
+	teq	r0, #4
+	movne	pc, lr
+	stmfd	sp!, {r0-r5, r12, lr}
+	mrs	r4, cpsr
+	orr	r5, r4, #0x13			@ (from IRQ, 0x12, or SVC, 0x13)
+	orr	r5, r5, #0x80			@ interrupts still off
+	msr	cpsr_c, r5
+	mrs	r1, spsr
+	stmfd	sp!, {r1, lr}
+	mov	r5, sp
+	bic	sp, sp, #7
+	bl	vsync_c
+	mov	sp, r5
+	ldmfd	sp!, {r1, lr}
+	msr	spsr_cxsf, r1
+	msr	cpsr_c, r4
+	ldmfd	sp!, {r0-r5, r12, pc}
+
 @ (0.15) The callback (OS_AddCallBack, from the ticker): SVC mode;
 @ callback_c runs with interrupts on, every register kept (V3DRender's)
 	.global	callback_entry

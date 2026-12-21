@@ -25,6 +25,7 @@ SPDX-License-Identifier: GPL-2.0-only
 Copyright (c) 2026 Andrew Youll
 """
 import struct
+import os
 import sys
 
 from unicorn import UcError
@@ -580,6 +581,34 @@ class IMX6(Machine):
         check(uc.reg_read(UC_ARM_REG_SPSR) == 0x60000010, "SVC's SPSR kept through the interrupt")
         check(uc.reg_read(UC_ARM_REG_SP) == saved_svc_sp, "SVC's stack balanced")
         uc.reg_write(UC_ARM_REG_SP, saved_svc_sp)
+
+    def event(self, entry, r12, number, mode=0x92):
+        """(0.33) EventV calls a claimant: r0 the event, back through lr to
+        pass it on; in IRQ mode (the VSync event) or SVC"""
+        uc = self.uc
+        saved_svc_sp = uc.reg_read(UC_ARM_REG_SP)
+        uc.reg_write(UC_ARM_REG_CPSR, 0x93)
+        uc.reg_write(UC_ARM_REG_LR, 0xDEADBEE0)
+        uc.reg_write(UC_ARM_REG_SPSR, 0x60000010)
+        uc.reg_write(UC_ARM_REG_CPSR, mode)
+        sp = IRQ_STACK + 0xFFF4 if mode == 0x92 else saved_svc_sp - 0x40
+        uc.reg_write(UC_ARM_REG_SP, sp)
+        uc.reg_write(UC_ARM_REG_LR, RETURN)
+        uc.reg_write(REGS[0], number)
+        uc.reg_write(REGS[1], 0x11111111)
+        uc.reg_write(REGS[12], r12)
+        self.fault = None
+        uc.emu_start(entry, RETURN, count=2_000_000)
+        if self.fault:
+            raise EmuError(self.fault)
+        ok = (uc.reg_read(UC_ARM_REG_PC) == RETURN and uc.reg_read(UC_ARM_REG_SP) == sp
+              and uc.reg_read(UC_ARM_REG_CPSR) & 0x1F == mode & 0x1F and uc.reg_read(REGS[0]) == number
+              and uc.reg_read(REGS[1]) == 0x11111111 and uc.reg_read(REGS[12]) == r12)
+        uc.reg_write(UC_ARM_REG_CPSR, 0x93)
+        if mode == 0x92:
+            ok = ok and uc.reg_read(UC_ARM_REG_LR) == 0xDEADBEE0 and uc.reg_read(UC_ARM_REG_SPSR) == 0x60000010
+        uc.reg_write(UC_ARM_REG_SP, saved_svc_sp)
+        return ok
 
     def run_callbacks(self):
         """(0.15) the callbacks asked for come due: SVC mode"""
@@ -2825,6 +2854,15 @@ def presents():
     claimed = len(bufs["claimed"])
     m.run_callbacks()
     check(len(bufs["claimed"]) > claimed, "... which claims a chunk (%d -> %d)" % (claimed, len(bufs["claimed"])))
+    # (0.33) the EventV claimant: the VSync event (4) goes into the module
+    # (nothing waiting: nothing started), other events pass straight on;
+    # registers, modes and stacks as they were
+    ev = os.environ.get("EVENT_ENTRY")
+    if ev:
+        at = mod.base + int(ev, 0)
+        check(m.event(at, m.pw, 4), "(0.33) the VSync event, in IRQ mode: back through lr, all kept")
+        check(m.event(at, m.pw, 4, 0x93), "(0.33) ... and in SVC mode")
+        check(m.event(at, m.pw, 9), "(0.33) another event: passed straight on")
     m.output = ""
     mod.command("EtnaRender")
     check("Memory kept:" in m.output and "Waits:                 upcalls on, irqack on, sleep off: " in m.output, "*EtnaRender: memory and waits")

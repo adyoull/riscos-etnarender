@@ -635,6 +635,13 @@ sim_poll (struct etna_dev *gpu)
      still running */
   if (!sim.g2d.on_wait_only || sim_in_wait)
     sim_2d_complete ();			/* (0.27) */
+  /* (0.33) a display blank at each wait, when the event is claimed */
+  if (sim.g2d.vsync_claimed && sim_in_wait && sim_gpu_dev && sim.irqs_on)
+    {
+      sim.irqs_on = 0;
+      etna_2d_vsync (sim_gpu_dev);
+      sim.irqs_on = 1;
+    }
   if (sim.irqs_on && !sim.irq_dead
       && (sim.regs[VIVS_HI_INTR_ACKNOWLEDGE / 4] & sim.regs[VIVS_HI_INTR_ENBL / 4]))
     {
@@ -1357,6 +1364,13 @@ plat_2d_up (uint32_t *clock)
 void
 plat_2d_down (void)
 {
+}
+
+int
+plat_vsync_claim (int on)
+{
+  sim.g2d.vsync_claimed = on;
+  return on;
 }
 
 int

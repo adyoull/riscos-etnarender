@@ -1,9 +1,21 @@
 # Changes
 
-## 0.33 (21 December 2026) - 0.32 stepping aside for Geminus and IMXGC320
+## 0.33 (21 December 2026) - stepping aside for Geminus and IMXGC320; YUV presents at the blank
 
 0.32 ran on the ARMX6 (kit 34: Check 22/22, GC320 28/28, Video 45/45)
 and is not delivered. 0.33 is 0.32 plus:
+- **YUV presents timed to the display's blank** (RISC3D reason 9's
+  VSYNC flag, refused until now). The work that writes the screen waits
+  in the 2D queue for the VSync event (event 4 on EventV, claimed the
+  first time a present asks for it); the GC320 then draws from the top
+  ahead of the beam, so the picture doesn't tear. Work that doesn't
+  touch the screen (a scale's first pass, the conversion before copies
+  in pieces) still starts at once. With no VSync events coming, presents
+  go at once. The fence passes when the picture is on the screen.
+  `*EtnaRender` shows how many were timed; stats words 130-132.
+  Tests: the model (a blank at each wait), the kit's Video test (kit
+  35: whole, scaled and in pieces, checked on the screen) and the
+  emulator (the EventV veneer in IRQ and SVC modes).
 - **The 2D core is left alone when another driver has it.** Geminus's
   manual says Geminus loads its own GC320 driver on the i.MX6 (from
   !GemConfig's Drivers) and that R-Comp's GC320 module is called
@@ -23,7 +35,7 @@ The owner said build 0.32 to find where the time goes.
   behind other 2D work or for a 3D fence) and started to ended (on the
   core). `*EtnaRender` shows the averages and the longest, how many were
   made while other 2D work ran, and how many were held for the 3D core.
-  `*EtnaRender 2d zero` starts the times again. Stats words 123-130.
+  `*EtnaRender 2d zero` starts the times again. Stats words 123-129.
 - Scales that change the height do their vertical pass in 32-pixel
   columns (kit 32: right, 6% faster). `*EtnaRender 2d exp 6` gives the
   hardware's own choice back, for comparison.
