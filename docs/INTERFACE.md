@@ -348,7 +348,7 @@ EtnaRender's own request (read and write, `struct drm_riscos_etna_2d`,
 on`; refused while a Turbo Graphics module is loaded, without the PU
 domain's power, or without the core's clock (turned on if off, and off
 again when EtnaRender stops). `out[]` comes back with an error too:
-out[0] is the state (1 up; 0 off; 2 Turbo Graphics has it; 3 no clock
+out[0] is the state (1 up; 0 off; 2 another driver has it: Geminus or IMXGC320 (0.33); 3 no clock
 or power; 4 not a GC320; 5 didn't reset).
 
 | op | |

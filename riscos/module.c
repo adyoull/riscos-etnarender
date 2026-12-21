@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 32		/* 0.23 */
+#define VERSION 33		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -1730,7 +1730,7 @@ static void
 write_2d (void)
 {
   const struct etna2d *g = &dev->g2d;
-  static const char why[][40] = { "off (*EtnaRender 2d on to use it)", "up", "Turbo Graphics has it",
+  static const char why[][48] = { "off (*EtnaRender 2d on to use it)", "up", "another driver has it (Geminus, IMXGC320)",
 				  "no clock or power", "not a GC320", "didn't reset" };
   write0 ("2D core (GC320):       ");
   write0 (g->state == 0 && g->enabled ? "on, not used yet"

@@ -1,6 +1,18 @@
 # Changes
 
-## 0.32 (21 December 2026) - the 2D core's work timed; 32-pixel columns
+## 0.33 (21 December 2026) - 0.32 stepping aside for Geminus and IMXGC320
+
+0.32 ran on the ARMX6 (kit 34: Check 22/22, GC320 28/28, Video 45/45)
+and is not delivered. 0.33 is 0.32 plus:
+- **The 2D core is left alone when another driver has it.** Geminus's
+  manual says Geminus loads its own GC320 driver on the i.MX6 (from
+  !GemConfig's Drivers) and that R-Comp's GC320 module is called
+  IMXGC320. EtnaRender now checks for modules IMXGC320 and Geminus as
+  well as the earlier guessed Turbo Graphics names, and gives -ENODEV
+  (caps 2D_GONE) while either is loaded. `*EtnaRender` says "another
+  driver has it (Geminus, IMXGC320)".
+
+## 0.32 (21 December 2026, ran on the ARMX6, not delivered) - the 2D core's work timed; 32-pixel columns
 
 riscos-ffmpeg's Reel, showing the VPU's pictures through the GC320
 (hwvideo_frame_show), saw 54-64 ms from the call until the picture was

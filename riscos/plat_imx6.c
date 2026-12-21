@@ -1416,13 +1416,15 @@ etna2d_wr (uint32_t reg, uint32_t val)
   gpu2d[reg / 4] = val;
 }
 
-/* R-Comp's Turbo Graphics drives the GC320 on some machines. Its module's
-   name isn't known here for certain (none is on the owner's ARMX6), so
-   any of these counts; the list wants R-Comp's word. */
+/* Another driver of the GC320: R-Comp's acceleration module (IMXGC320,
+   named in Geminus's manual), Geminus itself (which loads its own GC320
+   driver from !GemConfig's Drivers when it finds one), or Turbo Graphics.
+   (0.33) IMXGC320 and Geminus added: the earlier names were guesses */
 static int
 turbo_graphics_loaded (void)
 {
-  static const char names[][16] = { "TurboGraphics", "TurboGfx", "Turbo", "RCompTurbo", "GC320" };
+  static const char names[][16] = { "IMXGC320", "Geminus", "TurboGraphics", "TurboGfx", "Turbo", "RCompTurbo",
+				    "GC320" };
   for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
     {
       regs r = {{ 18, (unsigned) names[i] }};

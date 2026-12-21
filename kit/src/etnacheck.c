@@ -1843,7 +1843,7 @@ chan_err (uint32_t a, uint32_t b)
   return m;
 }
 
-static const char *const g2d_why[] = { "off: *EtnaRender 2d on first", "up", "Turbo Graphics has it",
+static const char *const g2d_why[] = { "off: *EtnaRender 2d on first", "up", "another driver has it (Geminus, IMXGC320)",
 				       "no clock or power", "not a GC320", "didn't reset" };
 
 static int

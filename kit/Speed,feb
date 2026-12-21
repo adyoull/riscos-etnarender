@@ -3,7 +3,7 @@
 | and cached), against its own memory, and what a job costs. Checks that
 | a cached buffer shows the GPU's writes and keeps the CPU's. Takes
 | about half a minute. Appends to Results.
-RMEnsure EtnaRender 0.32 Error Run Check first
+RMEnsure EtnaRender 0.33 Error Run Check first
 WimpSlot -min 12000K -max 12000K
 Run <Obey$Dir>.EtnaCheck speed -o <Obey$Dir>.Results
 EtnaRender { >> <Obey$Dir>.Results }
