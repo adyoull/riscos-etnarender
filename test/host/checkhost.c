@@ -29,6 +29,7 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
   sim.irq_dead = getenv ("SIM_NOIRQ") != 0;
   sim.g2d.defer = !getenv ("SIM_2D_NOW");	/* (0.27) the 2D core's work ends later */
   sim.g2d.no_claim = getenv ("SIM_2D_NOCLAIM") != 0;
+  sim.g2d.on_wait_only = sim.g2d.defer;	/* (0.29) */
   sim.stale_clear = getenv ("SIM_STALE") ? atoi (getenv ("SIM_STALE")) : 0;	/* (kit 18) */
   /* (kit 6) a model screen for "present": 1024 x 768, 32 bpp, RISC OS's
      usual TBGR (SIM_SCREEN16: 16 bpp 5:6:5); 3 MB of the 4 MB, from
@@ -49,7 +50,7 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
   gpu->pool_max = 2048;
   gpu->keep_cap = gpu->area_pages / 4;
   sim.run_on_wait_only = getenv ("SIM_WAITS") != 0;
-  *version = getenv ("SIM_OLDMODULE") ? 4 : 28;	/* (kit 13: P4's split cases and P5c need 0.13 on) */
+  *version = getenv ("SIM_OLDMODULE") ? 4 : 30;	/* (kit 13: P4's split cases and P5c need 0.13 on) */
   *model = gpu->identity.model;
   *revision = gpu->identity.revision;
   *hz = gpu->base_rate_core;
@@ -146,6 +147,8 @@ sys_command (const char *command)
     gpu->sleep_on = 1;
   else if (!strcmp (command, "EtnaRender sleep off"))
     gpu->sleep_on = 0;
+  else if (!strncmp (command, "EtnaRender 2d crop ", 19))	/* (kit 31) */
+    etna_2d_crop_mode (atoi (command + 19));
   else if (!strcmp (command, "EtnaRender 2d on"))	/* (kit 26) */
     gpu->g2d.enabled = 1;
   else if (!strcmp (command, "EtnaRender 2d off"))
@@ -174,6 +177,13 @@ sys_r3d (unsigned reason, const uint32_t in[6], uint32_t out[7])
     {
       uint32_t fence = 0;
       out[0] = (uint32_t) etna_present_r3d (gpu, (int) in[0] - 1, (struct r3d_present *) (uintptr_t) in[1], &fence);
+      out[1] = fence;
+      return 0;
+    }
+  if (reason == 16)			/* (kit 30) */
+    {
+      uint32_t fence = 0;
+      out[0] = (uint32_t) etna_2d_convert_r3d (gpu, (int) in[0] - 1, (struct r3d_convert *) (uintptr_t) in[1], &fence);
       out[1] = fence;
       return 0;
     }

@@ -1,5 +1,58 @@
 # Changes
 
+## 0.30 (21 December 2026) - 0.29 with a convert's part given to the VR
+
+0.29 ran on the ARMX6 (kit 30: Check 22/22, GC320 28/28, Video 44/45)
+and is not delivered. Its one failure: RISC3D_Convert of a part of a
+frame (src_x, src_y) came out wrong in every pixel. 0.29 moved the
+planes' addresses to the part, which the GC320 doesn't take (a whole
+frame, and the VPU's 8-byte-aligned rows, were right).
+
+- The part is given to the video rasterizer instead: its source
+  rectangle (VR_SOURCE_IMAGE low and high) and origin (16.16), with the
+  planes' addresses the frame's own.
+- `*EtnaRender 2d crop 0|1|2` (the kit's): the origin at the part (0,
+  the default), the origin 0 (1), or the addresses moved as 0.29 did
+  (2), so kit 31's Results show which the GC320 takes.
+- The model takes the source rectangle and origin.
+- Kit 31: three parts (two at their size, one scaled) each way.
+
+On the ARMX6 (21 Dec, kit 31): Check 22/22, GC320 28/28, Video 45/45,
+Present 72/72, VPU (hd) 16/16. The parts: the source rectangle with the
+origin at the part right in every pixel looked at (0 of 1,600, 1,200 and
+3,600 more than 4 out); the origin 0, and the addresses moved, wrong in
+every one. A 3D clear made at once after a 720p conversion of the same
+buffer was held in the queue all 10 times and landed after it. Ten 720p
+converts queued: 7 cs.
+
+## 0.29 (21 December 2026, ran on the ARMX6, not delivered) - RISC3D_Convert; 3D jobs held in the queue for 2D work
+
+The owner's go (21 Dec), the last EtnaRender step of RISC3D's agreed YUV
+design (convert, cross-core in-fences never waited for on core 0).
+
+- **RISC3D_Convert, driver reason 16** (RISC3D 0.19; client 0.17's
+  92-byte `struct r3d_convert`): r1 file, r2 -> block -> r0 0 or
+  -errno, r1 the fence (and the block's with FENCE). An I420 or NV12
+  frame, or an even-placed part of it (src_x, src_y), converted and
+  scaled into a linear XRGB/ARGB8888 buffer (offset and pitch 64-byte
+  multiples). BILINEAR (4), BT709 (64), FENCE (16); FULL_RANGE and any
+  layout but linear: -EINVAL; the core off or taken: -ENODEV. Always
+  queued: the fence back at once. Registered with flags bit 11.
+- **Caps** fill 44 bytes: `convert_layouts` (linear) and CONVERT
+  (features bit 9) while the 2D core can be had.
+- **No CPU waits across the cores any more:**
+  - 2D work whose buffers the 3D core still uses, or whose in-fence is
+    a 3D job's, is held in the 2D queue (its in-fence the latest such
+    job) instead of the request waiting;
+  - a 3D job (a submit, or a present's jobs) whose buffers 2D work still
+    uses, or whose present in-fence is 2D work, is held in the 3D queue
+    and sent when the 2D core's interrupt says that work has ended.
+- Stats 121 converts queued, 122 3D jobs held for 2D work.
+- The model: 2D work that ends only when the driver waits, so a held
+  job can be seen. Kit 30: Video adds the convert (whole, a part,
+  refusals, its in-fence, a 3D clear held behind a 720p conversion,
+  ten queued) and the caps' 44 bytes.
+
 ## Kit 29 (21 December 2026, EtnaRender 0.28 unchanged)
 
 - VPU: a real VPU frame held by ReelHWAccel's HWVTest (-B), imported

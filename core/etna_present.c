@@ -713,19 +713,10 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
 	}
       gpu->stats.present_in_fences++;
       /* (0.27) the 2D core's work isn't in the 3D core's queue, so its
-	 order doesn't hold: waited for here (one piece of 2D work, a
-	 few ms at most) */
+	 order doesn't hold. (0.29) The present's jobs are held in the
+	 queue until it has ended (etna_submit_kernel), not waited for */
       if (etna_2d_fence_state (gpu, p->in_fence) == 0)
-	{
-	  uint32_t t = plat_time_cs () + 200;
-	  struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
-	  gpu->stats.present_in_fence_waits++;
-	  ret = etna_wait_fence (gpu, p->in_fence, &ts);
-	  if (!ret && etna_fence_lost (gpu, p->in_fence))
-	    ret = -ETNA_EIO;
-	  if (ret)
-	    goto out;
-	}
+	gpu->kernel_wait_2d = p->in_fence;
     }
 
   ret = check_screen (gpu, &scr);
@@ -1059,6 +1050,7 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
   *fence = seq;
 
 out:
+  gpu->kernel_wait_2d = 0;		/* (0.29) */
   if (ret)
     gpu->stats.present_refused++;
   return ret;

@@ -389,6 +389,25 @@ is the number of interrupts taken for the work (~0: the interrupt not
 claimed). The setting `video2d` (reason 8) turns the core on and off as
 `*EtnaRender 2d` does.
 
+**0.29/0.30: RISC3D_Convert, driver reason 16.** r1 = file, r2 ->
+`struct r3d_convert` (92 bytes, client 0.17; 88 taken: without
+`dst_padded_height`) -> r0 = 0 or a negated errno, r1 = the fence (also
+at 80 with flag FENCE 16). The source as a YUV present's (I420 or NV12,
+`src_offset`, `src_pitch`, `plane1`, `plane2`, `pitch2`); `src_x`,
+`src_y` (even; 0.30 gives the part to the VR's source rectangle, the
+planes' addresses the frame's own),
+`src_width`, `src_height`. The destination linear only (`dst_layout` 0;
+`convert_layouts` = 1), XRGB8888 or ARGB8888, `dst_offset` and
+`dst_pitch` multiples of 64, scaled to `dst_width` x `dst_height`
+(BILINEAR 4). BT709 64; FULL_RANGE 128: -EINVAL. `in_fence`: any GPU
+fence. Always queued.
+
+**0.29: nothing waits on core 0 across the cores.** 2D work is held in
+its queue for the 3D jobs still using its buffers (and a 3D in-fence);
+a 3D job is held in the 3D queue for 2D work still using its buffers
+(and a present's 2D in-fence), and goes when the 2D core's interrupt
+says that work ended. Stats 121 converts, 122 3D jobs held for 2D work.
+
 RISC3D reason 13's caps (0.27): with the setting on and the core free,
 `formats` bits 5 (I420) and 6 (NV12) and `present_flags` SCALE,
 BILINEAR and BT709; with Turbo Graphics holding it, `features` bit 10

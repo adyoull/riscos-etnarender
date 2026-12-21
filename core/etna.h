@@ -147,6 +147,7 @@ struct etna_job
   struct etnaviv_cmdbuf cmdbuf;
   uint16_t *bos;			/* BOs held (references), nbos of them */
   uint32_t nbos;
+  uint32_t wait_2d;			/* (0.29) held until this 2D work has ended */
 };
 
 struct etna_bo
@@ -286,6 +287,8 @@ struct etna_stats
   uint32_t g2d_presents;		/* YUV presents (RISC3D reason 9) */
   uint32_t g2d_presents_whole;		/* ... the whole frame straight onto the screen */
   uint32_t g2d_presents_pieces;		/* ... through the frame buffer, piece by piece */
+  uint32_t g2d_converts;		/* (0.29) RISC3D_Convert's work queued */
+  uint32_t jobs_held_2d;		/* (0.29) 3D jobs held in the queue for 2D work */
 };
 
 /* (0.13) A present's ragged edges, copied by the CPU once its job has
@@ -403,6 +406,7 @@ struct etna_dev
   struct etna_job *head, *tail;
   struct etna_job jobs[ETNA_MAX_JOBS];
   struct etna_job *free_jobs;
+  uint32_t kernel_wait_2d;		/* (0.29) a present's 2D in-fence, for its jobs (etna_submit_kernel) */
   volatile int fault;			/* the handler saw an MMU exception */
   uint32_t watch_seq, watch_cs, watch_first_cs;	/* the hang watch */
   int no_poll;				/* don't look at the interrupt register in the service routine */
@@ -450,7 +454,8 @@ struct etna_dev
     uint32_t done_seq[64], done_next;	/* the last 2D numbers ended (for etna_fence_done) */
     uint32_t irqs;			/* its interrupts taken */
     int irq_claimed;
-    int hw_up;				/* (0.27) brought up and reset once: its registers safe to touch */
+    int hw_up;
+    uint32_t dep;			/* (0.29) the 3D job the work being made waits for (its buffers') */				/* (0.27) brought up and reset once: its registers safe to touch */
   } g2d;
   uint32_t last_3d_seq;			/* (0.27) the 3D core's last job's number */
 
@@ -702,6 +707,9 @@ uint32_t etna_2d_oldest_pending (struct etna_dev *gpu);	/* 0: none */
 struct r3d_present;
 int etna_2d_present_r3d (struct etna_dev *gpu, int f, const struct r3d_present *b, uint32_t size,
 			 uint32_t *fence);
+struct r3d_convert;
+void etna_2d_crop_mode (int mode);	/* (0.30) the kit's: how a convert's part is given to the VR */
+int etna_2d_convert_r3d (struct etna_dev *gpu, int f, struct r3d_convert *c, uint32_t *fence);	/* (0.29) reason 16 */
 int etna_2d_available (struct etna_dev *gpu);	/* the 2D core can be used now: 1 */
 /* etna_present.c: the screen as a 2D destination (its GPU address, mapped) */
 int etna_screen_target (struct etna_dev *gpu, struct etna_screen *scr, uint32_t *iova);

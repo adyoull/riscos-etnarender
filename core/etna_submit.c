@@ -111,12 +111,36 @@ etna_pump (struct etna_dev *gpu)
 	{
 	  if (on_gpu >= ETNA_HW_JOBS_LIMIT)
 	    break;
+	  /* (0.29) held for 2D work (implicit sync, or a present's
+	     in-fence): the 2D core's interrupt pumps again when it ends.
+	     Nothing behind it goes first */
+	  if (job->wait_2d && etna_2d_fence_state (gpu, job->wait_2d) == 0)
+	    break;
 	  job_run (gpu, job);
 	  if (job->event < 0)
 	    break;
 	}
       on_gpu++;
     }
+}
+
+/* (0.29) the latest 2D work not yet ended that bos[] (or extra, a fence)
+   wait for, or 0. 2D work ends in order, so the latest is enough */
+static uint32_t
+wait_2d_for (struct etna_dev *gpu, const uint16_t *bos, uint32_t n, uint32_t extra)
+{
+  uint32_t w = 0;
+  if (!gpu->g2d.count)
+    return 0;
+  if (extra && etna_2d_fence_state (gpu, extra) == 0)
+    w = extra;
+  for (uint32_t i = 0; i < n; i++)
+    {
+      uint32_t q = gpu->bos[bos[i]].last_seq;
+      if (q && etna_2d_fence_state (gpu, q) == 0 && (!w || (int32_t) (q - w) > 0))
+	w = q;
+    }
+  return w;
 }
 
 static struct etna_job *
@@ -759,21 +783,11 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
 
   /* (0.27) implicit sync with the 2D core, as Linux's reservation
      objects give: a buffer 2D work still uses (writes, or reads one
-     this job may write) is waited for, the 2D core not being in this
-     queue's order. Its work is a few ms; none queued costs a look */
-  if (gpu->g2d.count)
-    for (u32 i = 0; i < job->nbos; i++)
-      {
-	uint32_t q = gpu->bos[job->bos[i]].last_seq;
-	if (q && etna_2d_fence_state (gpu, q) == 0)
-	  {
-	    uint32_t t = plat_time_cs () + 200;
-	    struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
-	    ret = etna_wait_fence (gpu, q, &ts);
-	    if (ret)
-	      goto fail;
-	  }
-      }
+     this job may write) comes first. (0.29) Held in the queue (wait_2d)
+     until that work has ended, and sent from the 2D core's interrupt:
+     not waited for here */
+  job->wait_2d = wait_2d_for (gpu, job->bos, job->nbos, 0);
+  gpu->stats.jobs_held_2d += job->wait_2d != 0;
 
   if (per_ms)
     tk[6] = plat_ticks ();
@@ -895,6 +909,10 @@ etna_submit_kernel (struct etna_dev *gpu, int f, const u32 *stream, u32 words,
   memcpy (job->cmdbuf.vaddr, stream, words * 4);
   for (u32 w = words; w < (job->cmdbuf.size - 8) / 4; w++)
     job->cmdbuf.vaddr[w] = 0;
+  /* (0.29) held for 2D work its buffers wait for, or the present's
+     in-fence (gpu->kernel_wait_2d) */
+  job->wait_2d = wait_2d_for (gpu, job->bos, job->nbos, gpu->kernel_wait_2d);
+  gpu->stats.jobs_held_2d += job->wait_2d != 0;
 
   unsigned s = plat_irq_off ();
   job->seq = ++gpu->next_fence;

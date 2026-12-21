@@ -86,7 +86,39 @@ struct r3d_gpu_caps			/* 40 bytes; only ever added to at the end */
 					   3 Import and Release; 4 -ESTALE; 5 may give -EBUSY;
 					   6 SCALE from a linear source */
   uint32_t max_rects;			/* 36: most rectangles a present takes (0: no limit) */
+  uint32_t convert_layouts;		/* 40: (client 0.17) bit n: RISC3D_Convert writes R3D_LAYOUT n */
 };
+
+/* (client 0.17, RISC3D 0.19's RISC3D_Convert) driver reason 16: r1 =
+   file, r2 -> struct r3d_convert -> r0 = 0 or a negated errno, r1 = the
+   fence (also in the block's fence with R3D_CONVERT_FENCE) */
+#define R3D_DRIVER_CONVERT 16
+#define R3D_FLAG_CONVERT (1u << 11)	/* at RISC3D_Register: reason 16 answered */
+struct r3d_convert			/* 92 bytes */
+{
+  uint32_t size;			/*  0 */
+  uint32_t src_handle;			/*  4: an import (or any BO of the file's) */
+  uint32_t src_format;			/*  8: R3D_FORMAT_YU12 or _NV12 */
+  uint32_t src_offset;			/* 12: bytes to Y */
+  uint32_t src_pitch;			/* 16: Y's bytes a row */
+  uint32_t plane1, plane2;		/* 20, 24: U (I420) or UV (NV12); V (I420) */
+  uint32_t pitch2;			/* 28: the chroma's bytes a row */
+  uint32_t src_x, src_y, src_width, src_height;	/* 32-44: even */
+  uint32_t dst_handle;			/* 48 */
+  uint32_t dst_offset;			/* 52 */
+  uint32_t dst_pitch;			/* 56: bytes a row */
+  uint32_t dst_format;			/* 60: XRGB8888 or ARGB8888 (DRM fourccs) */
+  uint32_t dst_layout;			/* 64: one of convert_layouts */
+  uint32_t dst_width, dst_height;	/* 68, 72: scaled to this */
+  uint32_t flags;			/* 76: R3D_CONVERT_* */
+  uint32_t fence;			/* 80: out, with R3D_CONVERT_FENCE */
+  uint32_t in_fence;			/* 84: a GPU-wide fence to wait for first; 0: none */
+  uint32_t dst_padded_height;		/* 88: V3D's UIF only; 0 here */
+};
+#define R3D_CONVERT_BILINEAR 4u
+#define R3D_CONVERT_FENCE 16u
+#define R3D_CONVERT_BT709 64u
+#define R3D_CONVERT_FULL_RANGE 128u
 
 #define R3D_LAYOUT_LINEAR 0
 #define R3D_LAYOUT_V3D_1 1		/* 1-2: V3D's UIF forms (names here EtnaRender's) */

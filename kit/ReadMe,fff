@@ -1,4 +1,4 @@
-EtnaRender test kit 29 (EtnaRender 0.28, 21 December 2026)
+EtnaRender test kit 31 (EtnaRender 0.30, 21 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -147,7 +147,7 @@ its output without another pass), scales, draws onto the screen at
 the top left, and times 720p pictures. Every result is compared with
 the processor's own conversion.
 
-What Video tests (kits 27 and 28)
+What Video tests (kits 27 to 31)
 
 EtnaRender 0.28 lets programs give video to the 2D core without
 waiting: each piece of work gets a fence (the same numbering as the 3D
@@ -161,7 +161,10 @@ ways, puts a 3D clear and a 2D conversion in order (and the other way
 round, a 3D present of 2D work), scales stripes to see bilinear
 smoothing, and presents YUV through RISC3D: whole frames straight onto
 the screen, a scaled frame in three pieces, one partly off the screen,
-one waiting on a fence, then 30 720p frames timed. Run GC320 first.
+one waiting on a fence, then 30 720p frames timed. Kits 30 and 31 (EtnaRender
+0.29 and 0.30) add RISC3D's convert into a buffer for GL: a whole frame, a part,
+what it refuses, its in-fence, a 3D clear held in the queue behind a
+720p conversion, and ten conversions queued. Run GC320 first.
 
 What VPU tests (kit 29)
 

@@ -358,6 +358,7 @@ running_ended (struct etna_dev *gpu, uint32_t ack)
   g->running = -1;
   etna_2d_kick (gpu);
   etna_pub_done (gpu);
+  etna_pump (gpu);			/* (0.29) 3D jobs held for it */
   if (gpu->sleepers)
     etna_sleep_wake (gpu, -1);
 }
@@ -409,6 +410,7 @@ etna_2d_service (struct etna_dev *gpu)
 	  job_ended (gpu, job_at (g, n), 1);
       g->running = -1;
       etna_pub_done (gpu);
+      etna_pump (gpu);			/* (0.29) 3D jobs held for it */
       if (gpu->sleepers)
 	etna_sleep_wake (gpu, -1);
     }
@@ -429,6 +431,7 @@ etna_2d_service (struct etna_dev *gpu)
 	    g->state = 5;
 	  etna_2d_kick (gpu);
 	  etna_pub_done (gpu);
+	  etna_pump (gpu);			/* (0.29) 3D jobs held for it */
 	  if (gpu->sleepers)
 	    etna_sleep_wake (gpu, -1);
 	}
@@ -491,6 +494,14 @@ submit (struct etna_dev *gpu, struct g2d_stream *s, const int *bos, int nbos, ui
     return -ETNA_ENOSPC;
   if (in_fence && (int32_t) (in_fence - gpu->next_fence) > 0)
     return -ETNA_EINVAL;
+  /* (0.29) the in-fence the queue holds it for: the 3D work its buffers
+     wait for (g->dep), and the caller's if it's the 3D core's (a 2D
+     one is kept by the queue's order) */
+  if (in_fence && etna_2d_fence_state (gpu, in_fence) >= 0)
+    in_fence = 0;
+  if (g->dep && (!in_fence || (int32_t) (g->dep - in_fence) > 0))
+    in_fence = g->dep;
+  g->dep = 0;
   uint32_t t0 = plat_time_cs ();
   while (g->count == G2D_JOBS)
     {
@@ -567,13 +578,15 @@ static int
 bo_ready (struct etna_dev *gpu, int bo, int clean)
 {
   struct etna_bo *b = &gpu->bos[bo];
-  if (b->last_seq && !etna_fence_done (gpu, b->last_seq))
+  /* (0.29) the 3D core's use not waited for here: the work's in-fence
+     (g->dep, the latest such 3D job; the 3D core ends its jobs in
+     order) holds it in the 2D queue instead. 2D work is in order
+     already */
+  if (b->last_seq && !etna_fence_done (gpu, b->last_seq) && etna_2d_fence_state (gpu, b->last_seq) < 0)
     {
-      uint32_t t = plat_time_cs () + 100;
-      struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
-      int r = etna_wait_fence (gpu, b->last_seq, &ts);
-      if (r)
-	return r;
+      struct etna2d *g = &gpu->g2d;
+      if (!g->dep || (int32_t) (b->last_seq - g->dep) > 0)
+	g->dep = b->last_seq;
     }
   if (clean && (b->cached || (b->imported && !b->no_cpu_writes && !b->no_cpu_reads)))
     plat_cache_clean_inval (gpu, etna_bo_cpu (gpu, bo), b->npages * ETNA_PAGE);
@@ -632,6 +645,20 @@ bilinear_kernel (uint32_t *k)
     }
 }
 
+/* (0.30) a part of the source, for the next horizontal pass: the VR's
+   source rectangle and origin, the planes' addresses the frame's own
+   (mode 0: the origin at the part, 16.16; 1: the origin 0; mode 2, set
+   by the convert itself, moves the planes' addresses instead, as 0.29
+   did). *EtnaRender 2d crop <mode> picks, for the kit */
+static uint32_t crop_x, crop_y;
+static int crop_origin_mode;
+
+void
+etna_2d_crop_mode (int mode)
+{
+  crop_origin_mode = mode;
+}
+
 /* one filter-blit pass: source (format, planes) -> destination, through
    the video rasterizer */
 static void
@@ -651,11 +678,13 @@ vr_pass (struct g2d_stream *s, int vertical, uint32_t src_format, uint32_t y_add
   load (s, VIVS_DE_DEST_STRIDE, dst_stride);
   load (s, VIVS_DE_DEST_ROTATION_CONFIG, 0);
   load (s, VIVS_DE_DEST_CONFIG, dst_config);
-  load (s, VIVS_DE_VR_SOURCE_IMAGE_LOW, VIVS_DE_VR_SOURCE_IMAGE_LOW_LEFT (0) | VIVS_DE_VR_SOURCE_IMAGE_LOW_TOP (0));
-  load (s, VIVS_DE_VR_SOURCE_IMAGE_HIGH, VIVS_DE_VR_SOURCE_IMAGE_HIGH_RIGHT (src_w)
-	| VIVS_DE_VR_SOURCE_IMAGE_HIGH_BOTTOM (src_h));
-  load (s, VIVS_DE_VR_SOURCE_ORIGIN_LOW, VIVS_DE_VR_SOURCE_ORIGIN_LOW_X (0));
-  load (s, VIVS_DE_VR_SOURCE_ORIGIN_HIGH, VIVS_DE_VR_SOURCE_ORIGIN_HIGH_Y (0));
+  uint32_t x0 = vertical ? 0 : crop_x, y0 = vertical ? 0 : crop_y;
+  int origin = x0 | y0 ? crop_origin_mode == 0 : 0;
+  load (s, VIVS_DE_VR_SOURCE_IMAGE_LOW, VIVS_DE_VR_SOURCE_IMAGE_LOW_LEFT (x0) | VIVS_DE_VR_SOURCE_IMAGE_LOW_TOP (y0));
+  load (s, VIVS_DE_VR_SOURCE_IMAGE_HIGH, VIVS_DE_VR_SOURCE_IMAGE_HIGH_RIGHT (x0 + src_w)
+	| VIVS_DE_VR_SOURCE_IMAGE_HIGH_BOTTOM (y0 + src_h));
+  load (s, VIVS_DE_VR_SOURCE_ORIGIN_LOW, VIVS_DE_VR_SOURCE_ORIGIN_LOW_X (origin ? x0 << 16 : 0));
+  load (s, VIVS_DE_VR_SOURCE_ORIGIN_HIGH, VIVS_DE_VR_SOURCE_ORIGIN_HIGH_Y (origin ? y0 << 16 : 0));
   load (s, VIVS_DE_VR_TARGET_WINDOW_LOW, VIVS_DE_VR_TARGET_WINDOW_LOW_LEFT (0) | VIVS_DE_VR_TARGET_WINDOW_LOW_TOP (0));
   load (s, VIVS_DE_VR_TARGET_WINDOW_HIGH, VIVS_DE_VR_TARGET_WINDOW_HIGH_RIGHT (dst_w)
 	| VIVS_DE_VR_TARGET_WINDOW_HIGH_BOTTOM (dst_h));
@@ -1012,6 +1041,7 @@ int
 etna_2d_present_r3d (struct etna_dev *gpu, int f, const struct r3d_present *b, uint32_t size, uint32_t *fence)
 {
   *fence = 0;
+  gpu->g2d.dep = 0;
   gpu->stats.presents++;
   gpu->stats.g2d_presents++;
   uint32_t allowed = R3D_PRESENT_SCALE | R3D_PRESENT_BILINEAR | R3D_PRESENT_CPU_WROTE | R3D_PRESENT_FENCE
@@ -1169,11 +1199,112 @@ etna_2d_present_r3d (struct etna_dev *gpu, int f, const struct r3d_present *b, u
   return 0;
 }
 
+/* ---- (0.29) RISC3D_Convert (reason 16): a YUV frame (or a part of
+   it) into a linear RGB buffer for the 3D core to sample, queued: the
+   fence back at once. The 3D core's jobs on either buffer, and the
+   caller's in_fence, are waited for by the 2D queue, not here ---- */
+
+int
+etna_2d_convert_r3d (struct etna_dev *gpu, int f, struct r3d_convert *c, uint32_t *fence)
+{
+  struct etna2d *g = &gpu->g2d;
+  struct r3d_convert b;
+  *fence = 0;
+  g->dep = 0;
+  uint32_t size = c->size;
+  if (size < 88)
+    return -ETNA_EINVAL;
+  memset (&b, 0, sizeof b);
+  memcpy (&b, c, size < sizeof b ? size : sizeof b);
+  uint32_t allowed = R3D_CONVERT_BILINEAR | R3D_CONVERT_FENCE | R3D_CONVERT_BT709 | R3D_CONVERT_FULL_RANGE;
+  if ((b.flags & ~allowed) || (b.flags & R3D_CONVERT_FULL_RANGE) || b.dst_layout != R3D_LAYOUT_LINEAR
+      || (b.dst_format != DRM_FORMAT_XRGB8888 && b.dst_format != DRM_FORMAT_ARGB8888)
+      || (b.src_format != R3D_FORMAT_YU12 && b.src_format != R3D_FORMAT_NV12)
+      || ((b.src_x | b.src_y) & 1) || !b.dst_width || !b.dst_height || b.dst_width > 4096 || b.dst_height > 4096
+      || (b.dst_offset & 63) || !b.dst_pitch || (b.dst_pitch & 63) || b.dst_pitch < b.dst_width * 4u)
+    {
+      gpu->stats.g2d_refused++;
+      return -ETNA_EINVAL;
+    }
+  if (up (gpu))
+    {
+      gpu->stats.g2d_refused++;
+      return -ETNA_ENODEV;
+    }
+  if (b.in_fence && (int32_t) (b.in_fence - gpu->next_fence) > 0)
+    return -ETNA_EINVAL;
+  if (b.in_fence && etna_fence_lost (gpu, b.in_fence))
+    return -ETNA_EIO;
+  /* the source's part: (0.30) the planes the frame's own, as far as
+     the part goes, and the part given to the VR (crop_x, crop_y). Kit
+     30 found that moving the planes' addresses to the part (0.29; mode
+     2 here, for the kit) gives a wrong picture on the GC320 */
+  int nv12 = b.src_format == R3D_FORMAT_NV12;
+  uint64_t yo = b.src_offset, uo = b.plane1, vo = nv12 ? 0 : b.plane2;
+  uint64_t fw = (uint64_t) b.src_x + b.src_width, fh = (uint64_t) b.src_y + b.src_height;
+  int moved = crop_origin_mode == 2;
+  if (moved)
+    {
+      uint32_t cx = (b.src_x / 2) * (nv12 ? 2u : 1u), cy = b.src_y / 2;
+      yo += (uint64_t) b.src_y * b.src_pitch + b.src_x;
+      uo += (uint64_t) cy * b.pitch2 + cx;
+      vo = nv12 ? 0 : vo + (uint64_t) cy * b.pitch2 + cx;
+      fw = b.src_width, fh = b.src_height;
+    }
+  if ((yo | uo | vo | fw | fh) >> 32)
+    return -ETNA_EINVAL;
+  struct yuv_src src;
+  int r = yuv_source (gpu, f, b.src_handle, nv12 ? DRM_FORMAT_NV12 : DRM_FORMAT_YUV420, (uint32_t) fw, (uint32_t) fh,
+		      (uint32_t) yo, b.src_pitch, (uint32_t) uo, (uint32_t) vo, b.pitch2, 0, &src);
+  if (!r && !moved)
+    src.w = b.src_width, src.h = b.src_height;
+  if (r)
+    {
+      gpu->stats.g2d_refused++;
+      return r;
+    }
+  int dbo = bo_span (gpu, f, b.dst_handle, b.dst_offset, (uint64_t) b.dst_pitch * b.dst_height);
+  if (dbo < 0)
+    {
+      gpu->stats.g2d_refused++;
+      return dbo;
+    }
+  bo_ready (gpu, dbo, 1);
+  uint32_t dst = etna_bo_iova (gpu, dbo) + b.dst_offset;
+  uint32_t dconfig = VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8) | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB);
+  uint32_t flags = (b.flags & R3D_CONVERT_BT709 ? DRM_RISCOS_2D_F_BT709 : 0)
+    | (b.flags & R3D_CONVERT_BILINEAR ? DRM_RISCOS_2D_F_BILINEAR : 0);
+  struct g2d_stream s = { scratch (gpu), 0, G2D_SCRATCH_WORDS, 0 };
+  if (!s.p)
+    return -ETNA_ENOMEM;
+  begin (&s);
+  if (!moved)
+    crop_x = b.src_x, crop_y = b.src_y;
+  int mbo = emit_convert (gpu, &s, &src, dst, b.dst_pitch, dconfig, b.dst_width, b.dst_height, flags);
+  crop_x = crop_y = 0;
+  if (mbo < 0)
+    return mbo;
+  finish (&s);
+  uint32_t seq;
+  int bos[3] = { src.bo, dbo, mbo };
+  r = submit (gpu, &s, bos, 3, b.in_fence, &seq);
+  if (r)
+    return r;
+  gpu->bos[dbo].last_write_seq = gpu->bos[dbo].last_seq = seq;
+  gpu->bos[src.bo].last_seq = seq;
+  gpu->stats.g2d_converts++;
+  *fence = seq;
+  if (b.flags & R3D_CONVERT_FENCE)
+    c->fence = seq;
+  return 0;
+}
+
 /* ---- the request ---- */
 
 int
 etna_2d_ioctl (struct etna_dev *gpu, int f, struct drm_riscos_etna_2d *a, uint32_t size)
 {
+  gpu->g2d.dep = 0;
   /* (0.27) ASYNC and IN_FENCE have their fields in the 148-byte form only */
   if (size < sizeof *a && (a->flags & (DRM_RISCOS_2D_F_ASYNC | DRM_RISCOS_2D_F_IN_FENCE)))
     return -ETNA_EINVAL;

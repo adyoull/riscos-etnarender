@@ -1322,12 +1322,12 @@ def main():
     # the vector and RISC3D
     check(m.vector and m.vector[0] == 41 and (1, 41) in m.hal_calls, "device 41 claimed and enabled")
     d = m.risc3d
-    check(d is not None and d["flags"] == 0x7E9 and d["ioctl"] == 0x5B043 and d["drm"] == "etnaviv",
+    check(d is not None and d["flags"] == 0xFE9 and d["ioctl"] == 0x5B043 and d["drm"] == "etnaviv",
           "registered with RISC3D (&5AF81) as a DRM device with hardware text, statistics, counters (%s)" % d)
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 28 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 30 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1822,7 +1822,7 @@ def first_use():
     check(not m.areas and m.vector is None and not m.hal_calls, "at load: no memory areas, no interrupt")
     check(m.gpc_writes and m.ccm[0x18] == 0x0C020204, "... the power and clock are on")
     check(m.gpu_resets == 0 and not m.fe_running and not m.gpu_errors, "... the core read, not reset or started")
-    check(m.risc3d is not None and m.risc3d["flags"] == 0x7E9, "... registered with RISC3D")
+    check(m.risc3d is not None and m.risc3d["flags"] == 0xFE9, "... registered with RISC3D")
     check(m.vars.get("EtnaRender$Step") == "ready", "EtnaRender$Step says ready")
     steps = [l.split(": ", 1)[1] for l in log().splitlines()]
     check(steps[:3] == ["1 checks", "options: NoWFI Log RAM::0.$.EtnaLog", "RISC OS calls this machine: " + (m.name or "")],
@@ -1832,7 +1832,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.28: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.30: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2634,10 +2634,10 @@ def presents():
     m.uc.mem_write(CAPS, b"\xEE" * 64)
     o, v, _ = m.call(d["entry"], {0: 13, 1: f, 2: CAPS, 3: 64, 12: d["r12"]})
     c = struct.unpack("<4I2H5I", bytes(m.uc.mem_read(CAPS, 40)))
-    check(not v and o[0] == 0 and o[2] == 40 and c[0] == 40 and c[1] in (0x61, 0x1E1) and c[2] == 0x1F
+    check(not v and o[0] == 0 and o[2] == 44 and c[0] == 44 and c[1] in (0x61, 0x1E1) and c[2] == 0x1F
           and c[3] == 0x38 and c[4:6] == (16, 4) and c[6:9] == (1, 1, 4096) and c[9] == 0x18C and c[10] == 256
-          and bytes(m.uc.mem_read(CAPS + 40, 4)) == b"\xEE" * 4,
-          "(0.23) reason 13: the caps (%s)" % (c,))
+          and m.word(CAPS + 40) == 0 and bytes(m.uc.mem_read(CAPS + 44, 4)) == b"\xEE" * 4,
+          "(0.23; 0.29: 44 bytes) reason 13: the caps (%s)" % (c,))
     m.uc.mem_write(CAPS, b"\xEE" * 64)
     o, v, _ = m.call(d["entry"], {0: 13, 1: 0, 2: CAPS, 3: 10, 12: d["r12"]})
     check(not v and o[0] == 0 and o[2] == 8 and m.word(CAPS) == 8 and bytes(m.uc.mem_read(CAPS + 8, 4)) == b"\xEE" * 4,
@@ -2680,6 +2680,24 @@ def presents():
     o, v, _ = m.call(d["entry"], {0: 13, 1: f, 2: CAPS, 3: 64, 12: d["r12"]})
     check(not v and o[0] == 0 and not m.word(CAPS + 8) & 0x60 and not m.word(CAPS + 12) & 2,
           "(0.27) caps, the 2D core off: no I420/NV12, no SCALE (&%X &%X)" % (m.word(CAPS + 8), m.word(CAPS + 12)))
+    check(o[2] == 44 and not m.word(CAPS + 32) & 512 and m.word(CAPS + 40) == 0,
+          "(0.29) caps: 44 bytes; no CONVERT, no convert_layouts with the 2D core off (%d)" % o[2])
+    # (0.29) reason 16, RISC3D_Convert: a 92-byte block; the 2D core off:
+    # -ENODEV; a short block, or full range: -EINVAL
+    CV = SCRATCH + 0x7C00
+    blk = struct.pack("<23I", 92, 1, 0x32315559, 0, 256, 256 * 64, 256 * 64 + 128 * 32, 128,
+                      0, 0, 256, 64, 1, 0, 1024, 0x34325258, 0, 256, 64, 16, 0, 0, 0)
+    m.uc.mem_write(CV, blk)
+    o, v, _ = m.call(d["entry"], {0: 16, 1: f, 2: CV, 12: d["r12"]})
+    check(not v and o[0] == (1 << 32) - 19, "(0.29) reason 16, the 2D core off: -ENODEV (%d)" % (o[0] - (1 << 32)))
+    m.uc.mem_write(CV, struct.pack("<I", 40))
+    o, v, _ = m.call(d["entry"], {0: 16, 1: f, 2: CV, 12: d["r12"]})
+    check(not v and o[0] == (1 << 32) - 22, "(0.29) ... a short block: -EINVAL")
+    m.uc.mem_write(CV, blk[:76] + struct.pack("<I", 16 | 128) + blk[80:])
+    o, v, _ = m.call(d["entry"], {0: 16, 1: f, 2: CV, 12: d["r12"]})
+    check(not v and o[0] == (1 << 32) - 22, "(0.29) ... full range: -EINVAL")
+    o, v, _ = m.call(d["entry"], {0: 16, 1: 999, 2: CV, 12: d["r12"]})
+    check(not v and o[0] == (1 << 32) - 22, "(0.29) ... not a file: -EINVAL")
     # (0.25) reason 15, RISC3D_CPURead: r1 file, r2 address, r3 length
     n0 = len(m.cache_ranges)
     o, v, _ = m.call(d["entry"], {0: 15, 1: f, 2: SCRATCH + 0x4000, 3: 4096, 12: d["r12"]})

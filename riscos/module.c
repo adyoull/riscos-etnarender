@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 28		/* 0.23 */
+#define VERSION 30		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -76,7 +76,7 @@
 #define RISC3D_Register		0x5AF81		/* allocated 18 Nov 2026 */
 #define OS_SWINumberFromString	0x39
 #define TaskManager_TaskNameFromHandle 0x42680
-#define R3D_FLAGS (1u | 1u << 3 | 1u << 5 | 1u << 6 | 1u << 7 | R3D_FLAG_PRESENT | R3D_FLAG_WAIT_CAPS | R3D_FLAG_CPU_READ)	/* a DRM device; hardware; statistics; (0.07) counters; (0.15) settings; (0.06) present, reserve, import */
+#define R3D_FLAGS (1u | 1u << 3 | 1u << 5 | 1u << 6 | 1u << 7 | R3D_FLAG_PRESENT | R3D_FLAG_WAIT_CAPS | R3D_FLAG_CPU_READ | R3D_FLAG_CONVERT)	/* a DRM device; hardware; statistics; (0.07) counters; (0.15) settings; (0.06) present, reserve, import */
 #define OS_AddCallBack		0x54	/* (0.15) */
 #define OS_RemoveCallBack	0x5F
 #define OS_ReadMemMapInfo	0x51
@@ -876,6 +876,22 @@ driver_call_body (regs *r)
 	irq_watch ();
 	return 0;
       }
+    case R3D_DRIVER_CONVERT:
+      /* (0.29, RISC3D 0.19's RISC3D_Convert) r1 = file, r2 -> struct
+	 r3d_convert -> r0 = 0 or a negated errno, r1 = the fence */
+      {
+	int f = (int) r->r[1] - 1;
+	uint32_t fence = 0;
+	if (!inited || !etna_file_valid (dev, f))
+	  r->r[0] = (unsigned) -ETNA_EINVAL;
+	else if (!r->r[2])
+	  r->r[0] = (unsigned) -ETNA_EFAULT;
+	else
+	  r->r[0] = (unsigned) etna_2d_convert_r3d (dev, f, (struct r3d_convert *) r->r[2], &fence);
+	r->r[1] = fence;
+	irq_watch ();
+	return 0;
+      }
     case R3D_DRIVER_RESERVE:
       /* (0.15) RISC3D_Reserve: r1 = file, r2 = bytes, r3 = flags (1 now,
 	 2 keep only) -> r0 = 0 or a negated errno, r1 = KB claimed ahead */
@@ -967,6 +983,8 @@ driver_call_body (regs *r)
 		c.formats |= R3D_CAPS_FMT_I420
 		  | (dev->g2d.minor[0] & chipMinorFeatures0_2DPE20 ? R3D_CAPS_FMT_NV12 : 0);
 		c.present_flags |= R3D_PRESENT_SCALE | R3D_PRESENT_BILINEAR | R3D_PRESENT_BT709;
+		c.features |= R3D_CAPS_CONVERT;	/* (0.29) */
+		c.convert_layouts = 1u << R3D_LAYOUT_LINEAR;
 	      }
 	    else if (dev->g2d.state == 2)
 	      c.features |= R3D_CAPS_2D_GONE;
@@ -2033,6 +2051,16 @@ mod_command_body (int index, const char *tail, int argc)
 	  const char *t = tail + 2;
 	  while (*t == ' ')
 	    t++;
+	  if ((t[0] | 32) == 'c' && (t[1] | 32) == 'r')	/* (0.30) "crop <mode>": the kit's */
+	    {
+	      const char *m = t;
+	      while (*m > ' ')
+		m++;
+	      while (*m == ' ')
+		m++;
+	      etna_2d_crop_mode (*m >= '0' && *m <= '2' ? *m - '0' : 0);
+	      return 0;
+	    }
 	  if ((t[0] | 32) != 'o' || ((t[1] | 32) != 'n' && (t[1] | 32) != 'f'))
 	    return ERR (err_syntax);
 	  set_2d = (t[1] | 32) == 'n';	/* (0.27: the setting's value too) */

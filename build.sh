@@ -90,15 +90,17 @@ grep -q "^EtnaCheck: [0-9]* passed, 0 failed" out/obj/checkhost-gc320.txt \
   || { cat out/obj/checkhost-gc320.txt; echo "the gc320 test: not as expected"; exit 1; }
 echo "EtnaCheck gc320: the 2D core's work right on the model"
 # (kit 27) the queue, fences across the cores, the interrupt, bilinear and
-# RISC3D's YUV presents; the same with the work run at once, and with the
-# interrupt not claimed (polled: only the interrupt check fails)
+# RISC3D's YUV presents; the same with the work run at once (the interrupt
+# and the held 3D job can't be seen then), and with the interrupt not claimed
+# (polled: only the interrupt check fails)
 out/checkhost video > out/obj/checkhost-video.txt || true
 grep -q "^EtnaCheck: [0-9]* passed, 0 failed" out/obj/checkhost-video.txt \
   && grep -q "passed: scaled, three pieces" out/obj/checkhost-video.txt \
   || { cat out/obj/checkhost-video.txt; echo "the video test: not as expected"; exit 1; }
 SIM_2D_NOW=1 out/checkhost video > out/obj/checkhost-video-now.txt || true
-grep -q "^EtnaCheck: [0-9]* passed, 1 failed" out/obj/checkhost-video-now.txt \
+grep -q "^EtnaCheck: [0-9]* passed, 2 failed" out/obj/checkhost-video-now.txt \
   && grep -q "FAILED: an interrupt for each" out/obj/checkhost-video-now.txt \
+  && grep -q "FAILED: ... held in the queue" out/obj/checkhost-video-now.txt \
   || { cat out/obj/checkhost-video-now.txt; echo "the video test (run at once): not as expected"; exit 1; }
 SIM_2D_NOCLAIM=1 out/checkhost video > out/obj/checkhost-video-poll.txt || true
 grep -q "^EtnaCheck: [0-9]* passed, 1 failed" out/obj/checkhost-video-poll.txt \

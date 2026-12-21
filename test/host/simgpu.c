@@ -624,11 +624,17 @@ sim_step (struct etna_dev *gpu, int budget)
     }
 }
 
+static int sim_in_wait;			/* (0.29) */
+
 void
 sim_poll (struct etna_dev *gpu)
 {
   sim_step (gpu, 4096);
-  sim_2d_complete ();			/* (0.27) */
+  /* (0.29) the 2D core's work ends on a wait only, with
+     sim.g2d.on_wait_only: so a 3D job made at once after it finds it
+     still running */
+  if (!sim.g2d.on_wait_only || sim_in_wait)
+    sim_2d_complete ();			/* (0.27) */
   if (sim.irqs_on && !sim.irq_dead
       && (sim.regs[VIVS_HI_INTR_ACKNOWLEDGE / 4] & sim.regs[VIVS_HI_INTR_ENBL / 4]))
     {
@@ -950,8 +956,10 @@ void
 plat_wait (void)
 {
   sim.now_cs++;
+  sim_in_wait = 1;
   if (sim_gpu_dev)
     sim_poll (sim_gpu_dev);
+  sim_in_wait = 0;
 }
 
 void *
@@ -1092,7 +1100,13 @@ g2d_vr (uint32_t start)
   sim.g2d.vr_passes++;
   uint32_t sconf = g2d (VIVS_DE_SRC_CONFIG), dconf = g2d (VIVS_DE_DEST_CONFIG);
   uint32_t fmt = (sconf & VIVS_DE_SRC_CONFIG_SOURCE_FORMAT__MASK) >> VIVS_DE_SRC_CONFIG_SOURCE_FORMAT__SHIFT;
-  uint32_t sw = g2d (VIVS_DE_VR_SOURCE_IMAGE_HIGH) & 0xffff, sh = g2d (VIVS_DE_VR_SOURCE_IMAGE_HIGH) >> 16;
+  /* (0.30) the source rectangle low..high, and the origin (16.16) the
+     first target pixel samples from (the model's reading; kit 31 tests
+     it on the GC320) */
+  uint32_t lx = g2d (VIVS_DE_VR_SOURCE_IMAGE_LOW) & 0xffff, ly = g2d (VIVS_DE_VR_SOURCE_IMAGE_LOW) >> 16;
+  uint32_t hx = g2d (VIVS_DE_VR_SOURCE_IMAGE_HIGH) & 0xffff, hy = g2d (VIVS_DE_VR_SOURCE_IMAGE_HIGH) >> 16;
+  uint32_t ox = g2d (VIVS_DE_VR_SOURCE_ORIGIN_LOW), oy = g2d (VIVS_DE_VR_SOURCE_ORIGIN_HIGH);
+  uint32_t sw = hx - lx, sh = hy - ly;
   uint32_t dw = g2d (VIVS_DE_VR_TARGET_WINDOW_HIGH) & 0xffff, dh = g2d (VIVS_DE_VR_TARGET_WINDOW_HIGH) >> 16;
   uint32_t fx = g2d (VIVS_DE_STRETCH_FACTOR_LOW) & 0x7fffffff, fy = g2d (VIVS_DE_STRETCH_FACTOR_HIGH) & 0x7fffffff;
   int vertical = (start & 3) == VIVS_DE_VR_CONFIG_START_VERTICAL_BLIT;
@@ -1114,14 +1128,16 @@ g2d_vr (uint32_t start)
   for (uint32_t y = 0; y < dh; y++)
     for (uint32_t x = 0; x < dw; x++)
       {
-	uint32_t pos = vertical ? y * fy : x * fx, frac = bilinear ? (pos & 0xffff) >> 8 : 0;
+	uint32_t pos = (vertical ? oy + y * fy : ox + x * fx), frac = bilinear ? (pos & 0xffff) >> 8 : 0;
 	uint32_t i0 = bilinear ? pos >> 16 : (pos + 0x8000) >> 16, argb = 0;
 	for (int t = 0; t < (bilinear ? 2 : 1); t++)
 	  {
-	    uint32_t i = i0 + (uint32_t) t, lim = vertical ? sh : sw;
-	    if (i >= lim)
-	      i = lim - 1;
-	    uint32_t sx = vertical ? x : i, sy = vertical ? i : y, c;
+	    uint32_t i = i0 + (uint32_t) t, lo = vertical ? ly : lx, hi = vertical ? hy : hx;
+	    if (i >= hi)
+	      i = hi - 1;
+	    if (i < lo)
+	      i = lo;
+	    uint32_t sx = vertical ? x + lx : i, sy = vertical ? i : y + ly, c;
 	    if (fmt == DE_FORMAT_A8R8G8B8)
 	      {
 		uint32_t *p = g2d_ptr (ya + sy * ys + sx * 4);

@@ -74,7 +74,8 @@ enum { ST_JOBS, ST_IRQS, ST_IRQS_EMPTY, ST_EVENTS, ST_TIMEOUTS, ST_RESETS, ST_RE
        ST_IN_FENCES = 109 /* 0.25 on */, ST_IN_FENCE_WAITS, ST_CPU_READS,
        ST_SUB_BOS, ST_SUB_RELOCS_N,
        ST_G2D_JOBS = 114 /* 0.26 on */, ST_G2D_TIMEOUTS, ST_G2D_REFUSED, ST_G2D_IRQ_SEEN,
-       ST_G2D_PRESENTS = 118 /* 0.27 on */, ST_G2D_PRESENTS_WHOLE, ST_G2D_PRESENTS_PIECES };
+       ST_G2D_PRESENTS = 118 /* 0.27 on */, ST_G2D_PRESENTS_WHOLE, ST_G2D_PRESENTS_PIECES,
+       ST_G2D_CONVERTS = 121 /* 0.29 on */, ST_JOBS_HELD_2D };
 
 static FILE *out;
 static int file, passed, failed;
@@ -2285,6 +2286,15 @@ caps_look (int want_yuv)
   else
     result (!(c.formats & (R3D_CAPS_FMT_I420 | R3D_CAPS_FMT_NV12)) && !(c.present_flags & R3D_PRESENT_SCALE),
 	    "caps: no YUV presents (the setting off)");
+  if (driver_version >= 29)
+    {
+      say ("  (0.29) %u bytes filled; convert_layouts &%X\n", (unsigned) o[2], (unsigned) c.convert_layouts);
+      if (want_yuv)
+	result (o[2] == 44 && (c.features & R3D_CAPS_CONVERT) && c.convert_layouts == 1,
+		"caps: 44 bytes, CONVERT, convert_layouts linear (the setting on)");
+      else
+	result (o[2] == 44 && !(c.features & R3D_CAPS_CONVERT), "caps: 44 bytes, no CONVERT (the setting off)");
+    }
 }
 
 /* a YUV present (RISC3D_Present, reason 9) of the test picture */
@@ -2355,6 +2365,188 @@ screen_vs_picture (uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint32_t fx
       }
   *n_out = n;
   return wrong;
+}
+
+/* (kit 30) RISC3D_Convert, driver reason 16 (EtnaRender 0.29) */
+static int
+r3d_convert_call (struct r3d_convert *cv, uint32_t *fence)
+{
+  struct r3d_convert *bp = sys_low ();
+  if (!bp)
+    return -12;
+  *bp = *cv;
+  uint32_t in[6] = { (uint32_t) file, (uint32_t) (uintptr_t) bp, 0, 0, 0, 0 }, o[7];
+  const char *e = sys_r3d (R3D_DRIVER_CONVERT, in, o);
+  if (e)
+    {
+      say ("  (RISC3D_Convert: %s)\n", e);
+      return -38;
+    }
+  *cv = *bp;
+  *fence = o[1];
+  return (int) o[0];
+}
+
+static void
+convert_block (struct r3d_convert *cv, const struct drm_riscos_etna_2d *src, uint32_t dh, uint32_t dw, uint32_t dhh)
+{
+  memset (cv, 0, sizeof *cv);
+  cv->size = sizeof *cv;
+  cv->src_handle = src->src_handle;
+  cv->src_format = src->src_format == DRM_FORMAT_NV12 ? R3D_FORMAT_NV12 : R3D_FORMAT_YU12;
+  cv->src_offset = src->y_offset, cv->src_pitch = src->y_stride;
+  cv->plane1 = src->u_offset, cv->plane2 = src->v_offset, cv->pitch2 = src->c_stride;
+  cv->src_width = src->src_width, cv->src_height = src->src_height;
+  cv->dst_handle = dh, cv->dst_pitch = dw * 4, cv->dst_format = DRM_FORMAT_XRGB8888;
+  cv->dst_width = dw, cv->dst_height = dhh;
+  cv->flags = R3D_CONVERT_FENCE;
+}
+
+static void
+convert_tests (uint32_t sh, const struct drm_riscos_etna_2d *a, uint32_t dh, uint32_t *dc)
+{
+  say ("RISC3D_Convert (reason 16, kit 30)\n");
+  struct r3d_convert cv;
+  uint32_t f = 0;
+  (void) sh;
+  /* the whole picture */
+  memset (dc, 0x5a, TP_W * TP_H * 4);
+  convert_block (&cv, a, dh, TP_W, TP_H);
+  int r = r3d_convert_call (&cv, &f);
+  int w = r ? -1 : r3d_wait (f, 300);
+  say ("  the whole %u x %u: answer %d, fence %u (block %u), wait %d\n", TP_W, TP_H, r, (unsigned) f,
+       (unsigned) cv.fence, w);
+  result (!r && f && cv.fence == f && !w && g2d_compare_quiet (dc, TP_W, TP_H) == 0,
+	  "converted, the fence in r1 and the block (within 3 of BT.601)");
+  /* a part: (32, 16) 128 x 32, then (40, 18) 96 x 30, at its size; then
+     the first scaled to 192 x 48. (Kit 31) the three ways a part can
+     be given to the GC320 (*EtnaRender 2d crop 0-2), so the Results
+     show which are right; 0, EtnaRender's own, must be */
+  static const struct { uint32_t x, y, w, h, dw, dh; } part[] = {
+    { 32, 16, 128, 32, 128, 32 }, { 40, 18, 96, 30, 96, 30 }, { 32, 16, 128, 32, 192, 48 } };
+  static const char *const mode_name[3] = { "the VR's source rectangle and origin",
+    "the source rectangle, origin 0", "the planes' addresses moved (0.29)" };
+  int mode0_ok = 1;
+  for (int mode = 0; mode < 3; mode++)
+    {
+      char cmd[40];
+      snprintf (cmd, sizeof cmd, "EtnaRender 2d crop %d", mode);
+      sys_command (cmd);
+      uint32_t offs[3] = { 0, 0, 0 }, ns[3] = { 0, 0, 0 };
+      int rs[3];
+      for (int k = 0; k < 3; k++)
+	{
+	  memset (dc, 0x5a, TP_W * TP_H * 4);
+	  convert_block (&cv, a, dh, part[k].dw, part[k].dh);
+	  cv.src_x = part[k].x, cv.src_y = part[k].y, cv.src_width = part[k].w, cv.src_height = part[k].h;
+	  rs[k] = r3d_convert_call (&cv, &f);
+	  if (!rs[k] && !r3d_wait (f, 300))
+	    for (uint32_t y = 0; y < part[k].dh; y++)
+	      for (uint32_t x = 0; x < part[k].dw; x++)
+		{
+		  uint32_t sx = part[k].x + x * part[k].w / part[k].dw, sy = part[k].y + y * part[k].h / part[k].dh;
+		  if (sx % 16 < 3 || sx % 16 > 12 || sy % 16 < 3 || sy % 16 > 12)
+		    continue;
+		  ns[k]++;
+		  int e = 99;
+		  for (int dy = -1; dy <= 1; dy++)
+		    for (int dx = -1; dx <= 1; dx++)
+		      {
+			int e2 = chan_err (dc[y * part[k].dw + x] & 0xffffff,
+					   yuv_ref (0, tp_y (sx + dx, sy + dy), tp_u (sx, sy), tp_v (sx, sy)));
+			e = e2 < e ? e2 : e;
+		      }
+		  offs[k] += e > 4;
+		}
+	}
+      say ("  parts, %s (crop %d): answers %d %d %d; more than 4 out: %u of %u, %u of %u, %u of %u (scaled)\n",
+	   mode_name[mode], mode, rs[0], rs[1], rs[2], (unsigned) offs[0], (unsigned) ns[0], (unsigned) offs[1],
+	   (unsigned) ns[1], (unsigned) offs[2], (unsigned) ns[2]);
+      if (mode == 0)
+	for (int k = 0; k < 3; k++)
+	  mode0_ok &= !rs[k] && ns[k] && offs[k] * 100 <= ns[k];
+    }
+  sys_command ("EtnaRender 2d crop 0");
+  result (mode0_ok, "parts of the frame converted, at their size and scaled (99%)");
+  /* refused */
+  convert_block (&cv, a, dh, TP_W, TP_H);
+  cv.flags |= R3D_CONVERT_FULL_RANGE;
+  int r1 = r3d_convert_call (&cv, &f);
+  convert_block (&cv, a, dh, TP_W, TP_H);
+  cv.dst_layout = 5;
+  int r2 = r3d_convert_call (&cv, &f);
+  convert_block (&cv, a, dh, TP_W, TP_H);
+  cv.dst_pitch = TP_W * 4 + 16;
+  int r3 = r3d_convert_call (&cv, &f);
+  say ("  full range %d, a tiled destination %d, a pitch not a multiple of 64 %d\n", r1, r2, r3);
+  result (r1 == -22 && r2 == -22 && r3 == -22, "refused (EINVAL): full range, tiled, the pitch");
+  /* its in-fence: a 3D clear of the destination first, 10 rounds */
+  uint32_t bad = 0;
+  for (int k = 0; k < 10; k++)
+    {
+      uint32_t f3 = 0;
+      if (clear (dh, 0, TP_W, TP_H, 0xff00ff00u, &f3))
+	{
+	  bad++;
+	  continue;
+	}
+      convert_block (&cv, a, dh, TP_W, TP_H);
+      cv.in_fence = f3;
+      if (r3d_convert_call (&cv, &f) || r3d_wait (f, 300))
+	{
+	  bad++;
+	  continue;
+	}
+      bad += g2d_compare_quiet (dc, TP_W, TP_H) != 0;
+    }
+  result (!bad, "with a 3D clear's fence as its in-fence: the conversion last, 10 rounds");
+  /* the other way: a 720p conversion, then at once a 3D clear of the
+     same buffer: the clear held in the queue until the conversion has
+     ended (0.29), not waited for in the submit */
+  struct drm_riscos_etna_2d big;
+  memset (&big, 0, sizeof big);
+  uint32_t bs = g2d_source (0, 1280, 720, &big);
+  uint32_t *bc = 0, bh = bs ? new_bo (1280 * 720 * 4, &bc) : 0;
+  uint32_t held0 = stats[ST_JOBS_HELD_2D], wrong = 0, fails = 0;
+  for (int k = 0; bh && k < 10; k++)
+    {
+      convert_block (&cv, &big, bh, 1280, 720);
+      uint32_t f3 = 0, colour = 0xff000000u | (uint32_t) (k * 0x111111);
+      if (r3d_convert_call (&cv, &f) || clear (bh, 0, 1280, 720, colour, &f3) || wait_fence (f3, 300))
+	{
+	  fails++;
+	  continue;
+	}
+      for (uint32_t i = 0; i < 1280 * 720; i += 997)
+	wrong += bc[i] != colour;
+    }
+  uint32_t held = stats[ST_JOBS_HELD_2D] - held0;
+  say ("  a 720p conversion, then a 3D clear of the same buffer at once (10 rounds): %u clears held for it,\n"
+       "  %u sampled pixels not the clear's colour, %u refused\n", (unsigned) held, (unsigned) wrong, (unsigned) fails);
+  result (bh && !fails && !wrong, "the 3D clear landed after the 2D conversion every time");
+  result (held >= 1, "... held in the queue for it (not waited for in the submit)");
+  if (bh)
+    close_bo (bh);
+  if (bs)
+    close_bo (bs);
+  /* the time: 720p converted, queued, ten at once */
+  bs = g2d_source (0, 1280, 720, &big);
+  bh = bs ? new_bo (1280 * 720 * 4, &bc) : 0;
+  unsigned t0 = now_cs ();
+  uint32_t last = 0;
+  for (int k = 0; bh && k < 10; k++)
+    {
+      convert_block (&cv, &big, bh, 1280, 720);
+      fails += r3d_convert_call (&cv, &f) != 0;
+      last = f;
+    }
+  r3d_wait (last, 300);
+  unsigned dt = now_cs () - t0;
+  say ("  10 converts of 1280 x 720, queued: %u cs\n", dt);
+  if (bh)
+    close_bo (bh);
+  if (bs)
+    close_bo (bs);
 }
 
 static void
@@ -2497,6 +2689,9 @@ video_test (void)
 	}
       result (!refused && !bad_rounds, "every round: the 3D present waited for the 2D conversion");
     }
+
+  if (driver_version >= 29)
+    convert_tests (sh, &a, qh[4], qc[4]);
 
   /* bilinear: stripes scaled 2x across, and 2x down */
   struct drm_riscos_etna_2d s;
@@ -3158,7 +3353,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 29)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 31)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
