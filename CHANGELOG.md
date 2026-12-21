@@ -1,5 +1,22 @@
 # Changes
 
+## 0.32 (21 December 2026) - the 2D core's work timed; 32-pixel columns
+
+riscos-ffmpeg's Reel, showing the VPU's pictures through the GC320
+(hwvideo_frame_show), saw 54-64 ms from the call until the picture was
+done at 1080p into 960 x 540, where the GC320's own work is about 10 ms.
+The owner said build 0.32 to find where the time goes.
+
+- Each piece of 2D work is timed: made to started (waiting in the queue,
+  behind other 2D work or for a 3D fence) and started to ended (on the
+  core). `*EtnaRender` shows the averages and the longest, how many were
+  made while other 2D work ran, and how many were held for the 3D core.
+  `*EtnaRender 2d zero` starts the times again. Stats words 123-130.
+- Scales that change the height do their vertical pass in 32-pixel
+  columns (kit 32: right, 6% faster). `*EtnaRender 2d exp 6` gives the
+  hardware's own choice back, for comparison.
+- Kit 34: Scale compares exp 6 too.
+
 ## 0.31 (21 December 2026, an experiment build) - kit 32: 1080p scaled
 
 riscos-ffmpeg found 1080p video scaled to 75% (1440 x 810) reaching

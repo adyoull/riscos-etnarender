@@ -408,6 +408,13 @@ a 3D job is held in the 3D queue for 2D work still using its buffers
 (and a present's 2D in-fence), and goes when the 2D core's interrupt
 says that work ended. Stats 121 converts, 122 3D jobs held for 2D work.
 
+**0.32: the 2D core's work timed.** Stats 123 pieces timed, 124 and 125
+the time waiting in the queue (total, longest, us), 126 and 127 the time
+on the core (total, longest, us), 128 made while other 2D work ran, 129
+made with a 3D fence not yet passed, 130 spare. `*EtnaRender` shows them;
+`*EtnaRender 2d zero` sets them to 0. Scales that change the height do
+their vertical pass in 32-pixel columns.
+
 RISC3D reason 13's caps (0.27): with the setting on and the core free,
 `formats` bits 5 (I420) and 6 (NV12) and `present_flags` SCALE,
 BILINEAR and BT709; with Turbo Graphics holding it, `features` bit 10

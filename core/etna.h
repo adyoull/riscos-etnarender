@@ -289,6 +289,14 @@ struct etna_stats
   uint32_t g2d_presents_pieces;		/* ... through the frame buffer, piece by piece */
   uint32_t g2d_converts;		/* (0.29) RISC3D_Convert's work queued */
   uint32_t jobs_held_2d;		/* (0.29) 3D jobs held in the queue for 2D work */
+  /* (0.32) the 2D core's work timed (words 123-130): queued to started
+     (waiting behind other 2D work or for a 3D fence), started to ended */
+  uint32_t g2d_timed;			/* pieces of work timed */
+  uint32_t g2d_wait_us, g2d_wait_max_us;	/* in the queue: total, longest */
+  uint32_t g2d_run_us, g2d_run_max_us;	/* on the core: total, longest */
+  uint32_t g2d_behind;			/* made while other 2D work was running */
+  uint32_t g2d_held_3d;			/* made with a 3D fence not yet passed */
+  uint32_t g2d_spare;
 };
 
 /* (0.13) A present's ragged edges, copied by the CPU once its job has
@@ -447,6 +455,7 @@ struct etna_dev
       uint32_t words;
       int bo[4];			/* held until it ends */
       uint32_t t0, cs0, irqs0;
+      uint32_t tq;			/* (0.32) ticks when it was made */
       uint32_t us, ack, irqs;		/* how it went */
     } jobs[8];
     uint32_t head, count;		/* the oldest, how many */

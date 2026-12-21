@@ -1,0 +1,7 @@
+| Waits: after Video (kit 35). Where a YUV present's time goes: the call
+| alone, a present looked at until done, and a present waited for
+| (RISC3D_Wait and the etnaviv wait), 50 of each, against the GC320's own
+| time. Appends to Results.
+RMEnsure EtnaRender 0.32 Error Run Check first
+WimpSlot -min 6000K -max 6000K
+Run <Obey$Dir>.EtnaCheck waits -o <Obey$Dir>.Results

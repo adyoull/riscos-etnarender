@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 31		/* 0.23 */
+#define VERSION 32		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -142,7 +142,7 @@ ERROR_BLOCK (err_reason, 0x82400E, "RISC3D asked EtnaRender for something it doe
    which shared &81D38E in the provisional block, have their own */
 ERROR_BLOCK (err_setting, 0x824010, "EtnaRender has no setting of that name");
 ERROR_BLOCK (err_range, 0x824011, "That value is outside the setting's range");
-ERROR_BLOCK (err_syntax, 0x82400F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | cleancost | sleep on|off | memory [<keep MB> [<ahead MB>]] | upcalls on|off | irqack on|off | claimclean on|off | gpuclock 1|2|4|8 | 2d on|off]");
+ERROR_BLOCK (err_syntax, 0x82400F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | cleancost | sleep on|off | memory [<keep MB> [<ahead MB>]] | upcalls on|off | irqack on|off | claimclean on|off | gpuclock 1|2|4|8 | 2d on|off|zero]");
 
 /* (0.16) libgcc's division by zero would call raise(), which a module
    hasn't: the division routines (used from 0.16, for averages and the
@@ -1755,6 +1755,29 @@ write_2d (void)
   write_dec (dev->stats.g2d_irq_seen);
   write0 (" times");
   newline ();
+  /* (0.32) the work's times (*EtnaRender 2d zero starts them again) */
+  const struct etna_stats *st = &dev->stats;
+  if (st->g2d_timed)
+    {
+      write0 ("  times:               ");
+      write_dec (st->g2d_timed);
+      write0 (" timed; on the core ");
+      write_dec (st->g2d_run_us / st->g2d_timed);
+      write0 (" us each (longest ");
+      write_dec (st->g2d_run_max_us);
+      write0 ("); waiting to start ");
+      write_dec (st->g2d_wait_us / st->g2d_timed);
+      write0 (" us each (longest ");
+      write_dec (st->g2d_wait_max_us);
+      write0 (")");
+      newline ();
+      write0 ("  waited:              ");
+      write_dec (st->g2d_behind);
+      write0 (" made while other 2D work was running; ");
+      write_dec (st->g2d_held_3d);
+      write0 (" held for the 3D core");
+      newline ();
+    }
 }
 
 static void
@@ -2051,6 +2074,18 @@ mod_command_body (int index, const char *tail, int argc)
 	  const char *t = tail + 2;
 	  while (*t == ' ')
 	    t++;
+	  if ((t[0] | 32) == 'z' && (t[1] | 32) == 'e')	/* (0.32) "zero": the 2D times again */
+	    {
+	      if (dev)
+		{
+		  unsigned st = plat_irq_off ();
+		  dev->stats.g2d_timed = dev->stats.g2d_wait_us = dev->stats.g2d_wait_max_us = 0;
+		  dev->stats.g2d_run_us = dev->stats.g2d_run_max_us = 0;
+		  dev->stats.g2d_behind = dev->stats.g2d_held_3d = 0;
+		  plat_irq_restore (st);
+		}
+	      return 0;
+	    }
 	  if ((t[0] | 32) == 'e' && (t[1] | 32) == 'x')	/* (0.31) "exp <n>": kit 32's */
 	    {
 	      const char *m = t;

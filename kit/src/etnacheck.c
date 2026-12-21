@@ -75,7 +75,9 @@ enum { ST_JOBS, ST_IRQS, ST_IRQS_EMPTY, ST_EVENTS, ST_TIMEOUTS, ST_RESETS, ST_RE
        ST_SUB_BOS, ST_SUB_RELOCS_N,
        ST_G2D_JOBS = 114 /* 0.26 on */, ST_G2D_TIMEOUTS, ST_G2D_REFUSED, ST_G2D_IRQ_SEEN,
        ST_G2D_PRESENTS = 118 /* 0.27 on */, ST_G2D_PRESENTS_WHOLE, ST_G2D_PRESENTS_PIECES,
-       ST_G2D_CONVERTS = 121 /* 0.29 on */, ST_JOBS_HELD_2D };
+       ST_G2D_CONVERTS = 121 /* 0.29 on */, ST_JOBS_HELD_2D,
+       ST_G2D_TIMED = 123 /* 0.32 on */, ST_G2D_WAIT_US, ST_G2D_WAIT_MAX, ST_G2D_RUN_US, ST_G2D_RUN_MAX,
+       ST_G2D_BEHIND, ST_G2D_HELD_3D };
 
 static FILE *out;
 static int file, passed, failed;
@@ -2885,6 +2887,8 @@ vpu_compare (const struct vpu_frame *v, uint32_t x0, uint32_t y0, uint32_t sw, u
 	     uint32_t *over3, uint32_t *over8, int *worst)
 {
   uint32_t step = sw * sh > 400000 ? 4 : 1;
+  /* (kit 35) sw x sh is the picture's size on the screen: the frame's own
+     size when it isn't scaled, even if only part fits */
   *n = *over3 = *over8 = 0, *worst = 0;
   for (uint32_t y = 0; y < sh && y0 + y < scr.height; y += step)
     for (uint32_t x = 0; x < sw && x0 + x < scr.width; x += step)
@@ -2928,6 +2932,9 @@ vpu_test_frame (struct vpu_frame *v, const char *hold)
   if (v->u_stride != v->v_stride)
     say ("  (U and V strides differ: one chroma stride is all the present takes)\n");
   uint32_t sw = v->width < scr.width ? v->width : scr.width, sh = v->height < scr.height ? v->height : scr.height;
+  /* (kit 35) the reference's size: the frame's own (shown 1:1, cut by
+     the screen) */
+  uint32_t rw = v->width, rh = v->height;
   uint32_t X0 = v->width + 64 <= scr.width ? 64 : 0, Y0 = v->height + 64 <= scr.height ? 64 : 0;
   int32_t one[1][6] = { { (int32_t) X0, (int32_t) Y0, (int32_t) sw, (int32_t) sh, 0, 0 } };
   dirty (X0, Y0, sw, sh);
@@ -2939,7 +2946,7 @@ vpu_test_frame (struct vpu_frame *v, const char *hold)
     {
       r3d_wait (f, 300);
       if (v->packed)
-	vpu_compare (v, X0, Y0, sw, sh, &n, &o3, &o8, &worst);
+	vpu_compare (v, X0, Y0, rw, rh, &n, &o3, &o8, &worst);
     }
   say ("  1:1 at (%u, %u): answer %d; %u pixels compared, %u more than 3 out, %u more than 8, worst %d\n",
        (unsigned) X0, (unsigned) Y0, r, (unsigned) n, (unsigned) o3, (unsigned) o8, worst);
@@ -3055,6 +3062,89 @@ vpu_test (const char *hold)
 	  && stats[ST_MMU_FAULTS] == 0 && stats[ST_BUS_ERRORS] == 0, "no timeouts, resets, MMU faults or bus errors");
 }
 
+/* ---- (kit 35) where a present's time goes: the call alone, a present
+   whose fence is looked at until it has passed (RISC3D_Wait, 0 cs), and
+   a present waited for (RISC3D_Wait, 300 cs); against the GC320's own
+   time (stats 123-129, EtnaRender 0.32) ---- */
+
+static void
+waits_test (void)
+{
+  say ("Where a YUV present's time goes (kit 35)\n");
+  if (driver_version < 32)
+    {
+      result (0, "EtnaRender 0.32 or later");
+      return;
+    }
+  const char *e = sys_screen (&scr.base, &scr.stride, &scr.width, &scr.height, &scr.bpp, &scr.rgb, &scr.is565);
+  if (!result (!e && scr.bpp == 4, "a 32 bpp screen") || !result (video2d (1) != 0, "the setting video2d on"))
+    return;
+  struct drm_riscos_etna_2d a;
+  memset (&a, 0, sizeof a);
+  uint32_t w = scr.width < 1280 ? scr.width & ~15u : 1280, h = scr.height < 720 ? scr.height & ~15u : 720;
+  uint32_t sh = g2d_source (0, w, h, &a);
+  if (!result (sh != 0, "a picture"))
+    return;
+  int32_t one[1][6] = { { 0, 0, (int32_t) w, (int32_t) h, 0, 0 } };
+  dirty (0, 0, w, h);
+  const int N = 50;
+  uint32_t f = 0, fails = 0;
+  sys_command ("EtnaRender 2d zero");
+  /* 1: the calls alone, then one wait */
+  unsigned t0 = now_cs ();
+  for (int k = 0; k < N; k++)
+    fails += yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) one, 1, 0, &f) != 0;
+  unsigned t1 = now_cs ();
+  r3d_wait (f, 300);
+  unsigned t2 = now_cs ();
+  uint32_t timed = stats[ST_G2D_TIMED], run = stats[ST_G2D_RUN_US];
+  say ("  %d presents of %u x %u, not waited for: the calls %u cs (%u us each); all done %u cs later\n", N,
+       (unsigned) w, (unsigned) h, t1 - t0, (t1 - t0) * 10000u / N, t2 - t1);
+  say ("  the GC320's own time: %u us each\n", timed ? (unsigned) (run / timed) : 0u);
+  /* 2: each looked at until done (0 cs waits) */
+  uint32_t looks = 0;
+  t0 = now_cs ();
+  for (int k = 0; k < N; k++)
+    {
+      fails += yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) one, 1, 0, &f) != 0;
+      while (r3d_wait (f, 0) != 0 && now_cs () - t0 < 2000)
+	looks++;
+    }
+  t1 = now_cs ();
+  say ("  %d presents, each looked at until done (RISC3D_Wait 0 cs, %u looks): %u cs (%u us each)\n", N,
+       (unsigned) looks, t1 - t0, (t1 - t0) * 10000u / N);
+  /* 3: each waited for */
+  t0 = now_cs ();
+  for (int k = 0; k < N; k++)
+    {
+      fails += yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) one, 1, 0, &f) != 0;
+      r3d_wait (f, 300);
+    }
+  t1 = now_cs ();
+  say ("  %d presents, each waited for (RISC3D_Wait 300 cs): %u cs (%u us each)\n", N, t1 - t0,
+       (t1 - t0) * 10000u / N);
+  /* 4: each waited for by the etnaviv wait */
+  t0 = now_cs ();
+  for (int k = 0; k < N; k++)
+    {
+      fails += yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) one, 1, 0, &f) != 0;
+      wait_fence (f, 300);
+    }
+  t1 = now_cs ();
+  say ("  %d presents, each waited for (DRM_ETNAVIV_WAIT_FENCE): %u cs (%u us each)\n", N, t1 - t0,
+       (t1 - t0) * 10000u / N);
+  timed = stats[ST_G2D_TIMED];
+  say ("  in all: %u pieces timed, on the core %u us each (longest %u), waiting to start %u us each (longest %u)\n",
+       (unsigned) timed, timed ? (unsigned) (stats[ST_G2D_RUN_US] / timed) : 0u, (unsigned) stats[ST_G2D_RUN_MAX],
+       timed ? (unsigned) (stats[ST_G2D_WAIT_US] / timed) : 0u, (unsigned) stats[ST_G2D_WAIT_MAX]);
+  result (!fails, "every present taken");
+  close_bo (sh);
+  video2d (0);
+  e = sys_redraw (dirty_x0, dirty_y0, dirty_x1 - dirty_x0, dirty_y1 - dirty_y0);
+  if (e)
+    say ("  (the screen not redrawn: %s)\n", e);
+}
+
 /* ---- (kit 32) a 1080p picture scaled: what each case costs, and kit
    32's experiments (*EtnaRender 2d exp 1-5) against 0.30's two passes ---- */
 
@@ -3126,11 +3216,12 @@ scale_test (int experiments, const char *label)
     {
       /* 1920 x 1080 -> 1440 x 810: 0.30's way, kept, then each
 	 experiment against it */
-      static const char *const exp_name[6] = { "two passes, A8R8G8B8 between (0.30)", "the one-pass blit",
+      static const char *const exp_name[7] = { "two passes, A8R8G8B8 between (0.32: 32-pixel columns)", "the one-pass blit",
 	"the one-pass blit, ONE_PASS_FILTER_BLT command", "two passes, YUY2 between",
-	"two passes, vertical in 16-pixel columns", "two passes, vertical in 32-pixel columns" };
+	"two passes, vertical in 16-pixel columns", "two passes, vertical in 32-pixel columns",
+	"two passes, the hardware's own columns (0.30)" };
       uint32_t *ref = malloc (1440 * 810 * 4);
-      for (int x = 0; ref && x < 6; x++)
+      for (int x = 0; ref && x < 7; x++)
 	{
 	  char cmd[32];
 	  snprintf (cmd, sizeof cmd, "EtnaRender 2d exp %d", x);
@@ -3463,6 +3554,8 @@ main (int argc, char **argv)
       g2dmode = 1;
     else if (!strcmp (argv[i], "video"))	/* (kit 27) */
       g2dmode = 2;
+    else if (!strcmp (argv[i], "waits"))	/* (kit 35) */
+      g2dmode = 6;
     else if (!strcmp (argv[i], "scale"))	/* (kit 32) */
       g2dmode = 4;
     else if (!strcmp (argv[i], "scale-exp"))	/* (kit 32) and the experiments */
@@ -3493,7 +3586,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 33)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 35)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
@@ -3588,7 +3681,9 @@ main (int argc, char **argv)
     }
   if (g2dmode)
     {
-      if (g2dmode >= 4)
+      if (g2dmode == 6)
+	waits_test ();
+      else if (g2dmode >= 4)
 	scale_test (g2dmode == 5, scale_label);
       else if (g2dmode == 3)
 	vpu_test (vpu_hold);

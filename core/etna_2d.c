@@ -283,6 +283,8 @@ job_ended (struct etna_dev *gpu, struct g2d_job *j, int lost)
     gpu->lost_seq[gpu->lost_next++ % ETNA_MAX_JOBS] = j->seq;
 }
 
+static uint32_t us_since (uint32_t t0);
+
 /* (work accepted goes on while the core is up, the setting turned off
    or not: state 0 is the setting alone) */
 static int
@@ -317,6 +319,13 @@ etna_2d_kick (struct etna_dev *gpu)
       j->state = 2;
       g->running = (int) (j - g->jobs);
       j->t0 = plat_ticks ();
+      {
+	/* (0.32) the time it waited in the queue */
+	uint32_t w = us_since (j->tq);
+	gpu->stats.g2d_wait_us += w;
+	if (w > gpu->stats.g2d_wait_max_us)
+	  gpu->stats.g2d_wait_max_us = w;
+      }
       j->cs0 = plat_time_cs ();
       j->irqs0 = g->irqs;
       (void) etna2d_rd (VIVS_HI_INTR_ACKNOWLEDGE);	/* nothing left over */
@@ -350,6 +359,10 @@ running_ended (struct etna_dev *gpu, uint32_t ack)
   struct etna2d *g = &gpu->g2d;
   struct g2d_job *j = &g->jobs[g->running];
   j->us = us_since (j->t0);
+  gpu->stats.g2d_run_us += j->us;	/* (0.32) */
+  gpu->stats.g2d_timed++;
+  if (j->us > gpu->stats.g2d_run_max_us)
+    gpu->stats.g2d_run_max_us = j->us;
   j->ack = ack;
   j->irqs = g->irqs - j->irqs0;
   g->last_us = j->us, g->last_ack = ack, g->last_irq = g->irq_claimed ? j->irqs : ~0u;
@@ -529,6 +542,11 @@ submit (struct etna_dev *gpu, struct g2d_stream *s, const int *bos, int nbos, ui
   unsigned st = plat_irq_off ();
   j->seq = ++gpu->next_fence;
   j->state = 1;
+  j->tq = plat_ticks ();		/* (0.32) */
+  if (g->running >= 0)
+    gpu->stats.g2d_behind++;		/* (0.32) another still running */
+  if (in_fence && !etna_fence_done (gpu, in_fence))
+    gpu->stats.g2d_held_3d++;		/* (0.32) held for the 3D core */
   g->count++;
   etna_2d_kick (gpu);
   plat_irq_restore (st);
@@ -663,7 +681,7 @@ static int scale_exp;
 void
 etna_2d_scale_exp (int mode)
 {
-  scale_exp = mode >= 0 && mode <= 5 ? mode : 0;
+  scale_exp = mode >= 0 && mode <= 6 ? mode : 0;
 }
 
 void
@@ -814,8 +832,11 @@ emit_convert (struct etna_dev *gpu, struct g2d_stream *s, const struct yuv_src *
   if (!(flags & DRM_RISCOS_2D_F_NO_PE_CONTROL))
     load (s, VIVS_DE_PE_CONTROL, (flags & DRM_RISCOS_2D_F_BT709 ? VIVS_DE_PE_CONTROL_YUV_709 : 0)
 	  | (flags & DRM_RISCOS_2D_F_YUVRGB ? VIVS_DE_PE_CONTROL_YUVRGB_ENABLE : 0));
+  /* (0.32) the vertical pass in 32-pixel columns: kit 32 found it right
+     and 6% faster than the hardware's own choice (exp 6 gives that back) */
   load (s, VIVS_DE_VR_CONFIG_EX, two && scale_exp == 4 ? VIVS_DE_VR_CONFIG_EX_VERTICAL_LINE_WIDTH_PIXELS16
-	: two && scale_exp == 5 ? VIVS_DE_VR_CONFIG_EX_VERTICAL_LINE_WIDTH_PIXELS32 : 0);
+	: two && scale_exp == 6 ? VIVS_DE_VR_CONFIG_EX_VERTICAL_LINE_WIDTH_AUTO
+	: two ? VIVS_DE_VR_CONFIG_EX_VERTICAL_LINE_WIDTH_PIXELS32 : 0);
   /* the stretch factors: 16.16, (in - 1) / (out - 1) */
   load (s, VIVS_DE_STRETCH_FACTOR_LOW,
 	VIVS_DE_STRETCH_FACTOR_LOW_X (dw > 1 ? ((w - 1) << 16) / (dw - 1) : 1u << 16));
