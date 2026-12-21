@@ -1,5 +1,27 @@
 # Changes
 
+## Kit 29 (21 December 2026, EtnaRender 0.28 unchanged)
+
+- VPU: a real VPU frame held by ReelHWAccel's HWVTest (-B), imported
+  as a player will (RISC3D_Import flags 7, else GEM_USERPTR 0x70000),
+  presented 1:1 and scaled to half (bilinear) through RISC3D's YUV
+  present, checked against HWVTest's packed I420 copy, ten presents
+  timed; the hold file deleted after (the frame given back). On the
+  build machine: frames laid out as the VPU's (640x360, 426x240 with
+  its 216-byte chroma stride).
+
+On the ARMX6 (21 Dec, 13:00, HWVTest 0.1.20 -B): all three clips 16/16.
+Each imported by RISC3D_Import (flags 7) from the VPU's PMP area, and
+the screen checked against HWVTest's packed copy:
+- small 640x360: 230,400 pixels, 28 more than 3 out, none more than 8
+  (worst 6); about 7 ms a present, waited for;
+- hd 1920x1080 (chroma after 1088 rows): 129,600 sampled, 35 more than
+  3, 10 more than 8 (worst 17); about 20 ms a present 1:1, waited for
+  (IPU2: 41.9 ms);
+- odd 426x240, Y stride 432, chroma stride 216: taken; 102,240 pixels,
+  12 more than 3, 1 more than 8 (worst 12); about 4 ms.
+Each frame given back (its file deleted) and HWVTest ended OK.
+
 ## 0.28 (21 December 2026) - 0.27 with the 3D core waiting for the 2D core's work
 
 0.27 ran on the ARMX6 (kit 27: Check 22/22, GC320 28/28, Video 35/36)

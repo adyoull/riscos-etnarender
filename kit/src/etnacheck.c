@@ -2628,6 +2628,238 @@ video_test (void)
 	  && stats[ST_BUS_ERRORS] == 0, "no timeouts, resets, MMU faults or bus errors on the 3D core");
 }
 
+/* ---- (kit 29) a real VPU frame (ReelHWAccel's HWVTest -B): imported
+   as a player will (uncached, no CPU reads or writes), presented
+   through RISC3D's YUV present 1:1 and scaled, and checked against
+   HWVTest's packed I420 copy converted by the kit (BT.601 video) ---- */
+
+struct vpu_frame
+{
+  uintptr_t base;			/* (the build machine's pointers are 64-bit) */
+  uint32_t width, height, size, y_off, y_stride, u_off, u_stride, v_off, v_stride;
+  char yuv[264];
+  uint8_t *packed;			/* w x h Y, then U, V (w/2 x h/2) */
+};
+
+static int
+vpu_read (const char *path, struct vpu_frame *v)
+{
+  memset (v, 0, sizeof *v);
+  FILE *fp = fopen (path, "r");
+  if (!fp)
+    return 0;
+  char line[300];
+  while (fgets (line, sizeof line, fp))
+    {
+      char key[32], val[260];
+      if (sscanf (line, "%31s %259s", key, val) != 2)
+	continue;
+      uint32_t n = (uint32_t) strtoul (val[0] == '&' ? val + 1 : val, 0, val[0] == '&' ? 16 : 10);
+      if (!strcmp (key, "width")) v->width = n;
+      else if (!strcmp (key, "height")) v->height = n;
+      else if (!strcmp (key, "base")) v->base = n;
+      else if (!strcmp (key, "size")) v->size = n;
+      else if (!strcmp (key, "y_offset")) v->y_off = n;
+      else if (!strcmp (key, "y_stride")) v->y_stride = n;
+      else if (!strcmp (key, "u_offset")) v->u_off = n;
+      else if (!strcmp (key, "u_stride")) v->u_stride = n;
+      else if (!strcmp (key, "v_offset")) v->v_off = n;
+      else if (!strcmp (key, "v_stride")) v->v_stride = n;
+      else if (!strcmp (key, "yuv")) snprintf (v->yuv, sizeof v->yuv, "%s", val);
+    }
+  fclose (fp);
+  return v->width && v->height && v->base && v->size;
+}
+
+/* the kit's reference for screen pixel (x, y) of the frame scaled to
+   sw x sh (nearest), from the packed copy */
+static uint32_t
+vpu_ref (const struct vpu_frame *v, uint32_t x, uint32_t y, uint32_t sw, uint32_t sh)
+{
+  uint32_t w = v->width, h = v->height;
+  uint32_t px = sw == w ? x : x * w / sw, py = sh == h ? y : y * h / sh;
+  const uint8_t *Y = v->packed, *U = Y + w * h, *V = U + (w / 2) * (h / 2);
+  return yuv_ref (0, Y[py * w + px], U[(py / 2) * (w / 2) + px / 2], V[(py / 2) * (w / 2) + px / 2]);
+}
+
+/* the screen at (x0, y0) against the reference: pixels more than 3 and
+   more than 8 out (every pixel of the frame, or every 4th row and column
+   when it's big) */
+static void
+vpu_compare (const struct vpu_frame *v, uint32_t x0, uint32_t y0, uint32_t sw, uint32_t sh, uint32_t *n,
+	     uint32_t *over3, uint32_t *over8, int *worst)
+{
+  uint32_t step = sw * sh > 400000 ? 4 : 1;
+  *n = *over3 = *over8 = 0, *worst = 0;
+  for (uint32_t y = 0; y < sh && y0 + y < scr.height; y += step)
+    for (uint32_t x = 0; x < sw && x0 + x < scr.width; x += step)
+      {
+	int e = chan_err (scr_px (x0 + x, y0 + y), scr_colour (vpu_ref (v, x, y, sw, sh)));
+	(*n)++;
+	*over3 += e > 3;
+	*over8 += e > 8;
+	*worst = e > *worst ? e : *worst;
+      }
+}
+
+static void
+vpu_test_frame (struct vpu_frame *v, const char *hold)
+{
+  say ("  %u x %u at &%08X (%u bytes); Y %u / %u, U %u / %u, V %u / %u\n", (unsigned) v->width, (unsigned) v->height,
+       (unsigned) v->base, (unsigned) v->size, (unsigned) v->y_off, (unsigned) v->y_stride, (unsigned) v->u_off,
+       (unsigned) v->u_stride, (unsigned) v->v_off, (unsigned) v->v_stride);
+  /* the import, as a player will: RISC3D_Import (reason 11) flags 7,
+     else GEM_USERPTR with RISC OS's 0x70000 */
+  uint32_t handle = 0, iova = 0, in[6] = { (uint32_t) file, (uint32_t) v->base, v->size, 7, 0, 0 }, o[7];
+  const char *e = sys_r3d (R3D_DRIVER_IMPORT, in, o);
+  int ri;
+  if (!e)
+    ri = (int) o[0], handle = o[1], iova = o[2];
+  else
+    {
+      struct drm_etnaviv_gem_userptr up = { v->base, v->size, ETNA_USERPTR_READ | 0x70000, 0 };
+      ri = io (IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up);
+      handle = up.handle;
+    }
+  say ("  imported (%s, uncached, no CPU reads or writes): answer %d, handle %u, GPU address &%08X\n",
+       e ? "GEM_USERPTR" : "RISC3D_Import", ri, (unsigned) handle, (unsigned) iova);
+  if (!result (!ri && handle, "the VPU's buffer imported"))
+    return;
+  struct drm_riscos_etna_2d a;
+  memset (&a, 0, sizeof a);
+  a.src_format = DRM_FORMAT_YUV420, a.src_width = v->width, a.src_height = v->height;
+  a.y_offset = v->y_off, a.y_stride = v->y_stride, a.u_offset = v->u_off, a.v_offset = v->v_off;
+  a.c_stride = v->u_stride;
+  if (v->u_stride != v->v_stride)
+    say ("  (U and V strides differ: one chroma stride is all the present takes)\n");
+  uint32_t sw = v->width < scr.width ? v->width : scr.width, sh = v->height < scr.height ? v->height : scr.height;
+  uint32_t X0 = v->width + 64 <= scr.width ? 64 : 0, Y0 = v->height + 64 <= scr.height ? 64 : 0;
+  int32_t one[1][6] = { { (int32_t) X0, (int32_t) Y0, (int32_t) sw, (int32_t) sh, 0, 0 } };
+  dirty (X0, Y0, sw, sh);
+  uint32_t f = 0;
+  int r = yuv_present (handle, &a, 0, 0, 0, (const int32_t (*)[6]) one, 1, 0, &f);
+  uint32_t n = 0, o3 = 0, o8 = 0;
+  int worst = 0;
+  if (!r)
+    {
+      r3d_wait (f, 300);
+      if (v->packed)
+	vpu_compare (v, X0, Y0, sw, sh, &n, &o3, &o8, &worst);
+    }
+  say ("  1:1 at (%u, %u): answer %d; %u pixels compared, %u more than 3 out, %u more than 8, worst %d\n",
+       (unsigned) X0, (unsigned) Y0, r, (unsigned) n, (unsigned) o3, (unsigned) o8, worst);
+  if (r == -22)
+    say ("  refused (EINVAL): Reel would need to copy such a frame, or the present to take it\n");
+  else
+    result (!r && n && o8 * 100 <= n, v->packed ? "the frame on the screen as the CPU converts it (99% within 8)"
+	    : "the frame presented (no reference to compare)");
+  if (!r)
+    {
+      /* its time: 10 presents, each waited for */
+      unsigned t0 = now_cs ();
+      int fails = 0;
+      for (int k = 0; k < 10; k++)
+	{
+	  fails += yuv_present (handle, &a, 0, 0, 0, (const int32_t (*)[6]) one, 1, 0, &f) != 0;
+	  r3d_wait (f, 300);
+	}
+      unsigned dt = now_cs () - t0;
+      say ("  10 presents 1:1, each waited for: %u cs (about %u ms each)%s\n", dt, dt, fails ? ", some refused" : "");
+      /* scaled to half (bilinear), where it fits */
+      uint32_t hw = (v->width / 2) & ~1u, hh = (v->height / 2) & ~1u;
+      int32_t half[1][6] = { { (int32_t) X0, (int32_t) Y0, (int32_t) hw, (int32_t) hh, 0, 0 } };
+      r = yuv_present (handle, &a, R3D_PRESENT_BILINEAR, hw, hh, (const int32_t (*)[6]) half, 1, 0, &f);
+      if (!r)
+	{
+	  r3d_wait (f, 300);
+	  if (v->packed)
+	    vpu_compare (v, X0, Y0, hw, hh, &n, &o3, &o8, &worst);
+	}
+      say ("  scaled to %u x %u, bilinear: answer %d; %u pixels compared, %u more than 8 out of the nearest\n"
+	   "  source pixel (a guide: the filter blends), worst %d\n", (unsigned) hw, (unsigned) hh, r, (unsigned) n,
+	   (unsigned) o8, worst);
+      result (!r, "scaled to half, bilinear, presented (the pixels above a guide only)");
+    }
+  close_bo (handle);
+  (void) hold;
+}
+
+static void
+vpu_test (const char *hold)
+{
+  say ("A real VPU frame (kit 29): %s\n", hold);
+  if (driver_version < 28)
+    {
+      result (0, "EtnaRender 0.28 or later");
+      return;
+    }
+  const char *e = sys_screen (&scr.base, &scr.stride, &scr.width, &scr.height, &scr.bpp, &scr.rgb, &scr.is565);
+  if (!result (!e && scr.bpp == 4, "a 32 bpp screen"))
+    return;
+  struct vpu_frame v;
+  int self = !strncmp (hold, "self:", 5);
+  if (self)
+    {
+      /* (the build machine) a frame laid out as the VPU's: w x h from
+	 "self:WxH", the strides the width rounded up to 16 (chroma
+	 half), U after the height rounded up to 16 */
+      memset (&v, 0, sizeof v);
+      unsigned w = 0, h = 0;
+      sscanf (hold + 5, "%ux%u", &w, &h);
+      v.width = w, v.height = h;
+      v.y_stride = (w + 15) & ~15u, v.u_stride = v.v_stride = v.y_stride / 2;
+      uint32_t ph = (h + 15) & ~15u;
+      v.u_off = v.y_stride * ph, v.v_off = v.u_off + v.u_stride * ph / 2;
+      v.size = (v.v_off + v.v_stride * ph / 2 + 4095) & ~4095u;
+      uint8_t *mem = sys_user_memory (v.size), *packed = malloc (w * h * 3 / 2);
+      if (!result (mem && packed, "memory for a frame"))
+	return;
+      v.base = (uintptr_t) mem;
+      for (uint32_t y = 0; y < h; y++)
+	for (uint32_t x = 0; x < w; x++)
+	  mem[y * v.y_stride + x] = packed[y * w + x] = tp_y (x, y);
+      for (uint32_t y = 0; y < h / 2; y++)
+	for (uint32_t x = 0; x < w / 2; x++)
+	  {
+	    mem[v.u_off + y * v.u_stride + x] = packed[w * h + y * (w / 2) + x] = tp_u (x * 2, y * 2);
+	    mem[v.v_off + y * v.v_stride + x] = packed[w * h + (w / 2) * (h / 2) + y * (w / 2) + x] = tp_v (x * 2, y * 2);
+	  }
+      v.packed = packed;
+    }
+  else if (!result (vpu_read (hold, &v), "HWVTest's file read (width, height, base, size)"))
+    return;
+  if (!self && v.yuv[0])
+    {
+      size_t bytes = (size_t) v.width * v.height * 3 / 2;
+      FILE *fp = fopen (v.yuv, "rb");
+      v.packed = fp ? malloc (bytes) : 0;
+      if (v.packed && fread (v.packed, 1, bytes, fp) != bytes)
+	{
+	  free (v.packed);
+	  v.packed = 0;
+	}
+      if (fp)
+	fclose (fp);
+      say ("  the packed copy %s: %s\n", v.yuv, v.packed ? "read" : "couldn't be read (no reference)");
+    }
+  int how = video2d (1);
+  if (!result (how != 0, "the setting video2d on"))
+    return;
+  vpu_test_frame (&v, hold);
+  video2d (0);
+  free (v.packed);
+  if (!self)
+    {
+      /* the frame given back: HWVTest ends when its file goes */
+      say ("  %s deleted (the frame given back to HWVTest): %s\n", hold, remove (hold) ? "couldn't be" : "done");
+    }
+  e = sys_redraw (dirty_x0, dirty_y0, dirty_x1 - dirty_x0, dirty_y1 - dirty_y0);
+  if (e)
+    say ("  (the screen not redrawn: %s)\n", e);
+  result (stats[ST_G2D_TIMEOUTS] == 0 && stats[ST_TIMEOUTS] == 0 && stats[ST_RESETS] == 0
+	  && stats[ST_MMU_FAULTS] == 0 && stats[ST_BUS_ERRORS] == 0, "no timeouts, resets, MMU faults or bus errors");
+}
+
 /* (kit 25) RISC3D 0.18's IN_FENCE, as Strada will use it: another
    file (the web task's) clears a cached import of the program's memory
    with the GPU; this file presents the same memory, imported here too,
@@ -2878,6 +3110,7 @@ main (int argc, char **argv)
   int yuv = 0;				/* (kit 22) */
   int pclean = 0;			/* (kit 23) */
   int g2dmode = 0;			/* (kit 26) */
+  const char *vpu_hold = 0;		/* (kit 29) */
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
       hang = 1;
@@ -2901,6 +3134,8 @@ main (int argc, char **argv)
       g2dmode = 1;
     else if (!strcmp (argv[i], "video"))	/* (kit 27) */
       g2dmode = 2;
+    else if (!strcmp (argv[i], "vpu") && i + 1 < argc)	/* (kit 29) */
+      g2dmode = 3, vpu_hold = argv[++i];
     else if (!strcmp (argv[i], "coherence"))
       {
 	coherence = 60;
@@ -2923,7 +3158,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 28)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 29)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
@@ -3018,7 +3253,9 @@ main (int argc, char **argv)
     }
   if (g2dmode)
     {
-      if (g2dmode == 2)
+      if (g2dmode == 3)
+	vpu_test (vpu_hold);
+      else if (g2dmode == 2)
 	video_test ();
       else
 	g2d_test ();

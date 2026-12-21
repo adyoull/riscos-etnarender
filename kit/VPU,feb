@@ -1,0 +1,9 @@
+| VPU: after Video (kit 29). A real VPU frame through RISC3D's YUV
+| present, as ReelHWAccel asked: start HWVTest with -B <file> in a task
+| window of its own first (see the ReadMe), then *Obey this with <file>.
+| Imports the VPU's buffer as a player will, presents it 1:1 and scaled,
+| checks it against HWVTest's packed copy, then deletes <file> (the
+| frame given back). Appends to Results.
+RMEnsure EtnaRender 0.28 Error Run Check first
+WimpSlot -min 12000K -max 12000K
+Run <Obey$Dir>.EtnaCheck vpu %0 -o <Obey$Dir>.Results

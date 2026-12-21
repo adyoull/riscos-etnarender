@@ -1,4 +1,4 @@
-EtnaRender test kit 28 (EtnaRender 0.28, 21 December 2026)
+EtnaRender test kit 29 (EtnaRender 0.28, 21 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -162,6 +162,25 @@ round, a 3D present of 2D work), scales stripes to see bilinear
 smoothing, and presents YUV through RISC3D: whole frames straight onto
 the screen, a scaled frame in three pieces, one partly off the screen,
 one waiting on a fence, then 30 720p frames timed. Run GC320 first.
+
+What VPU tests (kit 29)
+
+A real picture from the i.MX6's video decoder, through the same YUV
+present, as a player will use it (ReelHWAccel's ask). First start
+ReelHWAccel's HWVTest in a task window of its own, holding a frame:
+
+  SCSI::HardDisc4.$.Test.HWVTest.hwvtest0120 -B <file> <clip>.h264 <clip>.crc
+
+It decodes one picture, keeps it in the decoder's buffer and writes
+<file> (where the picture is) and <file>_yuv (a plain copy). Then
+
+  *Obey VPU <file>
+
+imports the decoder's buffer (uncached, with no CPU reads or writes),
+shows the picture on the screen at its own size and at half size
+(bilinear), checks it against the plain copy as the processor converts
+it, times ten presents, and deletes <file>, which gives the frame back
+(HWVTest then ends). Nothing else may be using the video decoder.
 
 What YUV tests (kit 22)
 -----------------------
