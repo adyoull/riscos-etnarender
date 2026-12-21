@@ -30,7 +30,7 @@ module_start:
 	.word	flags - module_start
 
 title:	.asciz	"EtnaRender"
-help:	.asciz	"EtnaRender\t0.26 (21 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
+help:	.asciz	"EtnaRender\t0.28 (21 Dec 2026) i.MX6 GPU driver (Vivante GC), after Linux's etnaviv"
 swi_names:
 	.asciz	"EtnaRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
 	.align	2
@@ -105,6 +105,25 @@ irq_entry:
 	ldmfd	sp!, {r1, lr}
 	msr	spsr_cxsf, r1
 	msr	cpsr_c, r4			@ back to IRQ mode
+	ldmfd	sp!, {r0-r5, r12, pc}
+
+@ (0.27) The 2D core's interrupt (device 42): as irq_entry, calling irq2d_c
+	.global	irq2d_entry
+irq2d_entry:
+	stmfd	sp!, {r0-r5, r12, lr}
+	mrs	r4, cpsr
+	bic	r5, r4, #0x1F
+	orr	r5, r5, #0x13
+	msr	cpsr_c, r5
+	mrs	r1, spsr
+	stmfd	sp!, {r1, lr}
+	mov	r5, sp
+	bic	sp, sp, #7
+	bl	irq2d_c
+	mov	sp, r5
+	ldmfd	sp!, {r1, lr}
+	msr	spsr_cxsf, r1
+	msr	cpsr_c, r4
 	ldmfd	sp!, {r0-r5, r12, pc}
 
 @ (0.07) The counters' ticker (OS_CallEvery): IRQ or SVC mode, interrupts

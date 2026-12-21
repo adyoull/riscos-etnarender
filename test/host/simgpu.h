@@ -103,10 +103,17 @@ struct simgpu
     int tiled_mode;			/* how a TILED destination's stride is taken: 0 a pixel row's
 					   (Mesa's), 1 a tile row's, 2 ignored (linear) */
     uint32_t pc;
+    /* (0.27) */
+    int defer;				/* work started waits for sim_2d_complete () */
+    int pending;			/* started, not yet run */
+    int claimed, no_claim;		/* its interrupt claimed; claims refused */
+    int blits;				/* BIT_BLT rectangles */
+    int bilinear_passes;			/* filter blits with a kernel not the identity */
   } g2d;
 };
 
 extern struct simgpu sim;
+void sim_2d_complete (void);		/* (0.27) deferred 2D work runs, its interrupt delivered if claimed */
 void sim_reset_machine (void);		/* a fresh machine; then sim_dev () */
 void sim_dev (struct etna_dev *gpu);	/* fill in what the platform sets */
 void sim_step (struct etna_dev *gpu, int budget);	/* the front end runs */

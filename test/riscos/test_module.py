@@ -1327,7 +1327,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 26 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 28 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1832,7 +1832,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.26: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.28: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2668,6 +2668,18 @@ def presents():
     o2 = struct.unpack("<35I", dd)
     check(r == 0 and o2[19] in (3, 4), "(0.26) ... on: INFO's state %d (the model's 2D core reads 0)" % o2[19])
     mod.command("EtnaRender", "2d off", 2)
+    # (0.27) the 148-byte form: ASYNC refused at 140 bytes, taken at 148
+    # (the model's core reads 0: refused, ENODEV, but the size is taken)
+    r, dd = ioctl(mod, f, req2d, struct.pack("<II", 1, 128) + b"\0" * 132)
+    check(r == -22, "(0.27) ASYNC in a 140-byte request: EINVAL (%d)" % r)
+    req2d148 = 3 << 30 | 148 << 16 | ord('R') << 8 | 0x20
+    r, dd = ioctl(mod, f, req2d148, b"\0" * 148)
+    check(r == 0, "(0.27) INFO in a 148-byte request: 0 (%d)" % r)
+    # (0.27) reason 13 with the setting off: no YUV formats
+    CAPS = SCRATCH + 0x7E00
+    o, v, _ = m.call(d["entry"], {0: 13, 1: f, 2: CAPS, 3: 64, 12: d["r12"]})
+    check(not v and o[0] == 0 and not m.word(CAPS + 8) & 0x60 and not m.word(CAPS + 12) & 2,
+          "(0.27) caps, the 2D core off: no I420/NV12, no SCALE (&%X &%X)" % (m.word(CAPS + 8), m.word(CAPS + 12)))
     # (0.25) reason 15, RISC3D_CPURead: r1 file, r2 address, r3 length
     n0 = len(m.cache_ranges)
     o, v, _ = m.call(d["entry"], {0: 15, 1: f, 2: SCRATCH + 0x4000, 3: 4096, 12: d["r12"]})
@@ -2689,13 +2701,15 @@ def presents():
     check(not v and o[0] == (1 << 32) - 22, "... not a file: -EINVAL")
     # (0.15) reason 8: settings
     names = []
-    for k in range(4):
+    for k in range(5):
         o, v, _ = m.call(d["entry"], {0: 8, 1: 0, 2: k, 12: d["r12"]})
         check(not v, "reason 8 describe %d" % k)
         if not o[0]:
             break
         names.append((m.cstr(o[0]), m.cstr(o[1]), m.cstr(o[2]), o[3], o[4], o[5], o[6]))
-    check([n[0] for n in names] == ["keep", "ahead", "sleep"], "three settings: %s" % names)
+    check([n[0] for n in names] == ["keep", "ahead", "sleep", "video2d"], "(0.27) four settings: %s" % names)
+    check(names[3][1] == "Use the 2D core for video" and names[3][4] == 1 and names[3][6] == 0,
+          "(0.27) video2d: a tick box, off by default (%s)" % (names[3:],))
     check(names[0][2] == "MB" and names[0][4] == 256 and names[0][5] == 0xFFFFFFFF and names[0][6] == 32,
           "keep: MB, up to the area, not set, 32 by default on 2 GB (%s)" % (names[0],))
     check(names[2][4] == 1 and names[2][6] == 0, "sleep: a tick box, off")

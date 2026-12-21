@@ -325,6 +325,19 @@ RISC3D's GPU-agnostic call (RISC3D 0.16 on):
 - **Offset 60 (`fence`)**, as RISC3D settled it:
   the fence to wait on with `DRM_ETNAVIV_WAIT_FENCE` (0: no GPU part),
   written when `size` is 64. r1 has it anyway.
+- (0.27) **YUV sources** (RISC3D's YUV design): `format` YU12 (I420)
+  or NV12 goes to the 2D core (below), with the block's 72 bytes:
+  `plane1` (64) the U or UV plane's offset, `plane2` (68) V's (0 for
+  NV12), `pitch` the Y stride, `pitch2` the chroma stride; layout raster
+  only. `flags` SCALE (with `scaled_width` and `scaled_height`, the
+  rectangles' src coordinates in the scaled frame), BILINEAR, BT709
+  (64), CPU_WROTE, FENCE and IN_FENCE taken; FULL_RANGE (128): -EINVAL;
+  VSYNC: -EOPNOTSUPP. Off, or Turbo Graphics has the core: -ENODEV (19).
+  One rectangle that is the whole (scaled) frame is converted straight
+  onto the screen; otherwise the frame is converted into EtnaRender's
+  buffer and each rectangle copied from it (a bit blit). The fence is
+  the 2D work's: it waits like any other (RISC3D_Wait,
+  DRM_ETNAVIV_WAIT_FENCE) and may be another job's in-fence.
 - Reasons 10 and 11: see RESERVE and imports below (0.15).
 
 ## The 2D core: 'R' 0x20, DRM_IOCTL_RISCOS_ETNA_2D (0.26)
@@ -353,7 +366,33 @@ and after (2) the acknowledge. Flags 16, 32 and 64 are the kit's
 (DE_PE_CONTROL's YUVRGB, MINOR_TILED, DE_PE_CONTROL not written).
 
 Stats words 114 2D work run, 115 timeouts, 116 refusals, 117 its
-interrupt seen.
+interrupt seen; (0.27) 118 YUV presents, 119 of them straight onto the
+screen, 120 through the buffer.
+
+**0.27: queued, with fences.** The 2D core has its own queue (8 deep)
+and its own interrupt (device 42, claimed when the core is first used;
+looked at by the service routine if the claim fails). Its work takes
+numbers from the same sequence as the 3D core's jobs, so a fence means
+the same whichever core it is: either core's work can wait for the
+other's, and every wait (DRM_ETNAVIV_WAIT_FENCE, RISC3D_Wait, the
+FENCES page's done word) takes both. The request has a 148-byte form:
+
+| offset | |
+|---|---|
+| 140 | `in_fence`: with flag IN_FENCE (256), a fence of this GPU's the work waits for (not yet issued: -EINVAL; lost in a reset: -EIO) |
+| 144 | `fence`: out, with flag ASYNC (128): the work's fence; the request returns at once |
+
+Flag BILINEAR (512) scales with a bilinear kernel (else nearest). The
+140-byte form is 0.26's and still works (synchronous); ASYNC or
+IN_FENCE in it: -EINVAL. Without ASYNC the request waits, and out[10]
+is the number of interrupts taken for the work (~0: the interrupt not
+claimed). The setting `video2d` (reason 8) turns the core on and off as
+`*EtnaRender 2d` does.
+
+RISC3D reason 13's caps (0.27): with the setting on and the core free,
+`formats` bits 5 (I420) and 6 (NV12) and `present_flags` SCALE,
+BILINEAR and BT709; with Turbo Graphics holding it, `features` bit 10
+(2D_GONE).
 
 ## Time
 
@@ -389,6 +428,7 @@ EtnaRender_Debug (&5B045), for the kit only:
 | 0 | r1 = GPU address -> r0 = its page table entry |
 | 1 | -> r0 memory base, r1 command memory's GPU address, r2 page table PA, r3 bad page PA |
 | 3 | (0.05) r1 = file: that file's next job of 8 bytes or more is made to loop for ever (its first two words become a LINK to themselves), so that the hang watch and reset can be tested. r1 = 0 takes it back. A lone STALL doesn't hang a GC2000 |
+| 6 | (0.27) RISC3D's call to the driver, as RISC3D makes it: r1 = the reason, r2-r7 its r1-r6 -> r1-r7 its r0-r6 (not 0 and 1: files through EtnaRender_Open). For the kit's Video test |
 | 4 | (0.07) r1 = how presents are done, for testing on hardware (0: as they should be) -> r1 the old value. 1 the RS writes a BO the screen's size, the CPU copies it to the screen; 2 the screen through the linear window, not the MMU; 4 no dual-pipe split; 8 pipe 1's addresses not loaded; 16 no flush, stall and TS_MEM_CONFIG first; 32 no stall at the end; (0.12) 64 a 4x4 tiled source (0.13: and a split one) through the staging buffer, as 0.06-0.11; (0.13) 128 the ragged edges copied before the request returns, as 0.06-0.12 |
 
 ## Waits that let other programs run: OS_UpCall 6 (0.15)
@@ -442,7 +482,8 @@ RISC3D 0.14's shape, V3DRender's keys:
   both shared &81D38E.
 - `keep`, "Memory kept for programs", MB, 0 to the area; `ahead`,
   "Memory claimed ahead", MB, 0 to half the area; `sleep`, "Let other
-  threads run during GPU waits", 0 or 1. Defaults by RAM (more than
+  threads run during GPU waits", 0 or 1; (0.27) `video2d`, "Use the 2D
+  core for video", 0 or 1, off by default (RISC3D's YUV design). Defaults by RAM (more than
   1.5 GB: 32 and 32; else 16 and 8; sleep off).
 - `*EtnaRender sleep on|off` and `*EtnaRender memory [<keep MB> [<ahead
   MB>]]` set the same values.
@@ -468,8 +509,11 @@ RISC3D 0.14's shape, V3DRender's keys:
 ## Imports: GEM_USERPTR and RISC3D_Import (0.15)
 
 - **DRM_ETNAVIV_GEM_USERPTR** (Linux's): `user_ptr` and `user_size`
-  page-aligned, `flags` READ and/or WRITE (at least one); -EINVAL as
-  Linux; -EFAULT if a page has no physical page (or is beyond 4 GB).
+  page-aligned, `flags` READ and/or WRITE (at least one); (0.27) also
+  RISC OS's bits 0x10000 (the CPU doesn't cache it), 0x20000 (never
+  writes it) and 0x40000 (never reads it), RISC3D_Import's flags 1, 2
+  and 4 (older EtnaRenders refuse them: try with, then without);
+  -EINVAL as Linux; -EFAULT if a page has no physical page (or is beyond 4 GB).
   -> `handle`. GEM_INFO's offset is the program's own address.
 - **RISC3D_Import** (driver reason 11): r1 file, r2 address, r3 size
   (both page-aligned), r4 flags (1 the CPU doesn't cache it, 2 the CPU

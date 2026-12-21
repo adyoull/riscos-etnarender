@@ -998,6 +998,8 @@ irq_work (struct etna_dev *gpu, int polled)
     etna_sleep_wake (gpu, -1);
   /* the next job waiting goes on the GPU (Linux: the scheduler's work) */
   etna_pump (gpu);
+  /* (0.27) 2D work held for a 3D job's fence may go now */
+  etna_2d_kick (gpu);
   return 1;
 }
 

@@ -2,7 +2,7 @@
 | picture in the program's own memory, imported as a video decoder's
 | buffer would be, turned into YUY2 by the GPU, every pixel checked.
 | Appends to Results.
-RMEnsure EtnaRender 0.26 Error Run Check first
+RMEnsure EtnaRender 0.28 Error Run Check first
 WimpSlot -min 12000K -max 12000K
 Run <Obey$Dir>.EtnaCheck yuv -o <Obey$Dir>.Results
 EtnaRender { >> <Obey$Dir>.Results }

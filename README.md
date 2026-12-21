@@ -6,7 +6,7 @@ in the DualLite and Solo), written after Linux's etnaviv driver. It is a
 GPU driver for [RISC3D](https://github.com/adyoull/riscos-risc3d), as
 V3DRender is for the Raspberry Pi 4.
 
-**Status: 0.26, 21 December 2026. Runs on real hardware.** Tested on
+**Status: 0.28, 21 December 2026. Runs on real hardware.** Tested on
 an R-Comp ARMX6 (i.MX6 Quad, GC2000 rev 5108, RISC OS 5.31) with
 riscos-mesa's etnaviv (Mesa 26.1.6) through RISC3D: OpenGL 2.1, OpenGL
 ES 2.0 and 1.1 programs draw on the GPU (ClassiCube, YSFlight,
@@ -63,6 +63,10 @@ Since the first runs:
   to RGB (and scaled) by the filter blit, into a buffer or onto the
   screen, through EtnaRender's own 'R' 0x20; off unless `*EtnaRender 2d
   on`, never while Turbo Graphics has the core.
+- 0.27/0.28: the 2D core queued with its own interrupt and the GPU's one
+  fence sequence; RISC3D's YUV present (I420, NV12; scaled, bilinear,
+  BT.709) straight to the screen; the setting "Use the 2D core for
+  video".
 
 The SWI chunk (&5B040) and error block (&824000) are EtnaRender's own,
 allocated by RISC OS Allocations on 17 December 2026 (0.20 moved to

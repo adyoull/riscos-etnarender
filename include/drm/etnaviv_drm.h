@@ -229,6 +229,12 @@ struct drm_etnaviv_wait_fence {
 
 #define ETNA_USERPTR_READ	0x01
 #define ETNA_USERPTR_WRITE	0x02
+/* (EtnaRender 0.27, RISC OS only: bits Linux doesn't use) RISC3D_Import's
+   meanings, for riscos-mesa's import of a decoder's picture. Older
+   EtnaRenders refuse them (EINVAL): try with, then without */
+#define ETNA_USERPTR_RISCOS_UNCACHED		0x10000
+#define ETNA_USERPTR_RISCOS_NO_CPU_WRITES	0x20000
+#define ETNA_USERPTR_RISCOS_NO_CPU_READS	0x40000
 struct drm_etnaviv_gem_userptr {
 	__u64 user_ptr;	/* in, page aligned user pointer */
 	__u64 user_size;	/* in, page aligned user size */

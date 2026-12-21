@@ -282,6 +282,10 @@ struct etna_stats
   uint32_t g2d_timeouts;		/* ... that didn't finish in a second (the core reset) */
   uint32_t g2d_refused;			/* requests refused: off, Turbo Graphics, no clock... */
   uint32_t g2d_irq_seen;		/* its interrupt (42) seen asserted after its work */
+  /* 0.27 */
+  uint32_t g2d_presents;		/* YUV presents (RISC3D reason 9) */
+  uint32_t g2d_presents_whole;		/* ... the whole frame straight onto the screen */
+  uint32_t g2d_presents_pieces;		/* ... through the frame buffer, piece by piece */
 };
 
 /* (0.13) A present's ragged edges, copied by the CPU once its job has
@@ -421,15 +425,34 @@ struct etna_dev
   /* (0.26) the 2D core (etna_2d.c) */
   struct etna2d
   {
-    int enabled;			/* *EtnaRender 2d on (off by default) */
+    int enabled;			/* *EtnaRender 2d on, or RISC3D's setting (off by default) */
     int state;				/* DRM_RISCOS_2D_OUT_STATE's values; -1 not looked at yet */
     uint32_t model, revision, date, time, features, minor[4];
     uint32_t clock;			/* 1 found on, 2 turned on by EtnaRender */
-    struct etnaviv_cmdbuf cmd;		/* its work's stream, in the command memory */
-    int temp_bo;			/* a scaled blit's middle step (0: none yet) */
+    int temp_bo;			/* a scaled blit's (or a clipped present's) middle step */
     uint32_t temp_bytes;
     uint32_t last_us, last_ack, last_irq, last_idle;
+    /* (0.27) its queue: work numbered from the GPU-wide fence sequence,
+       run in order, one at a time */
+    struct g2d_job
+    {
+      uint8_t state;			/* 0 free, 1 waiting, 2 running, 3 done (to retire) */
+      uint8_t lost;			/* ended by a reset, not run */
+      uint32_t seq, in_fence;
+      struct etnaviv_cmdbuf cmd;	/* its stream */
+      uint32_t words;
+      int bo[4];			/* held until it ends */
+      uint32_t t0, cs0, irqs0;
+      uint32_t us, ack, irqs;		/* how it went */
+    } jobs[8];
+    uint32_t head, count;		/* the oldest, how many */
+    int running;			/* its index, or -1 */
+    uint32_t done_seq[64], done_next;	/* the last 2D numbers ended (for etna_fence_done) */
+    uint32_t irqs;			/* its interrupts taken */
+    int irq_claimed;
+    int hw_up;				/* (0.27) brought up and reset once: its registers safe to touch */
   } g2d;
+  uint32_t last_3d_seq;			/* (0.27) the 3D core's last job's number */
 
   /* (0.06) presents (the screen comes from plat_present_screen) */
   uint32_t screen_mapped_pa;		/* the pages mapped at ETNA_SCREEN_IOVA (0: none) */
@@ -663,8 +686,23 @@ int etna_cpu_read (struct etna_dev *gpu, const void *p, uint32_t bytes);
 
 /* etna_2d.c (0.26): the 2D core, for work EtnaRender writes itself */
 struct drm_riscos_etna_2d;
-int etna_2d_ioctl (struct etna_dev *gpu, int f, struct drm_riscos_etna_2d *a);
+int etna_2d_ioctl (struct etna_dev *gpu, int f, struct drm_riscos_etna_2d *a, uint32_t size);
 void etna_2d_fini (struct etna_dev *gpu);	/* the core left idle, its clock as found */
+/* (0.27) its interrupt (interrupts off); the service routine's look
+   (retires ended work, ends work that hung); a 3D job's end (work held
+   for its in-fence may go); a fence's state: 1 a 2D number ended, 0 a
+   2D number not ended, -1 not a 2D number it knows */
+void etna_2d_irq (struct etna_dev *gpu);
+void etna_2d_service (struct etna_dev *gpu);
+void etna_2d_kick (struct etna_dev *gpu);	/* interrupts off */
+int etna_2d_fence_state (struct etna_dev *gpu, uint32_t seq);
+uint32_t etna_2d_oldest_pending (struct etna_dev *gpu);	/* 0: none */
+/* (0.27) RISC3D's YUV present (reason 9, a YU12 or NV12 source): the
+   GC320 converts and scales onto the screen, async; *fence its number */
+struct r3d_present;
+int etna_2d_present_r3d (struct etna_dev *gpu, int f, const struct r3d_present *b, uint32_t size,
+			 uint32_t *fence);
+int etna_2d_available (struct etna_dev *gpu);	/* the 2D core can be used now: 1 */
 /* etna_present.c: the screen as a 2D destination (its GPU address, mapped) */
 int etna_screen_target (struct etna_dev *gpu, struct etna_screen *scr, uint32_t *iova);
 

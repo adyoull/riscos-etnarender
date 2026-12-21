@@ -1378,7 +1378,7 @@ test_present (void)
     screen (320, 240, 1280, 4, 1, 0, 0);
     r[0] = (struct drm_riscos_present_rect) { 16, 4, (int32_t) sw, (int32_t) sh, 0, 0 };
     struct r3d_present b = { 64, th, DRM_FORMAT_XBGR8888, R3D_LAYOUT_VIV_SPLIT_SUPERTILED, ts, sw, sh, 0, 0, 0,
-			     1, (uint32_t) (uintptr_t) r, 0, 0, ts * ph / 2, 0 };
+			     1, (uint32_t) (uintptr_t) r, 0, 0, ts * ph / 2, 0, 0, 0 };
     uint32_t fence;
     if (sizeof (void *) == 4)
       {
@@ -1422,7 +1422,7 @@ test_present (void)
       /* tiled heights padded to 4 rows, as Mesa: 130 rows take 132, which
 	 is all this BO has */
       uint32_t th2 = new_bo (f, 4096 * 132, 0);
-      struct r3d_present b2 = { 64, th2, DRM_FORMAT_XBGR8888, R3D_LAYOUT_VIV_TILED, 4096, 128, 130, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+      struct r3d_present b2 = { 64, th2, DRM_FORMAT_XBGR8888, R3D_LAYOUT_VIV_TILED, 4096, 128, 130, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
       CHECK (etna_present_r3d (gpu, f, &b2, &fence) == 0);
       b2.height = 133;
       CHECK (etna_present_r3d (gpu, f, &b2, &fence) == -ETNA_EINVAL);
@@ -2227,6 +2227,31 @@ test_import (void)
   int bo = etna_lookup_bo (gpu, f, up.handle);
   CHECK (gpu->bos[bo].imported && gpu->bos[bo].cached);
   CHECK (sim.pt[gpu->bos[bo].first] == SIM_USER_PA + 8 * ETNA_PAGE);
+  /* (0.27) RISC3D_Import's meanings in Linux's unused bits: alone
+     refused (READ or WRITE wanted), an unknown bit refused, and with
+     READ an import that skips the cache work */
+  {
+    struct drm_etnaviv_gem_userptr u2 = { (uintptr_t) mem + 4 * ETNA_PAGE, 4 * ETNA_PAGE,
+					   ETNA_USERPTR_RISCOS_NO_CPU_WRITES, 0 };
+    CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, u2), &u2) == -ETNA_EINVAL);
+    u2.flags = ETNA_USERPTR_READ | 0x80000;
+    CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, u2), &u2) == -ETNA_EINVAL);
+    u2.flags = ETNA_USERPTR_READ | ETNA_USERPTR_RISCOS_NO_CPU_WRITES | ETNA_USERPTR_RISCOS_NO_CPU_READS;
+    int ops2 = sim.cache_ops;
+    CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, u2), &u2) == 0 && u2.handle);
+    int b2 = etna_lookup_bo (gpu, f, u2.handle);
+    /* (cleaned once at the import, for what the CPU wrote before it) */
+    CHECK (b2 && gpu->bos[b2].no_cpu_writes && gpu->bos[b2].no_cpu_reads && sim.cache_ops == ops2 + 1);
+    struct drm_gem_close c2 = { u2.handle, 0 };
+    CHECK (etna_ioctl (gpu, f, DRM_IOCTL_GEM_CLOSE, &c2) == 0);
+    /* UNCACHED (a VPU's buffer): no cache work at all */
+    u2.flags |= ETNA_USERPTR_RISCOS_UNCACHED, u2.handle = 0, ops2 = sim.cache_ops;
+    CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, u2), &u2) == 0 && u2.handle);
+    b2 = etna_lookup_bo (gpu, f, u2.handle);
+    CHECK (b2 && !gpu->bos[b2].cached && sim.cache_ops == ops2);
+    c2.handle = u2.handle;
+    CHECK (etna_ioctl (gpu, f, DRM_IOCTL_GEM_CLOSE, &c2) == 0);
+  }
   struct drm_etnaviv_gem_info gi = { up.handle, 0, 0 };
   CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_INFO, gi), &gi) == 0 && gi.offset == (uintptr_t) mem);
   /* the GPU writes it */
@@ -2291,7 +2316,7 @@ test_import (void)
   etna_fini (gpu);
   free (sim.user_mem);
   sim.user_mem = 0;
-  CHECK (gpu->stats.imports == 3 && sim.errors == 0);
+  CHECK (gpu->stats.imports == 5 && sim.errors == 0);	/* (0.27: two more above) */
 }
 
 /* (0.23) DRM_RISCOS_PRESENT_CLEAN_SRC (Strada's ask, 20 Dec 2026): a

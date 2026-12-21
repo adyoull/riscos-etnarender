@@ -44,6 +44,7 @@
 #include "drm/drm.h"
 #include "drm/etnaviv_drm.h"
 #include "drm/drm_riscos.h"
+#include "risc3d/r3d_present.h"
 #include "etnacheck.h"
 #include "mesa/rs_states.h"
 
@@ -71,7 +72,9 @@ enum { ST_JOBS, ST_IRQS, ST_IRQS_EMPTY, ST_EVENTS, ST_TIMEOUTS, ST_RESETS, ST_RE
        ST_CLEANS = 103 /* 0.23 on */, ST_CLEAN_RANGES, ST_CLEAN_KB, ST_CLEAN_WHOLES,
        ST_WAITS_LOST = 107 /* 0.24 on */, ST_CLEAN_SPANS,
        ST_IN_FENCES = 109 /* 0.25 on */, ST_IN_FENCE_WAITS, ST_CPU_READS,
-       ST_SUB_BOS, ST_SUB_RELOCS_N };
+       ST_SUB_BOS, ST_SUB_RELOCS_N,
+       ST_G2D_JOBS = 114 /* 0.26 on */, ST_G2D_TIMEOUTS, ST_G2D_REFUSED, ST_G2D_IRQ_SEEN,
+       ST_G2D_PRESENTS = 118 /* 0.27 on */, ST_G2D_PRESENTS_WHOLE, ST_G2D_PRESENTS_PIECES };
 
 static FILE *out;
 static int file, passed, failed;
@@ -1921,11 +1924,15 @@ g2d_compare (const char *what, const uint32_t *px, uint32_t stride_px, uint32_t 
 static void
 g2d_run_report (const struct drm_riscos_etna_2d *a, int r)
 {
-  say ("  answer %d; %u us; interrupt register &%08X; line 42 %s; idle &%08X; passes %u\n", r,
-       (unsigned) a->out[DRM_RISCOS_2D_OUT_US], (unsigned) a->out[DRM_RISCOS_2D_OUT_ACK],
-       a->out[DRM_RISCOS_2D_OUT_IRQ] == ~0u ? "(couldn't be read)"
-       : a->out[DRM_RISCOS_2D_OUT_IRQ] == 1 ? "asserted, then clear after the acknowledge"
-       : a->out[DRM_RISCOS_2D_OUT_IRQ] == 0 ? "not asserted" : "asserted after the acknowledge too",
+  /* (kit 27) the interrupts EtnaRender took for the work, or ~0: its
+     interrupt not claimed (the end found by looking) */
+  char irqs[40];
+  if (a->out[DRM_RISCOS_2D_OUT_IRQ] == ~0u)
+    snprintf (irqs, sizeof irqs, "not claimed (polled)");
+  else
+    snprintf (irqs, sizeof irqs, "%u taken", (unsigned) a->out[DRM_RISCOS_2D_OUT_IRQ]);
+  say ("  answer %d; %u us; interrupt register &%08X; interrupt 42 %s; idle &%08X; passes %u\n", r,
+       (unsigned) a->out[DRM_RISCOS_2D_OUT_US], (unsigned) a->out[DRM_RISCOS_2D_OUT_ACK], irqs,
        (unsigned) a->out[DRM_RISCOS_2D_OUT_IDLE], (unsigned) a->out[DRM_RISCOS_2D_OUT_PASSES]);
 }
 
@@ -1989,7 +1996,8 @@ g2d_test (void)
   result (r == 0 && !wrong, "every pixel cleared");
   result (r == 0 && !outside, "nothing below the clear touched");
   result (r == 0 && (a.out[DRM_RISCOS_2D_OUT_ACK] & 2), "its event in the interrupt register");
-  result (r == 0 && a.out[DRM_RISCOS_2D_OUT_IRQ] == 1, "its interrupt line (42) asserted, then cleared");
+  result (r == 0 && a.out[DRM_RISCOS_2D_OUT_IRQ] != ~0u && a.out[DRM_RISCOS_2D_OUT_IRQ] >= 1,
+	  "its interrupt (42) claimed and taken");
 
   /* conversions at the same size: I420 601, 709, the YUVRGB bit, NV12 */
   static const struct { int nv12; uint32_t flags; const char *what; int want; } conv[] = {
@@ -2184,6 +2192,438 @@ g2d_test (void)
   e = sys_redraw (dirty_x0, dirty_y0, dirty_x1 - dirty_x0, dirty_y1 - dirty_y0);
   if (e)
     say ("  (the screen not redrawn: %s)\n", e);
+  result (stats[ST_TIMEOUTS] == 0 && stats[ST_RESETS] == 0 && stats[ST_MMU_FAULTS] == 0
+	  && stats[ST_BUS_ERRORS] == 0, "no timeouts, resets, MMU faults or bus errors on the 3D core");
+}
+
+/* ---- (kit 27) EtnaRender 0.27: the 2D core's queue, fences and
+   interrupt; RISC3D's YUV present ---- */
+
+/* the pixels of an unscaled conversion more than 3 out of BT.601 (the
+   middles of the blocks) */
+static uint32_t
+g2d_compare_quiet (const uint32_t *px, uint32_t w, uint32_t h)
+{
+  uint32_t off = 0;
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++)
+      if (x % 16 >= 2 && x % 16 <= 13 && y % 16 >= 2 && y % 16 <= 13)
+	off += chan_err (px[y * w + x] & 0xffffff, yuv_ref (0, tp_y (x, y), tp_u (x, y), tp_v (x, y))) > 3;
+  return off;
+}
+
+/* stripes one pixel wide (Y 16 / 235, grey): what bilinear scaling
+   turns to greys between, nearest doesn't */
+static uint32_t
+g2d_stripes (uint32_t w, uint32_t h, struct drm_riscos_etna_2d *a, int rows)
+{
+  uint32_t ys = (w + 63) & ~63u, cs = (w / 2 + 63) & ~63u, ybytes = ys * h, cbytes = cs * (h / 2);
+  uint32_t *cpu = 0, handle = new_bo (ybytes + 2 * cbytes, &cpu);
+  if (!handle)
+    return 0;
+  uint8_t *p = (uint8_t *) cpu;
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++)
+      p[y * ys + x] = ((rows ? y : x) & 1) ? 235 : 16;
+  memset (p + ybytes, 128, 2 * cbytes);
+  a->src_handle = handle, a->src_format = DRM_FORMAT_YUV420, a->src_width = w, a->src_height = h;
+  a->y_offset = 0, a->y_stride = ys, a->u_offset = ybytes, a->v_offset = ybytes + cbytes, a->c_stride = cs;
+  return handle;
+}
+
+/* of a stripes picture scaled: the pixels neither near black nor near
+   white (greys between), in hundredths */
+static uint32_t
+greys (const uint32_t *px, uint32_t stride_px, uint32_t w, uint32_t h)
+{
+  uint32_t n = 0, mid = 0;
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 1; x + 1 < w; x++)
+      {
+	uint32_t g = px[y * stride_px + x] >> 8 & 0xff;
+	n++;
+	mid += g > 24 && g < 231;
+      }
+  return n ? mid * 100 / n : 0;
+}
+
+/* the 2D core on, as RISC3D's Configure would turn it on (settings,
+   reason 8): 1 by the setting, 2 by *EtnaRender 2d (the build machine),
+   0 not at all */
+static int
+video2d (int on)
+{
+  uint32_t in[6] = { 1, 0, (uint32_t) on, 0, 0, 0 }, o[7];
+  static const char key[] = "video2d";
+  in[1] = (uint32_t) (uintptr_t) key;
+  const char *e = sys_r3d (8, in, o);
+  if (!e)
+    return 1;
+  e = sys_command (on ? "EtnaRender 2d on" : "EtnaRender 2d off");
+  return e ? 0 : 2;
+}
+
+static void
+caps_look (int want_yuv)
+{
+  struct r3d_gpu_caps c;
+  memset (&c, 0, sizeof c);
+  uint32_t in[6] = { (uint32_t) file, (uint32_t) (uintptr_t) &c, sizeof c, 0, 0, 0 }, o[7];
+  const char *e = sys_r3d (R3D_DRIVER_CAPS, in, o);
+  if (e)
+    {
+      say ("  (RISC3D_GPUCaps: %s)\n", e);
+      return;
+    }
+  say ("  RISC3D_GPUCaps: formats &%X, present flags &%X, features &%X\n", (unsigned) c.formats,
+       (unsigned) c.present_flags, (unsigned) c.features);
+  int yuv = (c.formats & R3D_CAPS_FMT_I420) && (c.present_flags & R3D_PRESENT_SCALE)
+    && (c.present_flags & R3D_PRESENT_BILINEAR) && (c.present_flags & R3D_PRESENT_BT709);
+  if (want_yuv)
+    result (yuv && (c.formats & R3D_CAPS_FMT_NV12) && !(c.features & R3D_CAPS_2D_GONE),
+	    "caps: I420 and NV12 presents, SCALE, BILINEAR and BT709 (the setting on)");
+  else
+    result (!(c.formats & (R3D_CAPS_FMT_I420 | R3D_CAPS_FMT_NV12)) && !(c.present_flags & R3D_PRESENT_SCALE),
+	    "caps: no YUV presents (the setting off)");
+}
+
+/* a YUV present (RISC3D_Present, reason 9) of the test picture */
+static int
+yuv_present (uint32_t handle, const struct drm_riscos_etna_2d *src, uint32_t flags, uint32_t sw, uint32_t sh,
+	     const int32_t (*rects)[6], uint32_t n, uint32_t in_fence, uint32_t *fence)
+{
+  /* (the block and rectangles where a 32-bit address reaches) */
+  struct r3d_present *bp = sys_low ();
+  if (!bp || n > 64)
+    return -12;
+  int32_t (*rc)[6] = (int32_t (*)[6]) (bp + 1);
+  memcpy (rc, rects, n * sizeof *rc);
+  struct r3d_present b;
+  memset (&b, 0, sizeof b);
+  b.size = sizeof b;
+  b.handle = handle;
+  b.format = src->src_format == DRM_FORMAT_NV12 ? R3D_FORMAT_NV12 : R3D_FORMAT_YU12;
+  b.layout = R3D_LAYOUT_LINEAR;
+  b.pitch = src->y_stride, b.pitch2 = src->c_stride;
+  b.plane1 = src->u_offset, b.plane2 = src->v_offset;
+  b.width = src->src_width, b.height = src->src_height;
+  b.flags = flags | R3D_PRESENT_FENCE | (in_fence ? R3D_PRESENT_IN_FENCE : 0);
+  b.in_sync = in_fence;
+  if (sw)
+    b.flags |= R3D_PRESENT_SCALE, b.scaled_width = sw, b.scaled_height = sh;
+  b.rect_count = n, b.rects = (uint32_t) (uintptr_t) rc;
+  *bp = b;
+  uint32_t in[6] = { (uint32_t) file, (uint32_t) (uintptr_t) bp, 0, 0, 0, 0 }, o[7];
+  const char *e = sys_r3d (R3D_DRIVER_PRESENT, in, o);
+  b = *bp;
+  if (e)
+    {
+      say ("  (RISC3D_Present: %s)\n", e);
+      return -38;
+    }
+  *fence = o[1];
+  if ((int) o[0] == 0 && b.fence != o[1])
+    say ("  (the block's fence %u, r1's %u)\n", (unsigned) b.fence, (unsigned) o[1]);
+  return (int) o[0];
+}
+
+static int
+r3d_wait (uint32_t fence, uint32_t cs)
+{
+  uint32_t in[6] = { (uint32_t) file, fence, cs, 0, 0, 0 }, o[7];
+  const char *e = sys_r3d (R3D_DRIVER_WAIT, in, o);
+  return e ? wait_fence (fence, cs) : (int) o[0];
+}
+
+/* the screen's pixels (x0, y0) w x h against the test picture (scaled
+   from TP_W x TP_H to sw x sh, nearest: the middles of its blocks
+   only): those more than 4 out */
+static uint32_t
+screen_vs_picture (uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint32_t fx, uint32_t fy, uint32_t sw,
+		   uint32_t sh, uint32_t *n_out)
+{
+  uint32_t wrong = 0, n = 0;
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++)
+      {
+	uint32_t px = (fx + x) * TP_W / sw, py = (fy + y) * TP_H / sh;
+	if (px % 16 < 3 || px % 16 > 12 || py % 16 < 3 || py % 16 > 12)
+	  continue;
+	n++;
+	uint32_t want = scr_colour (yuv_ref (0, tp_y (px, py), tp_u (px, py), tp_v (px, py)));
+	wrong += chan_err (scr_px (x0 + x, y0 + y), want) > 4;
+      }
+  *n_out = n;
+  return wrong;
+}
+
+static void
+video_test (void)
+{
+  say ("The 2D core for video, kits 27 and 28: EtnaRender 0.28's queue, fences, interrupt and YUV presents\n");
+  if (driver_version < 28)
+    {
+      result (0, "EtnaRender 0.28 or later");
+      return;
+    }
+  caps_look (0);
+  int how = video2d (1);
+  say ("  the 2D core turned on %s\n", how == 1 ? "by the setting video2d (RISC3D's reason 8)"
+       : how == 2 ? "by *EtnaRender 2d on" : "(couldn't be)");
+  if (!result (how != 0, "the setting video2d on"))
+    return;
+  struct drm_riscos_etna_2d a;
+  memset (&a, 0, sizeof a);
+  a.op = DRM_RISCOS_2D_INFO;
+  if (!result (g2d_req (&a) == 0 && a.out[DRM_RISCOS_2D_OUT_STATE] == 1, "the 2D core up"))
+    {
+      video2d (0);
+      return;
+    }
+  caps_look (1);
+
+  /* 0.26's request (140 bytes) still taken */
+  memset (&a, 0, sizeof a);
+  uint32_t sh = g2d_source (0, TP_W, TP_H, &a);
+  uint32_t *cpu = 0, dh = new_bo (TP_W * TP_H * 4, &cpu);
+  if (!result (sh && dh, "buffers"))
+    return;
+  a.op = DRM_RISCOS_2D_YUV, a.dst_handle = dh, a.dst_stride = TP_W * 4, a.dst_width = TP_W, a.dst_height = TP_H;
+  memset (cpu, 0x5a, TP_W * TP_H * 4);
+  int worst = 0;
+  int r = io (_IOC (_IOC_READ | _IOC_WRITE, DRM_RISCOS_IOCTL_BASE, 0x20, DRM_RISCOS_2D_V1_SIZE), &a);
+  result (r == 0 && g2d_compare ("0.26's 140-byte request", cpu, TP_W, TP_W, TP_H, &worst) == 0,
+	  "0.26's request (140 bytes) still converts");
+
+  /* the queue: 6 conversions at once (F_ASYNC), each its own
+     destination; their fences in order; the last waited for */
+  say ("Six conversions queued at once (F_ASYNC)\n");
+  uint32_t *qc[6], qh[6], qf[6], j0 = stats[ST_G2D_JOBS], i0 = stats[ST_G2D_IRQ_SEEN];
+  int qr = 0, inorder = 1;
+  for (int k = 0; k < 6; k++)
+    {
+      qh[k] = new_bo (TP_W * TP_H * 4, &qc[k]);
+      memset (qc[k], 0x5a, TP_W * TP_H * 4);
+      a.dst_handle = qh[k], a.flags = DRM_RISCOS_2D_F_ASYNC | (k & 1 ? DRM_RISCOS_2D_F_BT709 : 0);
+      a.fence = 0;
+      int rr = g2d_req (&a);
+      qf[k] = a.fence;
+      qr |= rr || !qf[k];
+      if (k && (int32_t) (qf[k] - qf[k - 1]) <= 0)
+	inorder = 0;
+    }
+  uint32_t early = 0;
+  for (int k = 0; k < 6; k++)
+    early += r3d_wait (qf[k], 0) == 0;
+  say ("  fences %u..%u; %u of 6 ended when looked at straight away\n", (unsigned) qf[0], (unsigned) qf[5],
+       (unsigned) early);
+  int wr = r3d_wait (qf[5], 300);
+  result (!qr && inorder, "six queued, each a fence, in order");
+  result (wr == 0, "the last fence waited for (RISC3D_Wait)");
+  uint32_t good = 0;
+  for (int k = 0; k < 6; k++)
+    {
+      int w2 = 0;
+      good += r3d_wait (qf[k], 0) == 0 && g2d_compare (k & 1 ? "BT.709" : "BT.601", qc[k], TP_W, TP_W, TP_H, &w2)
+	== (k & 1);
+    }
+  result (good == 6, "all six right once their fences passed");
+  uint32_t jobs = stats[ST_G2D_JOBS] - j0, irqs = stats[ST_G2D_IRQ_SEEN] - i0;
+  say ("  %u jobs run, %u interrupts taken\n", (unsigned) jobs, (unsigned) irqs);
+  result (jobs >= 6 && irqs >= 6, "an interrupt for each");
+  /* an etnaviv wait (DRM_ETNAVIV_WAIT_FENCE) on a 2D fence too */
+  a.dst_handle = qh[0], a.flags = DRM_RISCOS_2D_F_ASYNC;
+  r = g2d_req (&a);
+  result (r == 0 && a.fence && wait_fence (a.fence, 300) == 0, "a 2D fence waited for as an etnaviv fence");
+
+  /* 3D then 2D: a 3D clear of a buffer, then a conversion into it with
+     the clear's fence as its in-fence. 20 rounds: the conversion must
+     land last */
+  say ("A 3D clear, then a 2D conversion over it with the clear's fence as its in-fence (20 rounds)\n");
+  uint32_t bad_rounds = 0, refused = 0;
+  for (int k = 0; k < 20; k++)
+    {
+      uint32_t f3 = 0;
+      if (clear (qh[1], 0, TP_W, TP_H, 0xff00ff00u, &f3))
+	{
+	  refused++;
+	  continue;
+	}
+      a.dst_handle = qh[1], a.flags = DRM_RISCOS_2D_F_ASYNC | DRM_RISCOS_2D_F_IN_FENCE, a.in_fence = f3;
+      if (g2d_req (&a) || r3d_wait (a.fence, 300))
+	{
+	  refused++;
+	  continue;
+	}
+      bad_rounds += g2d_compare_quiet (qc[1], TP_W, TP_H) != 0;
+    }
+  a.in_fence = 0;
+  result (!refused && !bad_rounds, "every round: the conversion over the clear");
+
+  /* 2D then 3D: a conversion, then 'R' 4's present of its result with
+     the 2D fence as the present's in-fence */
+  uint8_t *sb = 0;
+  const char *e = sys_screen (&scr.base, &scr.stride, &scr.width, &scr.height, &scr.bpp, &scr.rgb, &scr.is565);
+  (void) sb;
+  const uint32_t X0 = 64, Y0 = 64;
+  if (!e && scr.bpp == 4)
+    {
+      say ("A 2D conversion, then a 3D present of it with the 2D fence as the in-fence (10 rounds)\n");
+      dirty (X0, Y0, 400, 240);
+      bad_rounds = refused = 0;
+      for (int k = 0; k < 10; k++)
+	{
+	  memset (qc[2], 0, TP_W * TP_H * 4);
+	  a.dst_handle = qh[2], a.flags = DRM_RISCOS_2D_F_ASYNC;
+	  if (g2d_req (&a))
+	    {
+	      refused++;
+	      continue;
+	    }
+	  struct drm_riscos_present_rect pr = { (int32_t) X0, (int32_t) Y0, TP_W, TP_H, 0, 0 };
+	  struct drm_riscos_present p;
+	  memset (&p, 0, sizeof p);
+	  p.handle = qh[2], p.format = DRM_FORMAT_ARGB8888, p.width = TP_W, p.height = TP_H;
+	  p.uif_height_or_stride = TP_W * 4, p.rect_count = 1, p.rects = (uintptr_t) &pr;
+	  p.flags = DRM_RISCOS_PRESENT_IN_FENCE, p.in_sync = a.fence;
+	  if (io (DRM_IOCTL_RISCOS_PRESENT_FENCE, &p))
+	    {
+	      refused++;
+	      continue;
+	    }
+	  r3d_wait (p.out_sync ? p.out_sync : a.fence, 300);
+	  uint32_t n = 0;
+	  bad_rounds += screen_vs_picture (X0, Y0, TP_W, TP_H, 0, 0, TP_W, TP_H, &n) != 0;
+	}
+      result (!refused && !bad_rounds, "every round: the 3D present waited for the 2D conversion");
+    }
+
+  /* bilinear: stripes scaled 2x across, and 2x down */
+  struct drm_riscos_etna_2d s;
+  for (int rows = 0; rows < 2; rows++)
+    {
+      memset (&s, 0, sizeof s);
+      uint32_t st = g2d_stripes (64, 32, &s, rows);
+      uint32_t *bc = 0, bh = new_bo (128 * 64 * 4, &bc);
+      uint32_t dw = rows ? 64 : 128, dhh = rows ? 64 : 32, g[2];
+      for (int bl = 0; bl < 2; bl++)
+	{
+	  s.op = DRM_RISCOS_2D_YUV, s.dst_handle = bh, s.dst_stride = dw * 4, s.dst_width = dw, s.dst_height = dhh;
+	  s.flags = bl ? DRM_RISCOS_2D_F_BILINEAR : 0;
+	  r = g2d_req (&s);
+	  g[bl] = r ? 999 : greys (bc, dw, dw, dhh);
+	}
+      say ("Stripes one pixel %s, scaled 2x %s: greys between %u%% nearest, %u%% bilinear\n", rows ? "high" : "wide",
+	   rows ? "down" : "across", (unsigned) g[0], (unsigned) g[1]);
+      result (g[0] < 10 && g[1] >= 30 && g[1] != 999, rows ? "bilinear down (two passes) smooths" : "bilinear across smooths");
+      close_bo (bh);
+      close_bo (st);
+    }
+
+  /* RISC3D's YUV presents */
+  if (!e && scr.bpp == 4)
+    {
+      say ("RISC3D YUV presents (reason 9)\n");
+      uint32_t f = 0, n = 0, w;
+      int32_t one[1][6] = { { (int32_t) X0, (int32_t) Y0, TP_W, TP_H, 0, 0 } };
+      uint32_t whole0 = stats[ST_G2D_PRESENTS_WHOLE], pieces0 = stats[ST_G2D_PRESENTS_PIECES];
+      r = yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) one, 1, 0, &f);
+      w = r ? 1 : (r3d_wait (f, 300), screen_vs_picture (X0, Y0, TP_W, TP_H, 0, 0, TP_W, TP_H, &n));
+      say ("  I420, the whole frame: answer %d, fence %u, %u of %u pixels more than 4 out\n", r, (unsigned) f,
+	   (unsigned) w, (unsigned) n);
+      result (!r && f && !w && n, "I420 whole frame on the screen");
+      result (stats[ST_G2D_PRESENTS_WHOLE] - whole0 == 1, "... straight onto it (one pass)");
+      struct drm_riscos_etna_2d nv;
+      memset (&nv, 0, sizeof nv);
+      uint32_t nh = g2d_source (1, TP_W, TP_H, &nv);
+      r = yuv_present (nh, &nv, 0, 0, 0, (const int32_t (*)[6]) one, 1, 0, &f);
+      w = r ? 1 : (r3d_wait (f, 300), screen_vs_picture (X0, Y0, TP_W, TP_H, 0, 0, TP_W, TP_H, &n));
+      result (!r && !w, "NV12 whole frame on the screen");
+      close_bo (nh);
+      /* scaled 1.5x (bilinear): the whole frame at (X0, Y0), straight
+	 on; then three pieces of it (a window partly covered) below,
+	 through the frame buffer: each piece's pixels the whole's */
+      const uint32_t SW = 384, SH = 96, Y1 = Y0 + SH + 16;
+      int32_t whole[1][6] = { { (int32_t) X0, (int32_t) Y0, (int32_t) SW, (int32_t) SH, 0, 0 } };
+      int32_t three[3][6] = {
+	{ (int32_t) X0, (int32_t) Y1, 384, 40, 0, 0 },
+	{ (int32_t) X0, (int32_t) Y1 + 40, 100, 56, 0, 40 },
+	{ (int32_t) X0 + 200, (int32_t) Y1 + 60, 184, 36, 200, 60 },
+      };
+      dirty (X0, Y0, SW, SH * 2 + 16);
+      r = yuv_present (sh, &a, R3D_PRESENT_BILINEAR, SW, SH, (const int32_t (*)[6]) whole, 1, 0, &f);
+      uint32_t wr3 = 0, n3 = 0, wrs = 0, ns = 0;
+      if (!r)
+	{
+	  r3d_wait (f, 300);
+	  wrs = screen_vs_picture (X0, Y0, SW, SH, 0, 0, SW, SH, &ns);
+	  r = yuv_present (sh, &a, R3D_PRESENT_BILINEAR, SW, SH, (const int32_t (*)[6]) three, 3, 0, &f);
+	}
+      if (!r)
+	{
+	  r3d_wait (f, 300);
+	  for (int k = 0; k < 3; k++)
+	    for (int32_t y = 0; y < three[k][3]; y++)
+	      for (int32_t x = 0; x < three[k][2]; x++)
+		{
+		  uint32_t got = scr_px ((uint32_t) (three[k][0] + x), (uint32_t) (three[k][1] + y));
+		  uint32_t want = scr_px (X0 + (uint32_t) (three[k][4] + x), Y0 + (uint32_t) (three[k][5] + y));
+		  n3++;
+		  wr3 += chan_err (got, want) > 1;
+		}
+	}
+      say ("  scaled to %u x %u (bilinear): the whole, %u of %u block middles more than 4 from the picture\n"
+	   "  (the filter's own blend: a guide); three pieces below: answer %d, %u of %u pixels not the whole's\n",
+	   (unsigned) SW, (unsigned) SH, (unsigned) wrs, (unsigned) ns, r, (unsigned) wr3, (unsigned) n3);
+      result (!r && n3 && !wr3, "scaled, three pieces: each the whole frame's pixels");
+      result (stats[ST_G2D_PRESENTS_PIECES] - pieces0 == 1, "... through the frame buffer");
+      /* partly off the screen's left: clipped */
+      int32_t off[1][6] = { { -40, (int32_t) Y0, TP_W, TP_H, 0, 0 } };
+      r = yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) off, 1, 0, &f);
+      w = r ? 1 : (r3d_wait (f, 300), screen_vs_picture (0, Y0, TP_W - 40, TP_H, 40, 0, TP_W, TP_H, &n));
+      result (!r && !w, "partly off the screen: the rest drawn");
+      /* an in-fence: a 3D clear of the source's Y plane first? (the
+	 source is the CPU's here: a 2D job's fence instead) */
+      a.dst_handle = qh[3], a.flags = DRM_RISCOS_2D_F_ASYNC;
+      g2d_req (&a);
+      r = yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) one, 1, a.fence, &f);
+      result (!r && f && r3d_wait (f, 300) == 0, "an in-fence taken");
+      r = yuv_present (sh, &a, R3D_PRESENT_FULL_RANGE, 0, 0, (const int32_t (*)[6]) one, 1, 0, &f);
+      result (r == -22, "full range refused (EINVAL)");
+      /* 720p presents: the time for 30, queued without waiting */
+      struct drm_riscos_etna_2d big;
+      memset (&big, 0, sizeof big);
+      uint32_t bh = g2d_source (0, 1280, 720, &big);
+      uint32_t pw = scr.width < 1280 ? scr.width : 1280, ph = scr.height < 720 ? scr.height : 720;
+      int32_t full[1][6] = { { 0, 0, (int32_t) pw, (int32_t) ph, 0, 0 } };
+      dirty (0, 0, pw, ph);
+      unsigned t0 = now_cs ();
+      uint32_t last = 0, fails = 0;
+      for (int k = 0; bh && k < 30; k++)
+	{
+	  fails += yuv_present (bh, &big, 0, 0, 0, (const int32_t (*)[6]) full, 1, 0, &f) != 0;
+	  last = f;
+	}
+      r3d_wait (last, 500);
+      unsigned dt = now_cs () - t0;
+      say ("  30 presents of 1280 x 720 I420 (%u x %u shown), queued: %u cs", (unsigned) pw, (unsigned) ph, dt);
+      if (dt)
+	say (" (%u frames a second)", 3000u / dt);
+      say ("\n");
+      result (bh && !fails, "30 720p presents queued");
+      if (bh)
+	close_bo (bh);
+    }
+  for (int k = 0; k < 6; k++)
+    close_bo (qh[k]);
+  close_bo (dh);
+  close_bo (sh);
+  video2d (0);
+  caps_look (0);
+  e = sys_redraw (dirty_x0, dirty_y0, dirty_x1 - dirty_x0, dirty_y1 - dirty_y0);
+  if (e)
+    say ("  (the screen not redrawn: %s)\n", e);
+  result (stats[ST_G2D_TIMEOUTS] == 0, "no 2D timeouts");
   result (stats[ST_TIMEOUTS] == 0 && stats[ST_RESETS] == 0 && stats[ST_MMU_FAULTS] == 0
 	  && stats[ST_BUS_ERRORS] == 0, "no timeouts, resets, MMU faults or bus errors on the 3D core");
 }
@@ -2459,6 +2899,8 @@ main (int argc, char **argv)
       pclean = 1;
     else if (!strcmp (argv[i], "gc320"))	/* (kit 26) */
       g2dmode = 1;
+    else if (!strcmp (argv[i], "video"))	/* (kit 27) */
+      g2dmode = 2;
     else if (!strcmp (argv[i], "coherence"))
       {
 	coherence = 60;
@@ -2481,7 +2923,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 26)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 28)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
@@ -2576,7 +3018,10 @@ main (int argc, char **argv)
     }
   if (g2dmode)
     {
-      g2d_test ();
+      if (g2dmode == 2)
+	video_test ();
+      else
+	g2d_test ();
       goto done;
     }
   if (yuv)

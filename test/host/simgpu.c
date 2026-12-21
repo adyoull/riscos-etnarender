@@ -628,6 +628,7 @@ void
 sim_poll (struct etna_dev *gpu)
 {
   sim_step (gpu, 4096);
+  sim_2d_complete ();			/* (0.27) */
   if (sim.irqs_on && !sim.irq_dead
       && (sim.regs[VIVS_HI_INTR_ACKNOWLEDGE / 4] & sim.regs[VIVS_HI_INTR_ENBL / 4]))
     {
@@ -1104,28 +1105,51 @@ g2d_vr (uint32_t start)
     bad ("2D: a filter blit source format the model hasn't", fmt);
   if (vertical ? dw != sw : dh != sh)
     bad ("2D: a pass that changes the other direction", vertical ? dw : dh);
+  /* (0.27) the kernel: the identity (nearest), or anything else taken
+     as bilinear (the model's approximation: linear between the two
+     source pixels about the point) */
+  int bilinear = (g2d (VIVS_DE_FILTER_KERNEL (1)) >> 16) != 0;
+  if (bilinear)
+    sim.g2d.bilinear_passes++;
   for (uint32_t y = 0; y < dh; y++)
     for (uint32_t x = 0; x < dw; x++)
       {
-	uint32_t sx = vertical ? x : (x * fx + 0x8000) >> 16, sy = vertical ? (y * fy + 0x8000) >> 16 : y;
-	if (sx >= sw)
-	  sx = sw - 1;
-	if (sy >= sh)
-	  sy = sh - 1;
-	uint32_t argb;
-	if (fmt == DE_FORMAT_A8R8G8B8)
+	uint32_t pos = vertical ? y * fy : x * fx, frac = bilinear ? (pos & 0xffff) >> 8 : 0;
+	uint32_t i0 = bilinear ? pos >> 16 : (pos + 0x8000) >> 16, argb = 0;
+	for (int t = 0; t < (bilinear ? 2 : 1); t++)
 	  {
-	    uint32_t *p = g2d_ptr (ya + sy * ys + sx * 4);
-	    argb = p ? *p : 0;
-	  }
-	else
-	  {
-	    int Y = g2d_byte (ya + sy * ys + sx), U, V;
-	    if (fmt == DE_FORMAT_NV12)
-	      U = g2d_byte (ua + sy / 2 * us + sx / 2 * 2), V = g2d_byte (ua + sy / 2 * us + sx / 2 * 2 + 1);
+	    uint32_t i = i0 + (uint32_t) t, lim = vertical ? sh : sw;
+	    if (i >= lim)
+	      i = lim - 1;
+	    uint32_t sx = vertical ? x : i, sy = vertical ? i : y, c;
+	    if (fmt == DE_FORMAT_A8R8G8B8)
+	      {
+		uint32_t *p = g2d_ptr (ya + sy * ys + sx * 4);
+		c = p ? *p : 0;
+	      }
 	    else
-	      U = g2d_byte (ua + sy / 2 * us + sx / 2), V = g2d_byte (va + sy / 2 * vs + sx / 2);
-	    argb = yuv_rgb (Y, U, V, bt709);
+	      {
+		int Y = g2d_byte (ya + sy * ys + sx), U, V;
+		if (fmt == DE_FORMAT_NV12)
+		  U = g2d_byte (ua + sy / 2 * us + sx / 2 * 2), V = g2d_byte (ua + sy / 2 * us + sx / 2 * 2 + 1);
+		else
+		  U = g2d_byte (ua + sy / 2 * us + sx / 2), V = g2d_byte (va + sy / 2 * vs + sx / 2);
+		c = yuv_rgb (Y, U, V, bt709);
+	      }
+	    if (!bilinear)
+	      argb = c;
+	    else if (!t)
+	      argb = c;
+	    else
+	      {
+		uint32_t m = 0xff000000u;
+		for (int sh8 = 0; sh8 < 24; sh8 += 8)
+		  {
+		    uint32_t a0 = argb >> sh8 & 0xff, a1 = c >> sh8 & 0xff;
+		    m |= ((a0 * (256 - frac) + a1 * frac + 128) >> 8) << sh8;
+		  }
+		argb = m;
+	      }
 	  }
 	g2d_put (g2d_dest_addr (da, ds, dconf, x, y), dconf, argb);
       }
@@ -1135,15 +1159,42 @@ static void
 g2d_clear (uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 {
   g2d_check_memory ();
-  sim.g2d.clears++;
   uint32_t dconf = g2d (VIVS_DE_DEST_CONFIG);
-  if ((dconf & VIVS_DE_DEST_CONFIG_COMMAND__MASK) != VIVS_DE_DEST_CONFIG_COMMAND_CLEAR)
+  uint32_t cmd = dconf & VIVS_DE_DEST_CONFIG_COMMAND__MASK;
+  int blit = cmd == VIVS_DE_DEST_CONFIG_COMMAND_BIT_BLT;
+  if (cmd != VIVS_DE_DEST_CONFIG_COMMAND_CLEAR && !blit)
     bad ("2D: a DRAW_2D the model hasn't", dconf);
+  if (blit)
+    {
+      sim.g2d.blits++;
+      uint32_t sconf = g2d (VIVS_DE_SRC_CONFIG);
+      if (((sconf & VIVS_DE_SRC_CONFIG_SOURCE_FORMAT__MASK) >> VIVS_DE_SRC_CONFIG_SOURCE_FORMAT__SHIFT)
+	  != DE_FORMAT_A8R8G8B8)
+	bad ("2D: a bit blit source format the model hasn't", sconf);
+      if (g2d (VIVS_DE_STRETCH_FACTOR_LOW) || g2d (VIVS_DE_STRETCH_FACTOR_HIGH))
+	bad ("2D: a bit blit with a stretch", 0);
+    }
+  else
+    sim.g2d.clears++;
+  uint32_t ox = g2d (VIVS_DE_SRC_ORIGIN) & 0xffff, oy = g2d (VIVS_DE_SRC_ORIGIN) >> 16;
   uint32_t cx1 = g2d (VIVS_DE_CLIP_BOTTOM_RIGHT) & 0x7fff, cy1 = g2d (VIVS_DE_CLIP_BOTTOM_RIGHT) >> 16 & 0x7fff;
   for (uint32_t y = y0; y < y1 && y < cy1; y++)
     for (uint32_t x = x0; x < x1 && x < cx1; x++)
-      g2d_put (g2d_dest_addr (g2d (VIVS_DE_DEST_ADDRESS), g2d (VIVS_DE_DEST_STRIDE), dconf, x, y), dconf,
-	       g2d (VIVS_DE_CLEAR_PIXEL_VALUE32));
+      {
+	uint32_t v = g2d (VIVS_DE_CLEAR_PIXEL_VALUE32);
+	if (blit)
+	  {
+	    uint32_t *p = g2d_ptr (g2d (VIVS_DE_SRC_ADDRESS) + (oy + y - y0) * g2d (VIVS_DE_SRC_STRIDE)
+				   + (ox + x - x0) * 4);
+	    if (!p)
+	      {
+		bad ("2D: a bit blit read outside the MMU's mappings", ox);
+		return;
+	      }
+	    v = *p;
+	  }
+	g2d_put (g2d_dest_addr (g2d (VIVS_DE_DEST_ADDRESS), g2d (VIVS_DE_DEST_STRIDE), dconf, x, y), dconf, v);
+      }
 }
 
 /* the front end, from the address it was given to the END */
@@ -1152,6 +1203,14 @@ g2d_run (void)
 {
   sim.g2d.runs++;
   uint32_t pc = g2d (VIVS_FE_COMMAND_ADDRESS);
+  if (sim.g2d.defer && !sim.g2d.pending)
+    {
+      sim.g2d.pending = 1;
+      sim.g2d.pc = pc;
+      sim.g2d.runs--;
+      return;
+    }
+  sim.g2d.pending = 0;
   if (sim.g2d.hang)
     {
       sim.g2d.pc = pc;
@@ -1233,7 +1292,7 @@ etna2d_rd (uint32_t reg)
     case VIVS_HI_CHIP_MINOR_FEATURE_1: return 0;
     case VIVS_HI_CHIP_MINOR_FEATURE_2: return 0;
     case VIVS_HI_CHIP_MINOR_FEATURE_3: return 0;
-    case VIVS_HI_IDLE_STATE: return sim.g2d.hang ? 0x7ffffffe : 0x7fffffff;
+    case VIVS_HI_IDLE_STATE: return sim.g2d.hang || sim.g2d.pending ? 0x7ffffffe : 0x7fffffff;
     case VIVS_HI_CLOCK_CONTROL:
       return sim.g2d.regs[reg / 4] | VIVS_HI_CLOCK_CONTROL_IDLE_3D | VIVS_HI_CLOCK_CONTROL_IDLE_2D;
     case VIVS_HI_INTR_ACKNOWLEDGE:
@@ -1262,6 +1321,7 @@ etna2d_wr (uint32_t reg, uint32_t val)
       sim.g2d.resets++;
       sim.g2d.pc = 0;
       sim.g2d.hang = 0;
+      sim.g2d.pending = 0;
     }
   if (reg == VIVS_FE_COMMAND_CONTROL && (val & VIVS_FE_COMMAND_CONTROL_ENABLE))
     g2d_run ();
@@ -1281,6 +1341,30 @@ plat_2d_up (uint32_t *clock)
 void
 plat_2d_down (void)
 {
+}
+
+int
+plat_2d_irq_claim (int on)
+{
+  if (on && !sim.g2d.no_claim)
+    sim.g2d.claimed = 1;
+  else if (!on)
+    sim.g2d.claimed = 0;
+  return sim.g2d.claimed;
+}
+
+void
+sim_2d_complete (void)
+{
+  if (!sim.g2d.pending)
+    return;
+  g2d_run ();
+  if (sim.g2d.claimed && sim.g2d.irq && sim_gpu_dev && sim.irqs_on)
+    {
+      sim.irqs_on = 0;
+      etna_2d_irq (sim_gpu_dev);
+      sim.irqs_on = 1;
+    }
 }
 
 int

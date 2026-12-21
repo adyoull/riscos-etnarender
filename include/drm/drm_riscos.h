@@ -131,7 +131,11 @@ struct drm_riscos_etna_2d
   __u32 dst_width, dst_height;		/* pixels: scales when not the source's */
   __u32 colour;				/* CLEAR: A8R8G8B8 */
   __u32 out[16];			/* back: see DRM_RISCOS_2D_OUT_x */
+  /* (0.27) 148 bytes: the 140 above, then */
+  __u32 in_fence;			/* with F_IN_FENCE: run after this fence (GPU-wide, any file) */
+  __u32 fence;				/* back, with F_ASYNC: the work's fence (GPU-wide) */
 };
+#define DRM_RISCOS_2D_V1_SIZE 140u	/* 0.26's: the work done before the request returns */
 #define DRM_RISCOS_2D_INFO 0u		/* bring the core up if it can be: out[] its description */
 #define DRM_RISCOS_2D_CLEAR 1u		/* dst_width x dst_height of colour at the destination */
 #define DRM_RISCOS_2D_YUV 2u		/* the source converted (and scaled) to A8R8G8B8 */
@@ -142,6 +146,9 @@ struct drm_riscos_etna_2d
 #define DRM_RISCOS_2D_F_YUVRGB 16u	/* (kit) DE_PE_CONTROL's YUVRGB enabled too */
 #define DRM_RISCOS_2D_F_DST_MINOR_TILED 32u	/* (kit) DE_DEST_CONFIG MINOR_TILED too */
 #define DRM_RISCOS_2D_F_NO_PE_CONTROL 64u	/* (kit) DE_PE_CONTROL not written */
+#define DRM_RISCOS_2D_F_ASYNC 128u	/* (0.27, 148 bytes) back at once with a fence */
+#define DRM_RISCOS_2D_F_IN_FENCE 256u	/* (0.27, 148 bytes) after in_fence */
+#define DRM_RISCOS_2D_F_BILINEAR 512u	/* (0.27) scaled with a bilinear kernel (else nearest) */
 /* out[] (every op): */
 #define DRM_RISCOS_2D_OUT_STATE 0	/* 1 up; 0 off (*EtnaRender 2d off); 2 Turbo Graphics has it;
 					   3 no clock or power; 4 not a GC320; 5 didn't reset */
@@ -151,8 +158,8 @@ struct drm_riscos_etna_2d
 #define DRM_RISCOS_2D_OUT_MINOR0 4	/* .. 7: minor features 0-3 */
 #define DRM_RISCOS_2D_OUT_US 8		/* the work's time, microseconds (0: no fine clock) */
 #define DRM_RISCOS_2D_OUT_ACK 9		/* VIVS_HI_INTR_ACKNOWLEDGE read after it */
-#define DRM_RISCOS_2D_OUT_IRQ 10	/* its interrupt (42) asserted before the ack: 1, after: 2 (bits);
-					   ~0: the HAL couldn't say */
+#define DRM_RISCOS_2D_OUT_IRQ 10	/* 0.26: line 42 pending before the ack 1, after 2;
+					   0.27: the core's interrupts taken while it ran (~0: not claimed) */
 #define DRM_RISCOS_2D_OUT_IDLE 11	/* VIVS_HI_IDLE_STATE after */
 #define DRM_RISCOS_2D_OUT_DATE 12
 #define DRM_RISCOS_2D_OUT_TIME 13

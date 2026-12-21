@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 26		/* 0.23 */
+#define VERSION 28		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -119,7 +119,7 @@ static int in_call;
 static int callback_pending;
 static unsigned tick_count;
 /* (0.15) the settings (RISC3D reason 8): -1 not set, the default */
-static int set_keep = -1, set_ahead = -1, set_sleep = -1;
+static int set_keep = -1, set_ahead = -1, set_sleep = -1, set_2d = -1;	/* (0.27) set_2d: the 2D core for video */
 /* (0.18) *EtnaRender upcalls on|off (on: OS_UpCall 6 and OS_SetCallBack
    as since 0.15) and *EtnaRender irqack on|off (on: the interrupt
    acknowledges the GPU even outside the driver's life, and the driver is
@@ -243,6 +243,47 @@ irq_c (void)
     (void) gpu_read (dev, VIVS_HI_INTR_ACKNOWLEDGE);
   if (hal_irqclear)
     call_hal (irq_device, hal_irqclear, hal_sb);
+}
+
+/* (0.27) the 2D core's interrupt (device 42), claimed when the core is
+   first used and let go when EtnaRender stops */
+#define IRQ_2D_DEVICE 42u
+void irq2d_entry (void);
+static int irq2d_claimed;
+static void log_value (const char *what, uint32_t value);
+
+void
+irq2d_c (void)
+{
+  if (dev && inited)
+    etna_2d_irq (dev);
+  if (hal_irqclear)
+    call_hal (IRQ_2D_DEVICE, hal_irqclear, hal_sb);
+}
+
+int
+plat_2d_irq_claim (int on)
+{
+  if (on && !irq2d_claimed && hal_irqclear && !polling)
+    {
+      regs c = {{ IRQ_2D_DEVICE, (unsigned) irq2d_entry, (unsigned) private_word }};
+      if (!swix_regs (OS_ClaimDeviceVector, &c))
+	{
+	  irq2d_claimed = 1;
+	  regs e = {{ IRQ_2D_DEVICE, 0, 0, 0, 0, 0, 0, 0, 0, HAL_IRQEnable }};
+	  swix_regs (OS_Hardware, &e);
+	  log_value ("2D core's interrupt claimed, device", IRQ_2D_DEVICE);
+	}
+    }
+  else if (!on && irq2d_claimed)
+    {
+      regs d = {{ IRQ_2D_DEVICE, 0, 0, 0, 0, 0, 0, 0, 0, HAL_IRQDisable }};
+      swix_regs (OS_Hardware, &d);
+      regs c = {{ IRQ_2D_DEVICE, (unsigned) irq2d_entry, (unsigned) private_word }};
+      swix_regs (OS_ReleaseDeviceVector, &c);
+      irq2d_claimed = 0;
+    }
+  return irq2d_claimed;
 }
 
 /* Is the interrupt arriving? The service routine also looks at the
@@ -608,7 +649,7 @@ area_mb (void)
 static int
 setting_value (int key)
 {
-  int v = key == 0 ? set_keep : key == 1 ? set_ahead : set_sleep;
+  int v = key == 0 ? set_keep : key == 1 ? set_ahead : key == 2 ? set_sleep : set_2d;
   return v >= 0 ? v : setting_default (key);
 }
 
@@ -629,12 +670,13 @@ apply_settings (void)
       plat_irq_restore (st);
     }
   dev->sleep_on = on;
+  dev->g2d.enabled = setting_value (3);	/* (0.27) */
   etna_pool_trim (dev, etna_pool_keep (dev));
 }
 
 /* the settings' names (a function, not a table of pointers: the
    module's data holds no absolute addresses) */
-#define NSETTINGS 3
+#define NSETTINGS 4
 static const char *
 setting_text (int k, int what)
 {
@@ -648,6 +690,8 @@ setting_text (int k, int what)
     case 5: return "MB";
     case 6: return "sleep";
     case 7: return "Let other threads run during GPU waits";
+    case 9: return "video2d";		/* (0.27, RISC3D's YUV design) */
+    case 10: return "Use the 2D core for video";
     default: return "";
     }
 }
@@ -655,7 +699,7 @@ setting_text (int k, int what)
 static uint32_t
 setting_max (int key)
 {
-  return key == 2 ? 1 : key == 1 ? area_mb () / 2 : area_mb ();
+  return key >= 2 ? 1 : key == 1 ? area_mb () / 2 : area_mb ();
 }
 
 static int
@@ -677,7 +721,7 @@ settings_call (regs *r)
 	  r->r[0] = 0;
 	  return 0;
 	}
-      int set = k == 0 ? set_keep : k == 1 ? set_ahead : set_sleep;
+      int set = k == 0 ? set_keep : k == 1 ? set_ahead : k == 2 ? set_sleep : set_2d;
       r->r[0] = (unsigned) setting_text ((int) k, 0);
       r->r[1] = (unsigned) setting_text ((int) k, 1);
       r->r[2] = (unsigned) setting_text ((int) k, 2);
@@ -703,8 +747,10 @@ settings_call (regs *r)
 	set_keep = v;
       else if (k == 1)
 	set_ahead = v;
-      else
+      else if (k == 2)
 	set_sleep = v;
+      else
+	set_2d = v;
       apply_settings ();
       r->r[0] = (unsigned) setting_value (k);
       return 0;
@@ -911,6 +957,20 @@ driver_call_body (regs *r)
 	c.features = 1u << 2 | 1u << 3	/* FENCE + Wait; Import and Release */
 	  | R3D_CAPS_IN_FENCE | R3D_CAPS_CPU_READ;	/* (0.25, RISC3D 0.18) */
 	c.max_rects = ETNA_PRESENT_MAX_RECTS;
+	/* (0.27) YUV presents, when the 2D core can be had now (the
+	   setting on, Turbo Graphics not loaded): SCALE, BILINEAR and
+	   BT709 are for those only. 2D_GONE while Turbo Graphics has it */
+	if (inited && dev->g2d.enabled)
+	  {
+	    if (etna_2d_available (dev))
+	      {
+		c.formats |= R3D_CAPS_FMT_I420
+		  | (dev->g2d.minor[0] & chipMinorFeatures0_2DPE20 ? R3D_CAPS_FMT_NV12 : 0);
+		c.present_flags |= R3D_PRESENT_SCALE | R3D_PRESENT_BILINEAR | R3D_PRESENT_BT709;
+	      }
+	    else if (dev->g2d.state == 2)
+	      c.features |= R3D_CAPS_2D_GONE;
+	  }
 	uint32_t n = (r->r[3] < sizeof c ? r->r[3] : sizeof c) & ~3u;
 	if (n && !r->r[2])
 	  {
@@ -1060,6 +1120,24 @@ mod_swi_body (unsigned number, regs *r)
 	  uint32_t old = dev->present_debug;
 	  dev->present_debug = r->r[1];
 	  r->r[1] = old;
+	  return 0;
+	}
+      if (r->r[0] == 6)
+	{
+	  /* (0.27) for the kit: RISC3D's call to the driver, as RISC3D
+	     makes it. r1 = the reason, r2-r7 its r1-r6 -> r1-r7 its r0-r6 */
+	  regs d;
+	  memset (&d, 0, sizeof d);
+	  d.r[0] = r->r[1];
+	  for (int i = 1; i <= 6; i++)
+	    d.r[i] = r->r[i + 1];
+	  if (d.r[0] == 0 || d.r[0] == 1)
+	    return ERR (err_reason);	/* (files through EtnaRender_Open) */
+	  oserror *e = driver_call_body (&d);
+	  if (e)
+	    return e;
+	  for (int i = 0; i <= 6; i++)
+	    r->r[i + 1] = d.r[i];
 	  return 0;
 	}
       return ERR (err_swi);
@@ -1957,8 +2035,9 @@ mod_command_body (int index, const char *tail, int argc)
 	    t++;
 	  if ((t[0] | 32) != 'o' || ((t[1] | 32) != 'n' && (t[1] | 32) != 'f'))
 	    return ERR (err_syntax);
+	  set_2d = (t[1] | 32) == 'n';	/* (0.27: the setting's value too) */
 	  if (dev)
-	    dev->g2d.enabled = (t[1] | 32) == 'n';
+	    dev->g2d.enabled = set_2d;
 	  return 0;
 	}
       if (word_is (tail, "claimclean"))

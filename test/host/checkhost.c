@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include "simgpu.h"
 #include "etnacheck.h"
 
@@ -26,6 +27,8 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
     }
   sim.freeze_at_stall = !getenv ("SIM_STALLPASSES");	/* (as the real GC2000 does) */
   sim.irq_dead = getenv ("SIM_NOIRQ") != 0;
+  sim.g2d.defer = !getenv ("SIM_2D_NOW");	/* (0.27) the 2D core's work ends later */
+  sim.g2d.no_claim = getenv ("SIM_2D_NOCLAIM") != 0;
   sim.stale_clear = getenv ("SIM_STALE") ? atoi (getenv ("SIM_STALE")) : 0;	/* (kit 18) */
   /* (kit 6) a model screen for "present": 1024 x 768, 32 bpp, RISC OS's
      usual TBGR (SIM_SCREEN16: 16 bpp 5:6:5); 3 MB of the 4 MB, from
@@ -46,7 +49,7 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
   gpu->pool_max = 2048;
   gpu->keep_cap = gpu->area_pages / 4;
   sim.run_on_wait_only = getenv ("SIM_WAITS") != 0;
-  *version = getenv ("SIM_OLDMODULE") ? 4 : 26;	/* (kit 13: P4's split cases and P5c need 0.13 on) */
+  *version = getenv ("SIM_OLDMODULE") ? 4 : 28;	/* (kit 13: P4's split cases and P5c need 0.13 on) */
   *model = gpu->identity.model;
   *revision = gpu->identity.revision;
   *hz = gpu->base_rate_core;
@@ -159,4 +162,46 @@ sys_user_memory (uint32_t bytes)
   if (!sim.user_mem)
     sim.user_mem = aligned_alloc (4096, SIM_USER_BYTES);
   return sim.user_mem;
+}
+
+/* (kit 27) RISC3D's present (9) and wait (12); the rest are the
+   module's */
+const char *
+sys_r3d (unsigned reason, const uint32_t in[6], uint32_t out[7])
+{
+  memset (out, 0, 7 * sizeof *out);
+  if (reason == 9)
+    {
+      uint32_t fence = 0;
+      out[0] = (uint32_t) etna_present_r3d (gpu, (int) in[0] - 1, (struct r3d_present *) (uintptr_t) in[1], &fence);
+      out[1] = fence;
+      return 0;
+    }
+  if (reason == 12)
+    {
+      uint32_t seq = in[1];
+      for (int i = 0; seq && !etna_fence_done (gpu, seq) && i < 1000; i++)
+	{
+	  plat_wait ();
+	  etna_service (gpu);
+	}
+      out[0] = !seq || etna_fence_done (gpu, seq) ? 0 : (uint32_t) -110;
+      if (seq && etna_fence_lost (gpu, seq))
+	out[0] = (uint32_t) -5;
+      return 0;
+    }
+  return "not on the build machine";
+}
+
+void *
+sys_low (void)
+{
+  static void *p;
+  if (!p)
+    {
+      p = mmap (0, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+      if (p == MAP_FAILED)
+	p = 0;
+    }
+  return p;
 }

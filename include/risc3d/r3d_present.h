@@ -38,6 +38,9 @@ struct r3d_present
   uint32_t fence;			/* 60: PROPOSED by EtnaRender to RISC3D (was reserved): the
 					   driver writes the GPU fence to wait on (etnaviv:
 					   DRM_ETNAVIV_WAIT_FENCE), 0 if there was no GPU work */
+  /* (RISC3D's YUV design, 21 Dec 2026; EtnaRender 0.27) size 72 for a YUV source */
+  uint32_t plane1;			/* 64: U (I420) or UV (NV12): its offset from the buffer's start */
+  uint32_t plane2;			/* 68: V (I420); 0 for NV12. pitch is Y's stride, pitch2 the chroma's */
 };
 
 #define R3D_PRESENT_VSYNC 1u
@@ -48,6 +51,16 @@ struct r3d_present
 #define R3D_PRESENT_FENCE 16u		/* a fence at offset 60 for RISC3D_Wait (EtnaRender: always) */
 /* RISC3D 0.18 (2026-12-20-risc3d-in-fence-settled-cpuread-0.18; EtnaRender 0.25) */
 #define R3D_PRESENT_IN_FENCE 32u	/* in_sync is a fence of this GPU (any file): the copy comes after it */
+/* (the YUV design; EtnaRender 0.27, YUV sources only) */
+#define R3D_PRESENT_BT709 64u		/* BT.709 (clear: BT.601) */
+#define R3D_PRESENT_FULL_RANGE 128u	/* 0-255 (clear: 16-235); the GC320 hasn't it: -EINVAL */
+#define R3D_FORMAT_YU12 0x32315559u	/* I420: Y, U, V planes */
+#define R3D_FORMAT_NV12 0x3231564Eu	/* Y, then interleaved U/V */
+#define R3D_CAPS_FMT_I420 (1u << 5)	/* formats: YUV presents */
+#define R3D_CAPS_FMT_NV12 (1u << 6)
+#define R3D_CAPS_CONVERT (1u << 9)	/* features: RISC3D_Convert (not yet) */
+#define R3D_CAPS_2D_GONE (1u << 10)	/* features: another owner (Turbo Graphics) has the 2D core now */
+#define R3D_ENODEV 19			/* the 2D core has gone to its other owner */
 
 #define R3D_DRIVER_WAIT 12		/* r1 = file, r2 = fence, r3 = timeout (cs; 0 polls, -1 for ever) */
 #define R3D_DRIVER_CAPS 13		/* r1 = file (or 0), r2 -> buffer, r3 = size -> r2 = bytes filled */

@@ -38,7 +38,13 @@ fence_after (u32 a, u32 b)
 int
 etna_fence_done (struct etna_dev *gpu, uint32_t seq)
 {
-  return !fence_after (seq, gpu->completed_fence);
+  /* (0.27) a number may be the 2D core's (one sequence for the GPU):
+     its own record first. A number past the 3D core's last job's isn't
+     the 3D core's, so it ended (its record gone from the ring) */
+  int s = etna_2d_fence_state (gpu, seq);
+  if (s >= 0)
+    return s;
+  return !fence_after (seq, gpu->completed_fence) || fence_after (seq, gpu->last_3d_seq);
 }
 
 /* (0.24) RISC3D 0.17: a fence whose job a reset ended (the hung one, or
@@ -220,6 +226,10 @@ etna_service (struct etna_dev *gpu)
   /* (0.13) presents' ragged edges whose jobs were found ended */
   etna_present_edges (gpu);
 
+  /* (0.27) the 2D core: work ended found, work hung ended, ended work
+     retired */
+  etna_2d_service (gpu);
+
   /* (0.07) the performance counters' totals */
   if (gpu->pctr.n)
     etna_pctr_sample (gpu);
@@ -343,7 +353,11 @@ etna_pub_done (struct etna_dev *gpu)
   if (!gpu->pub)
     return;
   __asm__ volatile ("" ::: "memory");
-  *(volatile uint32_t *) (gpu->pub + ETNA_PUB_DONE) = gpu->completed_fence;
+  /* (0.27) never past a 2D number not yet ended */
+  uint32_t done = gpu->completed_fence, pending = etna_2d_oldest_pending (gpu);
+  if (pending && !fence_after (pending, done))
+    done = pending - 1;
+  *(volatile uint32_t *) (gpu->pub + ETNA_PUB_DONE) = done;
 }
 
 void
@@ -743,12 +757,31 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
       gpu->hang_next = 0;
     }
 
+  /* (0.27) implicit sync with the 2D core, as Linux's reservation
+     objects give: a buffer 2D work still uses (writes, or reads one
+     this job may write) is waited for, the 2D core not being in this
+     queue's order. Its work is a few ms; none queued costs a look */
+  if (gpu->g2d.count)
+    for (u32 i = 0; i < job->nbos; i++)
+      {
+	uint32_t q = gpu->bos[job->bos[i]].last_seq;
+	if (q && etna_2d_fence_state (gpu, q) == 0)
+	  {
+	    uint32_t t = plat_time_cs () + 200;
+	    struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
+	    ret = etna_wait_fence (gpu, q, &ts);
+	    if (ret)
+	      goto fail;
+	  }
+      }
+
   if (per_ms)
     tk[6] = plat_ticks ();
 
   /* Linux's etnaviv_sched_push_job and submit_attach_object_fences */
   unsigned s = plat_irq_off ();
   job->seq = ++gpu->next_fence;
+  gpu->last_3d_seq = job->seq;	/* (0.27) */
   for (u32 i = 0; i < job->nbos; i++)
     {
       struct etna_bo *b = &gpu->bos[job->bos[i]];
@@ -865,6 +898,7 @@ etna_submit_kernel (struct etna_dev *gpu, int f, const u32 *stream, u32 words,
 
   unsigned s = plat_irq_off ();
   job->seq = ++gpu->next_fence;
+  gpu->last_3d_seq = job->seq;	/* (0.27) */
   for (u32 i = 0; i < job->nbos; i++)
     {
       struct etna_bo *b = &gpu->bos[job->bos[i]];

@@ -1,5 +1,72 @@
 # Changes
 
+## 0.28 (21 December 2026) - 0.27 with the 3D core waiting for the 2D core's work
+
+0.27 ran on the ARMX6 (kit 27: Check 22/22, GC320 28/28, Video 35/36)
+and is not delivered. Its one failure: a 3D present ('R' 4) with a 2D
+fence as its in-fence showed the frame before the 2D work had written
+it. The present's in-fence was kept by the 3D queue's order, and the 2D
+core isn't in that queue.
+
+- A present whose in-fence is 2D work not yet ended waits for it (a
+  piece of 2D work: a few ms).
+- Implicit sync, as Linux's reservation objects give: a submit naming a
+  buffer that 2D work still uses waits for that work first (nothing
+  queued on the 2D core: one look).
+- Kit 28: as kit 27 (Video needs 0.28).
+
+On the ARMX6 (21 Dec, kit 28): Check 22/22, GC320 28/28, Video 36/36,
+Present 72/72. The GC320's interrupt (42) taken for every piece of work.
+720p I420 converted in 6.4 ms (157 a second), to 540p in 6.2 ms; 30
+720p YUV presents queued through RISC3D's call in 20 cs (150 a second).
+Bilinear 2x leaves 76-77% of a one-pixel stripe pattern as greys between
+(nearest: 0%).
+
+## 0.27 (21 December 2026, ran on the ARMX6, not delivered) - the 2D core queued, with fences; RISC3D's YUV present
+
+The owner's go (21 Dec, "Start 0.27 now"), as RISC3D's agreed YUV
+design and the settled points (2026-12-21-etnarender-yuv-next-settled-
+points) have it.
+
+- `etna_2d.c` rewritten around a queue: up to 8 pieces of 2D work, each
+  with its stream in command memory and its buffers held until it ends.
+  The next goes on the core when the last ends, by the core's own
+  interrupt (device 42, claimed through OS_ClaimDeviceVector when the
+  core first comes up, enabled with HAL_IRQEnable, released when
+  EtnaRender stops) or, if the claim fails, by the service routine's
+  look. A second without an end resets the core and ends the work as
+  lost (as the 3D core's -EIO).
+- **One fence sequence for the GPU**: 2D work takes its number from the
+  3D core's counter. `etna_fence_done` asks the 2D queue first, then
+  the 3D rule (a number past the 3D core's last job is not the 3D
+  core's); the FENCES page's done word never passes 2D work still
+  queued. So DRM_ETNAVIV_WAIT_FENCE, RISC3D_Wait and in-fences take
+  either core's fences. 2D work held for a 3D job's fence goes when the
+  3D interrupt has seen it end.
+- 'R' 0x20 gets a 148-byte form: ASYNC (the fence back at once),
+  IN_FENCE (wait for any GPU fence first) and BILINEAR. The 140-byte
+  form is 0.26's, unchanged, for riscos-mesa's early EGL import.
+- **RISC3D's YUV present** (reason 9 with a YU12 or NV12 format, 72-byte
+  block): converted straight onto the screen when the one rectangle is
+  the whole frame, else into EtnaRender's buffer and copied rectangle
+  by rectangle with bit blits; SCALE, BILINEAR, BT709, IN_FENCE and the
+  fence; FULL_RANGE refused.
+- The bilinear kernel: the filter's two middle taps weighted by the
+  phase (1.14).
+- Setting `video2d`, "Use the 2D core for video" (reason 8, off by
+  default); `*EtnaRender 2d` sets it too. Caps (reason 13): I420 and
+  NV12 formats and SCALE, BILINEAR, BT709 while the core can be had;
+  2D_GONE while Turbo Graphics has it.
+- GEM_USERPTR takes RISC OS bits 0x10000, 0x20000 and 0x40000 for
+  RISC3D_Import's UNCACHED, NO_CPU_WRITES and NO_CPU_READS (riscos-
+  mesa's ask, agreed for this release).
+- EtnaRender_Debug 6: RISC3D's driver call, for the kit.
+- Stats 118-120: YUV presents, straight on, through the buffer.
+- The model: 2D work that ends later (and its interrupt), bit blits,
+  bilinear passes. Kit 27: Video (queue, fences both ways between the
+  cores, the interrupt, bilinear, RISC3D's YUV presents, 720p timed);
+  GC320's interrupt check now counts interrupts taken.
+
 ## 0.26 (21 December 2026) - the 2D core (GC320) for video, first stage
 
 The owner's go (21 Dec) for RISC3D's agreed YUV design

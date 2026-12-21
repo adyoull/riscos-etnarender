@@ -142,3 +142,28 @@ sys_user_memory (uint32_t bytes)
   uint8_t *p = malloc (bytes + 4096);
   return p ? (void *) (((uintptr_t) p + 4095) & ~(uintptr_t) 4095) : 0;
 }
+
+/* (kit 27) */
+const char *
+sys_r3d (unsigned reason, const uint32_t in[6], uint32_t out[7])
+{
+  _kernel_swi_regs r;
+  memset (&r, 0, sizeof r);
+  r.r[0] = 6;
+  r.r[1] = (int) reason;
+  for (int i = 0; i < 6; i++)
+    r.r[i + 2] = (int) in[i];
+  _kernel_oserror *e = _kernel_swi (EtnaRender_Debug | 0x20000, &r, &r);
+  if (e)
+    return e->errmess;
+  for (int i = 0; i < 7; i++)
+    out[i] = (uint32_t) r.r[i + 1];
+  return 0;
+}
+
+void *
+sys_low (void)
+{
+  static uint32_t low[16384];
+  return low;
+}

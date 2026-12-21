@@ -712,6 +712,20 @@ etna_present (struct etna_dev *gpu, int f, const struct etna_present_src *p,
 	  goto out;
 	}
       gpu->stats.present_in_fences++;
+      /* (0.27) the 2D core's work isn't in the 3D core's queue, so its
+	 order doesn't hold: waited for here (one piece of 2D work, a
+	 few ms at most) */
+      if (etna_2d_fence_state (gpu, p->in_fence) == 0)
+	{
+	  uint32_t t = plat_time_cs () + 200;
+	  struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
+	  gpu->stats.present_in_fence_waits++;
+	  ret = etna_wait_fence (gpu, p->in_fence, &ts);
+	  if (!ret && etna_fence_lost (gpu, p->in_fence))
+	    ret = -ETNA_EIO;
+	  if (ret)
+	    goto out;
+	}
     }
 
   ret = check_screen (gpu, &scr);
@@ -1239,6 +1253,14 @@ etna_present_r3d (struct etna_dev *gpu, int f, struct r3d_present *p, uint32_t *
     ret = -ETNA_EINVAL;
   else
     memcpy (&b, p, size < sizeof b ? size : sizeof b);
+  /* (0.27) a YUV source: the 2D core's (RISC3D's YUV design) */
+  if (!ret && (b.format == R3D_FORMAT_YU12 || b.format == R3D_FORMAT_NV12) && b.handle)
+    {
+      ret = etna_2d_present_r3d (gpu, f, &b, size, fence);
+      if (!ret && size >= 64)
+	p->fence = *fence;
+      return ret;
+    }
   struct etna_present_src src = {
     .handle = b.handle, .format = b.format, .width = b.width, .height = b.height, .stride = b.pitch,
   };

@@ -15,11 +15,15 @@
    first touch (ERR004341: touching a power-gated GPU2D deadlocks the
    bus).
 
-   This stage keeps it simple: no ring. Each piece of work is a stream
-   in the command memory ending with an event and END; the front end is
-   started at it, and the request watches the core until it is idle (a
-   second at most, then the core is reset). The work is done when the
-   request returns, so its fence is 0. The core shares the 3D core's
+   (0.27) No ring: each piece of work is a stream of its own in the
+   command memory, ending with an event and END; the front end is
+   started at the oldest waiting one when the core is free (and its
+   in-fence has passed), from the request, the core's interrupt (42), a
+   3D job's end or the service routine. Work is numbered from the
+   GPU-wide fence sequence, so RISC3D_Wait, IN_FENCE and WAIT_FENCE take
+   its numbers; etna_fence_done asks here first. Work that hasn't
+   ended in a second is ended by a reset, and its number is lost (-EIO
+   to Wait and IN_FENCE, as for the 3D core). The core shares the 3D core's
    MMU table (MMU version 1: one table, read by both), so every buffer
    has the same GPU address on both; the 2D core's TLB is flushed at
    the start of each piece of work.
@@ -32,10 +36,13 @@
 
 #include "etna.h"
 #include "linux/state_2d.xml.h"
+#include "risc3d/r3d_present.h"
 
-#define G2D_TIMEOUT_US 1000000u
-#define G2D_CMD_BYTES 4096u
+#define G2D_TIMEOUT_CS 100u
+#define G2D_CMD_BYTES 4096u		/* the most a piece of work's stream takes */
 #define G2D_EVENT 1u			/* the event its work ends with */
+#define G2D_JOBS 8u
+#define G2D_DONE_RING 64u
 
 /* the filter's coefficients: 17 phases of 9 taps, 1.14 fixed point,
    two to a word (etna_viv's FB_DWORD_COUNT) */
@@ -139,16 +146,6 @@ de_common (struct g2d_stream *s)
 
 /* ---- the core ---- */
 
-static uint32_t
-us_since (uint32_t t0)
-{
-  uint32_t per_ms = plat_ticks_per_ms ();
-  if (!per_ms)
-    return 0;
-  uint32_t d = plat_ticks () - t0;
-  return per_ms == 1000 ? d : (uint32_t) (((uint64_t) d * 1000u) / per_ms);
-}
-
 static int
 reset (struct etna_dev *gpu)
 {
@@ -179,7 +176,8 @@ reset (struct etna_dev *gpu)
 
 /* the memory controller as the 3D core's: the same linear window and
    page table (Linux's etnaviv_iommuv1_restore), and Linux's GC320
-   fix-up ("cacheable, no allocate") */
+   fix-up ("cacheable, no allocate"; not for the ARMX6's, whose time
+   is &02062400, as Linux says) */
 static void
 memory_setup (struct etna_dev *gpu)
 {
@@ -214,11 +212,24 @@ up (struct etna_dev *gpu)
   int why = plat_2d_up (&g->clock);
   if (why)
     {
+      /* (0.27) gone (Turbo Graphics, its clock or power): its registers
+	 not touched again, its interrupt let go; queued work ends lost
+	 at the next service */
+      unsigned st = plat_irq_off ();
       g->state = why;
+      g->hw_up = 0;
+      plat_irq_restore (st);
+      if (g->irq_claimed)
+	{
+	  plat_2d_irq_claim (0);
+	  g->irq_claimed = 0;
+	}
       return -ETNA_ENODEV;
     }
   if (g->state == 1)
     return 0;
+  if (g->count)
+    return -ETNA_EBUSY;			/* (work from before still ending) */
   g->model = etna2d_rd (VIVS_HI_CHIP_MODEL);
   g->revision = etna2d_rd (VIVS_HI_CHIP_REV);
   g->date = etna2d_rd (VIVS_HI_CHIP_DATE);
@@ -238,58 +249,302 @@ up (struct etna_dev *gpu)
       g->state = 5;
       return -ETNA_ENODEV;
     }
-  if (!g->cmd.allocated && etnaviv_cmdbuf_init (gpu, &g->cmd, G2D_CMD_BYTES))
-    return -ETNA_ENOMEM;
   memory_setup (gpu);
+  g->running = -1;
+  g->hw_up = 1;
+  if (!g->irq_claimed)
+    g->irq_claimed = plat_2d_irq_claim (1);
   g->state = 1;
   return 0;
 }
 
-/* One piece of work, run to the end. 0, or -ETIMEDOUT (the core then
-   reset and set up again). */
-static int
-run (struct etna_dev *gpu, struct g2d_stream *s)
+int
+etna_2d_available (struct etna_dev *gpu)
+{
+  return up (gpu) == 0;
+}
+
+/* ---- the queue ---- */
+
+static struct g2d_job *
+job_at (struct etna2d *g, uint32_t n)
+{
+  return &g->jobs[(g->head + n) % G2D_JOBS];
+}
+
+static void
+job_ended (struct etna_dev *gpu, struct g2d_job *j, int lost)
 {
   struct etna2d *g = &gpu->g2d;
-  uint32_t iova = etnaviv_cmdbuf_get_va (gpu, &g->cmd);
-  uint32_t end = iova + (s->n - 2) * 4;	/* the END */
-  (void) etna2d_rd (VIVS_HI_INTR_ACKNOWLEDGE);	/* nothing left over */
-  plat_barrier ();
-  gpu->stats.g2d_jobs++;
-  uint32_t t0 = plat_ticks (), cs0 = plat_time_cs ();
-  etna2d_wr (VIVS_FE_COMMAND_ADDRESS, iova);
-  etna2d_wr (VIVS_FE_COMMAND_CONTROL, VIVS_FE_COMMAND_CONTROL_ENABLE
-	     | VIVS_FE_COMMAND_CONTROL_PREFETCH ((s->n + 1) / 2));	/* (64-bit words) */
-  for (;;)
+  j->state = 3;
+  j->lost = (uint8_t) lost;
+  g->done_seq[g->done_next++ % G2D_DONE_RING] = j->seq;
+  if (lost)
+    gpu->lost_seq[gpu->lost_next++ % ETNA_MAX_JOBS] = j->seq;
+}
+
+/* (work accepted goes on while the core is up, the setting turned off
+   or not: state 0 is the setting alone) */
+static int
+runnable (const struct etna2d *g)
+{
+  return g->hw_up && (g->state == 1 || g->state == 0);
+}
+
+/* the oldest waiting piece of work started, if the core is free and its
+   in-fence has passed (interrupts off) */
+void
+etna_2d_kick (struct etna_dev *gpu)
+{
+  struct etna2d *g = &gpu->g2d;
+  if (!runnable (g) || g->running >= 0)
+    return;
+  for (uint32_t n = 0; n < g->count; n++)
     {
-      uint32_t idle = etna2d_rd (VIVS_HI_IDLE_STATE);
-      uint32_t dma = etna2d_rd (VIVS_FE_DMA_ADDRESS);
-      if ((idle & 7) == 7 && dma >= end && dma <= end + 16)
-	break;
-      uint32_t us = us_since (t0);
-      if ((us ? us : (plat_time_cs () - cs0) * 10000u) > G2D_TIMEOUT_US)
+      struct g2d_job *j = job_at (g, n);
+      if (j->state != 1)
+	continue;
+      if (j->in_fence)
 	{
-	  g->last_idle = idle;
-	  gpu->stats.g2d_timeouts++;
-	  plat_log (gpu, "2D core: work didn't finish, idle", idle);
-	  g->state = -1;
-	  if (!reset (gpu))
+	  if (etna_fence_lost (gpu, j->in_fence))
 	    {
-	      memory_setup (gpu);
-	      g->state = 1;
+	      job_ended (gpu, j, 1);	/* (what it was to show was lost) */
+	      continue;
 	    }
-	  return -ETNA_ETIMEDOUT;
+	  if (!etna_fence_done (gpu, j->in_fence))
+	    return;			/* (in order: nothing behind it goes first) */
+	}
+      j->state = 2;
+      g->running = (int) (j - g->jobs);
+      j->t0 = plat_ticks ();
+      j->cs0 = plat_time_cs ();
+      j->irqs0 = g->irqs;
+      (void) etna2d_rd (VIVS_HI_INTR_ACKNOWLEDGE);	/* nothing left over */
+      gpu->stats.g2d_jobs++;
+      etna2d_wr (VIVS_FE_COMMAND_ADDRESS, etnaviv_cmdbuf_get_va (gpu, &j->cmd));
+      etna2d_wr (VIVS_FE_COMMAND_CONTROL, VIVS_FE_COMMAND_CONTROL_ENABLE
+		 | VIVS_FE_COMMAND_CONTROL_PREFETCH ((j->words + 1) / 2));	/* (64-bit words) */
+      return;
+    }
+}
+
+static uint32_t
+us_since (uint32_t t0)
+{
+  uint32_t per_ms = plat_ticks_per_ms ();
+  if (!per_ms)
+    return 0;
+  uint32_t d = plat_ticks () - t0;
+  if (per_ms == 1000)
+    return d;
+  /* (no 64-bit division in the module: microseconds a tick, << 20) */
+  uint32_t mul = (1000u << 20) / per_ms;
+  return (uint32_t) (((uint64_t) d * mul) >> 20);
+}
+
+/* the running work has ended: by its event (ack), or found idle at the
+   END by looking (interrupts off) */
+static void
+running_ended (struct etna_dev *gpu, uint32_t ack)
+{
+  struct etna2d *g = &gpu->g2d;
+  struct g2d_job *j = &g->jobs[g->running];
+  j->us = us_since (j->t0);
+  j->ack = ack;
+  j->irqs = g->irqs - j->irqs0;
+  g->last_us = j->us, g->last_ack = ack, g->last_irq = g->irq_claimed ? j->irqs : ~0u;
+  g->last_idle = etna2d_rd (VIVS_HI_IDLE_STATE);
+  job_ended (gpu, j, 0);
+  g->running = -1;
+  etna_2d_kick (gpu);
+  etna_pub_done (gpu);
+  if (gpu->sleepers)
+    etna_sleep_wake (gpu, -1);
+}
+
+/* the running work at its END and the core idle */
+static int
+at_end (struct etna_dev *gpu)
+{
+  struct etna2d *g = &gpu->g2d;
+  struct g2d_job *j = &g->jobs[g->running];
+  uint32_t end = etnaviv_cmdbuf_get_va (gpu, &j->cmd) + (j->words - 2) * 4;
+  uint32_t dma = etna2d_rd (VIVS_FE_DMA_ADDRESS);
+  return (etna2d_rd (VIVS_HI_IDLE_STATE) & 7) == 7 && dma >= end && dma <= end + 16;
+}
+
+/* its interrupt (interrupts off) */
+void
+etna_2d_irq (struct etna_dev *gpu)
+{
+  struct etna2d *g = &gpu->g2d;
+  /* (the acknowledge read whatever the state, once the core has been
+     up: the setting turned off doesn't stop work already running, and
+     an interrupt left unacknowledged would come back at once) */
+  if (!g->hw_up)
+    return;
+  uint32_t ack = etna2d_rd (VIVS_HI_INTR_ACKNOWLEDGE);
+  g->irqs++;
+  gpu->stats.g2d_irq_seen++;
+  if (g->running >= 0 && (ack & (1u << G2D_EVENT)))
+    running_ended (gpu, ack);
+}
+
+/* The service routine's look: work ended found by looking (an
+   interrupt not claimed or missed), work that hung ended by a reset,
+   ended work retired (its stream and buffers let go: interrupts on). */
+void
+etna_2d_service (struct etna_dev *gpu)
+{
+  struct etna2d *g = &gpu->g2d;
+  if (!g->count)
+    return;
+  unsigned st = plat_irq_off ();
+  if (!runnable (g))
+    {
+      /* the core gone (Turbo Graphics, its clock or power, a failed
+	 reset): what was queued ends lost (-EIO for its waits) */
+      for (uint32_t n = 0; n < g->count; n++)
+	if (job_at (g, n)->state != 3)
+	  job_ended (gpu, job_at (g, n), 1);
+      g->running = -1;
+      etna_pub_done (gpu);
+      if (gpu->sleepers)
+	etna_sleep_wake (gpu, -1);
+    }
+  else if (g->running >= 0)
+    {
+      struct g2d_job *j = &g->jobs[g->running];
+      if (at_end (gpu))
+	running_ended (gpu, etna2d_rd (VIVS_HI_INTR_ACKNOWLEDGE));
+      else if (plat_time_cs () - j->cs0 > G2D_TIMEOUT_CS)
+	{
+	  g->last_idle = etna2d_rd (VIVS_HI_IDLE_STATE);
+	  gpu->stats.g2d_timeouts++;
+	  job_ended (gpu, j, 1);
+	  g->running = -1;
+	  if (!reset (gpu))
+	    memory_setup (gpu);
+	  else
+	    g->state = 5;
+	  etna_2d_kick (gpu);
+	  etna_pub_done (gpu);
+	  if (gpu->sleepers)
+	    etna_sleep_wake (gpu, -1);
 	}
     }
-  g->last_us = us_since (t0);
-  g->last_idle = etna2d_rd (VIVS_HI_IDLE_STATE);
-  int before = plat_2d_irq_asserted ();
-  g->last_ack = etna2d_rd (VIVS_HI_INTR_ACKNOWLEDGE);
-  int after = plat_2d_irq_asserted ();
-  g->last_irq = before < 0 || after < 0 ? ~0u : (uint32_t) (before | (after << 1));
-  if (before > 0)
-    gpu->stats.g2d_irq_seen++;
+  else
+    etna_2d_kick (gpu);			/* (an in-fence passed) */
+  plat_irq_restore (st);
+  /* retire, oldest first */
+  while (g->count && job_at (g, 0)->state == 3)
+    {
+      struct g2d_job *j = job_at (g, 0);
+      etnaviv_cmdbuf_free (gpu, &j->cmd);
+      for (int k = 0; k < 4; k++)
+	if (j->bo[k] > 0)
+	  etna_bo_put (gpu, j->bo[k]);
+      memset (j, 0, sizeof *j);
+      st = plat_irq_off ();
+      g->head = (g->head + 1) % G2D_JOBS;
+      g->count--;
+      plat_irq_restore (st);
+    }
+}
+
+int
+etna_2d_fence_state (struct etna_dev *gpu, uint32_t seq)
+{
+  struct etna2d *g = &gpu->g2d;
+  if (!seq)
+    return -1;
+  for (uint32_t n = 0; n < g->count; n++)
+    {
+      struct g2d_job *j = job_at (g, n);
+      if (j->seq == seq)
+	return j->state == 3;
+    }
+  for (uint32_t i = 0; i < G2D_DONE_RING; i++)
+    if (g->done_seq[i] == seq)
+      return 1;
+  return -1;
+}
+
+uint32_t
+etna_2d_oldest_pending (struct etna_dev *gpu)
+{
+  struct etna2d *g = &gpu->g2d;
+  for (uint32_t n = 0; n < g->count; n++)
+    if (job_at (g, n)->state != 3)
+      return job_at (g, n)->seq;
   return 0;
+}
+
+/* a piece of work queued: its stream copied in, its buffers held.
+   -> *seq. Waits (a second at most) for room when the queue is full. */
+static int
+submit (struct etna_dev *gpu, struct g2d_stream *s, const int *bos, int nbos, uint32_t in_fence,
+	uint32_t *seq)
+{
+  struct etna2d *g = &gpu->g2d;
+  if (s->overflow)
+    return -ETNA_ENOSPC;
+  if (in_fence && (int32_t) (in_fence - gpu->next_fence) > 0)
+    return -ETNA_EINVAL;
+  uint32_t t0 = plat_time_cs ();
+  while (g->count == G2D_JOBS)
+    {
+      etna_2d_service (gpu);
+      if (g->count < G2D_JOBS)
+	break;
+      if (plat_time_cs () - t0 > G2D_TIMEOUT_CS * 2)
+	return -ETNA_ETIMEDOUT;
+      plat_wait ();
+    }
+  struct g2d_job *j = job_at (g, g->count);
+  memset (j, 0, sizeof *j);
+  int r = etnaviv_cmdbuf_init (gpu, &j->cmd, (s->n * 4 + 63) & ~63u);
+  if (r)
+    return r;
+  memcpy (j->cmd.vaddr, s->p, s->n * 4);
+  j->words = s->n;
+  for (int k = 0; k < nbos && k < 4; k++)
+    if (bos[k] > 0)
+      {
+	etna_bo_get (gpu, bos[k]);
+	j->bo[k] = bos[k];
+      }
+  j->in_fence = in_fence;
+  unsigned st = plat_irq_off ();
+  j->seq = ++gpu->next_fence;
+  j->state = 1;
+  g->count++;
+  etna_2d_kick (gpu);
+  plat_irq_restore (st);
+  *seq = j->seq;
+  return 0;
+}
+
+/* the work's own record, while it's still in the queue */
+static struct g2d_job *
+job_of (struct etna2d *g, uint32_t seq)
+{
+  for (uint32_t n = 0; n < g->count; n++)
+    if (job_at (g, n)->seq == seq)
+      return job_at (g, n);
+  return 0;
+}
+
+/* waited for (two seconds at most): 0, -EIO (lost), -ETIMEDOUT */
+static int
+wait_done (struct etna_dev *gpu, uint32_t seq)
+{
+  uint32_t t = plat_time_cs () + G2D_TIMEOUT_CS * 2;
+  struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
+  int r = etna_wait_fence (gpu, seq, &ts);
+  if (!r && etna_fence_lost (gpu, seq))
+    r = -ETNA_EIO;
+  return r;
 }
 
 /* ---- checks ---- */
@@ -307,9 +562,9 @@ bo_span (struct etna_dev *gpu, int f, uint32_t handle, uint64_t off, uint64_t n)
 }
 
 /* the 3D core done with it (a second at most), and the CPU's lines of a
-   cached BO written back and dropped */
+   cached BO the CPU may write written back first */
 static int
-bo_ready (struct etna_dev *gpu, int bo)
+bo_ready (struct etna_dev *gpu, int bo, int clean)
 {
   struct etna_bo *b = &gpu->bos[bo];
   if (b->last_seq && !etna_fence_done (gpu, b->last_seq))
@@ -320,151 +575,30 @@ bo_ready (struct etna_dev *gpu, int bo)
       if (r)
 	return r;
     }
-  if (b->cached || (b->imported && !b->no_cpu_reads))
+  if (clean && (b->cached || (b->imported && !b->no_cpu_writes && !b->no_cpu_reads)))
     plat_cache_clean_inval (gpu, etna_bo_cpu (gpu, bo), b->npages * ETNA_PAGE);
   return 0;
 }
 
-/* ---- the operations ---- */
-
-static void
-describe (struct etna_dev *gpu, struct drm_riscos_etna_2d *a)
-{
-  struct etna2d *g = &gpu->g2d;
-  a->out[DRM_RISCOS_2D_OUT_STATE] = (uint32_t) g->state;
-  a->out[DRM_RISCOS_2D_OUT_MODEL] = g->model;
-  a->out[DRM_RISCOS_2D_OUT_REVISION] = g->revision;
-  a->out[DRM_RISCOS_2D_OUT_FEATURES] = g->features;
-  for (int i = 0; i < 4; i++)
-    a->out[DRM_RISCOS_2D_OUT_MINOR0 + i] = g->minor[i];
-  a->out[DRM_RISCOS_2D_OUT_DATE] = g->date;
-  a->out[DRM_RISCOS_2D_OUT_TIME] = g->time;
-  a->out[DRM_RISCOS_2D_OUT_CLOCK] = g->clock;
-}
-
-static void
-describe_run (struct etna_dev *gpu, struct drm_riscos_etna_2d *a, uint32_t passes)
-{
-  struct etna2d *g = &gpu->g2d;
-  a->out[DRM_RISCOS_2D_OUT_US] = g->last_us;
-  a->out[DRM_RISCOS_2D_OUT_ACK] = g->last_ack;
-  a->out[DRM_RISCOS_2D_OUT_IRQ] = g->last_irq;
-  a->out[DRM_RISCOS_2D_OUT_IDLE] = g->last_idle;
-  a->out[DRM_RISCOS_2D_OUT_PASSES] = passes;
-}
-
-/* the destination: a BO (A8R8G8B8, linear or tiled) or the screen
-   (32 bpp, its own order) -> its GPU address and DE_DEST_CONFIG's
-   format bits */
+/* the middle buffer, at least bytes; a new one when it's too small (the
+   old one held by the work that uses it) */
 static int
-destination (struct etna_dev *gpu, int f, const struct drm_riscos_etna_2d *a,
-	     uint32_t *addr, uint32_t *stride, uint32_t *config, int *bo_out)
+temp_buffer (struct etna_dev *gpu, uint32_t bytes)
 {
-  *bo_out = 0;
-  if (!a->dst_width || !a->dst_height || a->dst_width > 8192 || a->dst_height > 8192)
-    return -ETNA_EINVAL;
-  if (a->flags & DRM_RISCOS_2D_F_DST_SCREEN)
-    {
-      struct etna_screen scr;
-      uint32_t iova;
-      if (a->flags & (DRM_RISCOS_2D_F_DST_TILED | DRM_RISCOS_2D_F_DST_MINOR_TILED))
-	return -ETNA_EINVAL;
-      int r = etna_screen_target (gpu, &scr, &iova);
-      if (r)
-	return r;
-      if (scr.bpp != 4 || a->dst_x < 0 || a->dst_y < 0
-	  || (uint64_t) a->dst_x + a->dst_width > scr.width
-	  || (uint64_t) a->dst_y + a->dst_height > scr.height)
-	return -ETNA_EINVAL;
-      /* (presents still copying finish first) */
-      if (gpu->last_present_seq && !etna_fence_done (gpu, gpu->last_present_seq))
-	{
-	  uint32_t t = plat_time_cs () + 100;
-	  struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
-	  etna_wait_fence (gpu, gpu->last_present_seq, &ts);
-	}
-      *addr = iova + (uint32_t) a->dst_y * scr.stride + (uint32_t) a->dst_x * 4u;
-      *stride = scr.stride;
-      *config = VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_X8R8G8B8)
-	| VIVS_DE_DEST_CONFIG_SWIZZLE (scr.rgb ? DE_SWIZZLE_ABGR : DE_SWIZZLE_ARGB);
-      return 0;
-    }
-  int tiled = !!(a->flags & (DRM_RISCOS_2D_F_DST_TILED | DRM_RISCOS_2D_F_DST_MINOR_TILED));
-  if ((a->dst_offset & 63) || !a->dst_stride || (a->dst_stride & 15) || a->dst_stride < a->dst_width * 4u
-      || (tiled && ((a->dst_width & 3) || (a->dst_height & 3))))
-    return -ETNA_EINVAL;
-  /* (a tiled destination's stride might be taken a pixel row's or a tile
-     row's: this bound holds either way) */
-  int bo = bo_span (gpu, f, a->dst_handle, a->dst_offset,
-		    (uint64_t) a->dst_stride * ((a->dst_height + 3) & ~3u));
-  if (bo < 0)
-    return bo;
-  int r = bo_ready (gpu, bo);
+  struct etna2d *g = &gpu->g2d;
+  if (g->temp_bo && g->temp_bytes >= bytes)
+    return g->temp_bo;
+  if (g->temp_bo)
+    etna_bo_put (gpu, g->temp_bo);
+  g->temp_bo = 0;
+  int tbo;
+  bytes = (bytes + ETNA_PAGE - 1) & ~(ETNA_PAGE - 1);
+  int r = etna_bo_create (gpu, bytes, ETNA_BO_WC, &tbo);
   if (r)
     return r;
-  *bo_out = bo;
-  *addr = etna_bo_iova (gpu, bo) + a->dst_offset;
-  *stride = a->dst_stride;
-  *config = VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8) | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB)
-    | (a->flags & DRM_RISCOS_2D_F_DST_TILED ? VIVS_DE_DEST_CONFIG_TILED_ENABLE : 0)
-    | (a->flags & DRM_RISCOS_2D_F_DST_MINOR_TILED ? VIVS_DE_DEST_CONFIG_MINOR_TILED_ENABLE : 0);
-  return 0;
-}
-
-static void
-dest_done (struct etna_dev *gpu, int bo)
-{
-  if (bo > 0)
-    bo_ready (gpu, bo);			/* (the CPU's lines dropped again) */
-}
-
-static int
-op_clear (struct etna_dev *gpu, int f, struct drm_riscos_etna_2d *a)
-{
-  uint32_t addr, stride, config;
-  int bo, r = destination (gpu, f, a, &addr, &stride, &config, &bo);
-  if (r)
-    return r;
-  struct etna2d *g = &gpu->g2d;
-  struct g2d_stream s = { g->cmd.vaddr, 0, G2D_CMD_BYTES / 4, 0 };
-  begin (&s);
-  load (&s, VIVS_DE_SRC_ADDRESS, 0);
-  load (&s, VIVS_DE_SRC_STRIDE, 0);
-  load (&s, VIVS_DE_SRC_CONFIG, 0);
-  load (&s, VIVS_DE_SRC_ORIGIN, 0);
-  load (&s, VIVS_DE_SRC_SIZE, 0);
-  load (&s, VIVS_DE_SRC_COLOR_BG, 0);
-  load (&s, VIVS_DE_SRC_COLOR_FG, 0);
-  load (&s, VIVS_DE_STRETCH_FACTOR_LOW, 0);
-  load (&s, VIVS_DE_STRETCH_FACTOR_HIGH, 0);
-  load (&s, VIVS_DE_DEST_ADDRESS, addr);
-  load (&s, VIVS_DE_DEST_STRIDE, stride);
-  load (&s, VIVS_DE_DEST_ROTATION_CONFIG, 0);
-  load (&s, VIVS_DE_DEST_CONFIG, config | VIVS_DE_DEST_CONFIG_COMMAND_CLEAR);
-  load (&s, VIVS_DE_CLIP_TOP_LEFT, 0);
-  load (&s, VIVS_DE_CLIP_BOTTOM_RIGHT, VIVS_DE_CLIP_BOTTOM_RIGHT_X (a->dst_width)
-	| VIVS_DE_CLIP_BOTTOM_RIGHT_Y (a->dst_height));
-  de_common (&s);
-  load (&s, VIVS_DE_PE_CONTROL, 0);
-  load (&s, VIVS_DE_CLEAR_PIXEL_VALUE32, a->colour);	/* PE 2.0 */
-  load (&s, VIVS_DE_CLEAR_BYTE_MASK, 0xff);		/* PE 1.0 */
-  load (&s, VIVS_DE_CLEAR_PIXEL_VALUE_LOW, a->colour);
-  load (&s, VIVS_DE_CLEAR_PIXEL_VALUE_HIGH, a->colour);
-  align8 (&s);
-  out (&s, VIV_FE_DRAW_2D_HEADER_OP_DRAW_2D | VIV_FE_DRAW_2D_HEADER_COUNT (1));
-  out (&s, 0);
-  out (&s, VIV_FE_DRAW_2D_TOP_LEFT_X (0) | VIV_FE_DRAW_2D_TOP_LEFT_Y (0));
-  out (&s, VIV_FE_DRAW_2D_BOTTOM_RIGHT_X (a->dst_width) | VIV_FE_DRAW_2D_BOTTOM_RIGHT_Y (a->dst_height));
-  /* (etna_viv's tests follow a DRAW_2D with three loads of state 1) */
-  for (int i = 0; i < 3; i++)
-    load (&s, 4, 0);
-  finish (&s);
-  if (s.overflow)
-    return -ETNA_ENOSPC;
-  r = run (gpu, &s);
-  dest_done (gpu, bo);
-  describe_run (gpu, a, 0);
-  return r;
+  g->temp_bo = tbo;
+  g->temp_bytes = bytes;
+  return tbo;
 }
 
 /* the identity filter: each phase takes the middle tap whole */
@@ -477,6 +611,24 @@ identity_kernel (uint32_t *k)
     {
       int ptr = row * FB_TAPS + FB_TAPS / 2;
       k[ptr / 2] |= (uint32_t) 0x4000 << ((ptr & 1) * 16);
+    }
+}
+
+/* (0.27) the bilinear filter: phase r is (0.5 - r/32) of a pixel, so
+   the middle tap takes 1 - that and the one before it the rest
+   (etna_viv's layout: tap 4 the middle; its kernel runs over x = tap -
+   4 + phase) */
+static void
+bilinear_kernel (uint32_t *k)
+{
+  for (int i = 0; i < FB_DWORDS; i++)
+    k[i] = 0;
+  for (int row = 0; row < FB_ROWS; row++)
+    {
+      uint32_t ofs = 8192u - (uint32_t) row * 512u;	/* 1.14 */
+      int p3 = row * FB_TAPS + 3, p4 = row * FB_TAPS + 4;
+      k[p3 / 2] |= ofs << ((p3 & 1) * 16);
+      k[p4 / 2] |= (16384u - ofs) << ((p4 & 1) * 16);
     }
 }
 
@@ -511,119 +663,520 @@ vr_pass (struct g2d_stream *s, int vertical, uint32_t src_format, uint32_t y_add
 	: VIVS_DE_VR_CONFIG_START_HORIZONTAL_BLIT);
 }
 
-static int
-op_yuv (struct etna_dev *gpu, int f, struct drm_riscos_etna_2d *a)
+/* ---- the operations ---- */
+
+#define G2D_SCRATCH_WORDS 12288u	/* a stream is made here, then copied to its own memory */
+
+static uint32_t *
+scratch (struct etna_dev *gpu)
+{
+  static uint32_t *p;			/* (one module, one GPU) */
+  (void) gpu;
+  if (!p)
+    p = plat_alloc (G2D_SCRATCH_WORDS * 4);
+  return p;
+}
+
+static void
+describe (struct etna_dev *gpu, struct drm_riscos_etna_2d *a)
 {
   struct etna2d *g = &gpu->g2d;
-  uint32_t w = a->src_width, h = a->src_height, format;
-  int nv12 = a->src_format == DRM_FORMAT_NV12;
-  if (a->src_format == DRM_FORMAT_YUV420 || a->src_format == DRM_FORMAT_YVU420)
-    format = DE_FORMAT_YV12;
+  a->out[DRM_RISCOS_2D_OUT_STATE] = (uint32_t) g->state;
+  a->out[DRM_RISCOS_2D_OUT_MODEL] = g->model;
+  a->out[DRM_RISCOS_2D_OUT_REVISION] = g->revision;
+  a->out[DRM_RISCOS_2D_OUT_FEATURES] = g->features;
+  for (int i = 0; i < 4; i++)
+    a->out[DRM_RISCOS_2D_OUT_MINOR0 + i] = g->minor[i];
+  a->out[DRM_RISCOS_2D_OUT_DATE] = g->date;
+  a->out[DRM_RISCOS_2D_OUT_TIME] = g->time;
+  a->out[DRM_RISCOS_2D_OUT_CLOCK] = g->clock;
+}
+
+/* a YUV source, checked: planes inside the BO, even sizes */
+struct yuv_src
+{
+  uint32_t format;			/* DE_FORMAT_YV12 or _NV12 */
+  uint32_t y, ys, u, v, cs;		/* GPU addresses, strides */
+  uint32_t w, h;
+  int bo;
+};
+
+static int
+yuv_source (struct etna_dev *gpu, int f, uint32_t handle, uint32_t fourcc, uint32_t w, uint32_t h,
+	    uint32_t y_off, uint32_t ys, uint32_t u_off, uint32_t v_off, uint32_t cs, int clean,
+	    struct yuv_src *src)
+{
+  struct etna2d *g = &gpu->g2d;
+  int nv12 = fourcc == DRM_FORMAT_NV12;
+  if (fourcc == DRM_FORMAT_YUV420 || fourcc == DRM_FORMAT_YVU420)
+    src->format = DE_FORMAT_YV12;
   else if (nv12)
-    format = DE_FORMAT_NV12;
+    src->format = DE_FORMAT_NV12;
   else
     return -ETNA_EINVAL;
-  /* (NV12 needs the pixel engine 2.0; full range isn't offered by this
-     core's conversion) */
-  if ((nv12 && !(g->minor[0] & chipMinorFeatures0_2DPE20)) || (a->flags & DRM_RISCOS_2D_F_FULL_RANGE)
-      || !(g->features & chipFeatures_YUV420_SCALER))
+  if ((nv12 && !(g->minor[0] & chipMinorFeatures0_2DPE20)) || !(g->features & chipFeatures_YUV420_SCALER))
     return -ETNA_EINVAL;
-  if (!w || !h || (w | h) & 1 || w > 4096 || h > 4096 || !a->y_stride || !a->c_stride
-      || a->y_stride < w || a->c_stride < (nv12 ? w : w / 2)
-      || ((a->y_offset | a->u_offset | a->v_offset | a->y_stride | a->c_stride) & 7))
+  if (!w || !h || (w | h) & 1 || w > 4096 || h > 4096 || !ys || !cs || ys < w || cs < (nv12 ? w : w / 2)
+      || ((y_off | u_off | v_off | ys | cs) & 7))
     return -ETNA_EINVAL;
-  /* every plane inside the source */
-  uint64_t y_end = a->y_offset + (uint64_t) a->y_stride * (h - 1) + w;
+  uint64_t y_end = y_off + (uint64_t) ys * (h - 1) + w;
   uint64_t c_rows = h / 2, c_bytes = nv12 ? w : w / 2;
-  uint64_t u_end = a->u_offset + (uint64_t) a->c_stride * (c_rows - 1) + c_bytes;
-  uint64_t v_end = nv12 ? 0 : a->v_offset + (uint64_t) a->c_stride * (c_rows - 1) + c_bytes;
+  uint64_t u_end = u_off + (uint64_t) cs * (c_rows - 1) + c_bytes;
+  uint64_t v_end = nv12 ? 0 : v_off + (uint64_t) cs * (c_rows - 1) + c_bytes;
   uint64_t need = y_end > u_end ? y_end : u_end;
   need = need > v_end ? need : v_end;
-  int sbo = bo_span (gpu, f, a->src_handle, 0, need);
-  if (sbo < 0)
-    return sbo;
-  int r = bo_ready (gpu, sbo);
+  int bo = bo_span (gpu, f, handle, 0, need);
+  if (bo < 0)
+    return bo;
+  int r = bo_ready (gpu, bo, clean);
   if (r)
     return r;
-  uint32_t base = etna_bo_iova (gpu, sbo);
-  uint32_t y_addr = base + a->y_offset, u_addr = base + a->u_offset, v_addr = nv12 ? 0 : base + a->v_offset;
-  /* (YV12 is V then U in memory: u_offset and v_offset say where each is) */
+  uint32_t base = etna_bo_iova (gpu, bo);
+  src->y = base + y_off, src->ys = ys;
+  src->u = base + u_off, src->v = nv12 ? 0 : base + v_off, src->cs = cs;
+  src->w = w, src->h = h, src->bo = bo;
+  return 0;
+}
 
-  uint32_t dst, dstride, dconfig;
-  int dbo;
-  r = destination (gpu, f, a, &dst, &dstride, &dconfig, &dbo);
-  if (r)
-    return r;
-  uint32_t dw = a->dst_width, dh = a->dst_height;
-
-  /* two passes when the height changes: across into a middle buffer
-     (dw x h), then down into the destination */
-  int two = dh != h;
-  uint32_t mid = 0, mstride = ((dw + 7) & ~7u) * 4;
+/* the conversion (and scaling) of a whole source to dw x dh at dst:
+   one pass when the height is the same, else across into the middle
+   buffer and down. The kernel: the identity at the same size (exact),
+   else bilinear or the identity (nearest). -> the middle BO used (0:
+   none), or -errno */
+static int
+emit_convert (struct etna_dev *gpu, struct g2d_stream *s, const struct yuv_src *src, uint32_t dst,
+	      uint32_t dstride, uint32_t dconfig, uint32_t dw, uint32_t dh, uint32_t flags)
+{
+  uint32_t w = src->w, h = src->h, mid = 0;
+  int two = dh != h, mbo = 0;
+  uint32_t mstride = ((dw + 7) & ~7u) * 4;
   if (two)
     {
-      uint32_t bytes = mstride * h;
-      if (g->temp_bo && g->temp_bytes < bytes)
-	{
-	  etna_bo_put (gpu, g->temp_bo);
-	  g->temp_bo = 0;
-	}
-      if (!g->temp_bo)
-	{
-	  int tbo;
-	  bytes = (bytes + ETNA_PAGE - 1) & ~(ETNA_PAGE - 1);
-	  r = etna_bo_create (gpu, bytes, ETNA_BO_WC, &tbo);
-	  if (r)
-	    return r;
-	  g->temp_bo = tbo;
-	  g->temp_bytes = bytes;
-	}
-      mid = etna_bo_iova (gpu, g->temp_bo);
+      mbo = temp_buffer (gpu, mstride * h);
+      if (mbo < 0)
+	return mbo;
+      mid = etna_bo_iova (gpu, mbo);
     }
-
   uint32_t kernel[FB_DWORDS];
-  identity_kernel (kernel);
-  struct g2d_stream s = { g->cmd.vaddr, 0, G2D_CMD_BYTES / 4, 0 };
-  begin (&s);
-  de_common (&s);
-  load (&s, VIVS_DE_CLIP_TOP_LEFT, 0);
-  load (&s, VIVS_DE_CLIP_BOTTOM_RIGHT, 0);
-  load (&s, VIVS_DE_SRC_SIZE, 0);
-  load (&s, VIVS_DE_SRC_ORIGIN, 0);
-  if (!(a->flags & DRM_RISCOS_2D_F_NO_PE_CONTROL))
-    load (&s, VIVS_DE_PE_CONTROL, (a->flags & DRM_RISCOS_2D_F_BT709 ? VIVS_DE_PE_CONTROL_YUV_709 : 0)
-	  | (a->flags & DRM_RISCOS_2D_F_YUVRGB ? VIVS_DE_PE_CONTROL_YUVRGB_ENABLE : 0));
-  load (&s, VIVS_DE_VR_CONFIG_EX, 0);
+  if ((flags & DRM_RISCOS_2D_F_BILINEAR) && (dw != w || dh != h))
+    bilinear_kernel (kernel);
+  else
+    identity_kernel (kernel);
+  de_common (s);
+  load (s, VIVS_DE_CLIP_TOP_LEFT, 0);
+  load (s, VIVS_DE_CLIP_BOTTOM_RIGHT, 0);
+  load (s, VIVS_DE_SRC_SIZE, 0);
+  load (s, VIVS_DE_SRC_ORIGIN, 0);
+  /* (the register keeps its last value: always written) */
+  if (!(flags & DRM_RISCOS_2D_F_NO_PE_CONTROL))
+    load (s, VIVS_DE_PE_CONTROL, (flags & DRM_RISCOS_2D_F_BT709 ? VIVS_DE_PE_CONTROL_YUV_709 : 0)
+	  | (flags & DRM_RISCOS_2D_F_YUVRGB ? VIVS_DE_PE_CONTROL_YUVRGB_ENABLE : 0));
+  load (s, VIVS_DE_VR_CONFIG_EX, 0);
   /* the stretch factors: 16.16, (in - 1) / (out - 1) */
-  load (&s, VIVS_DE_STRETCH_FACTOR_LOW,
+  load (s, VIVS_DE_STRETCH_FACTOR_LOW,
 	VIVS_DE_STRETCH_FACTOR_LOW_X (dw > 1 ? ((w - 1) << 16) / (dw - 1) : 1u << 16));
-  load (&s, VIVS_DE_STRETCH_FACTOR_HIGH,
+  load (s, VIVS_DE_STRETCH_FACTOR_HIGH,
 	VIVS_DE_STRETCH_FACTOR_HIGH_Y (dh > 1 ? ((h - 1) << 16) / (dh - 1) : 1u << 16));
-  load_n (&s, VIVS_DE_FILTER_KERNEL (0), kernel, FB_DWORDS);
+  load_n (s, VIVS_DE_FILTER_KERNEL (0), kernel, FB_DWORDS);
   if (two)
     {
-      vr_pass (&s, 0, format, y_addr, a->y_stride, u_addr, a->c_stride, v_addr, a->c_stride, w, h,
+      vr_pass (s, 0, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h,
 	       mid, mstride, VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8)
 	       | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB), dw, h);
-      vr_pass (&s, 1, DE_FORMAT_A8R8G8B8, mid, mstride, 0, 0, 0, 0, dw, h, dst, dstride, dconfig, dw, dh);
+      vr_pass (s, 1, DE_FORMAT_A8R8G8B8, mid, mstride, 0, 0, 0, 0, dw, h, dst, dstride, dconfig, dw, dh);
     }
   else
-    vr_pass (&s, 0, format, y_addr, a->y_stride, u_addr, a->c_stride, v_addr, a->c_stride, w, h,
+    vr_pass (s, 0, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h,
 	     dst, dstride, dconfig, dw, dh);
-  finish (&s);
-  if (s.overflow)
-    return -ETNA_ENOSPC;
-  r = run (gpu, &s);
-  dest_done (gpu, dbo);
-  describe_run (gpu, a, two ? 2 : 1);
+  return mbo;
+}
+
+/* a bit blit of rectangles from an A8R8G8B8 frame to the destination:
+   rect i from (sx, sy) in the frame to (dx, dy), w x h (already clipped) */
+static void
+emit_blits (struct g2d_stream *s, uint32_t frame, uint32_t fstride, uint32_t dst, uint32_t dstride,
+	    uint32_t dconfig, uint32_t clip_w, uint32_t clip_h, const int32_t (*r)[6], uint32_t n)
+{
+  load (s, VIVS_DE_SRC_ADDRESS, frame);
+  load (s, VIVS_DE_SRC_STRIDE, fstride);
+  load (s, VIVS_DE_SRC_CONFIG, VIVS_DE_SRC_CONFIG_SOURCE_FORMAT (DE_FORMAT_A8R8G8B8)
+	| VIVS_DE_SRC_CONFIG_LOCATION_MEMORY | VIVS_DE_SRC_CONFIG_PE10_SOURCE_FORMAT (DE_FORMAT_A8R8G8B8)
+	| VIVS_DE_SRC_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB));
+  load (s, VIVS_DE_SRC_COLOR_BG, 0);
+  load (s, VIVS_DE_SRC_COLOR_FG, 0);
+  load (s, VIVS_DE_STRETCH_FACTOR_LOW, 0);
+  load (s, VIVS_DE_STRETCH_FACTOR_HIGH, 0);
+  load (s, VIVS_DE_DEST_ADDRESS, dst);
+  load (s, VIVS_DE_DEST_STRIDE, dstride);
+  load (s, VIVS_DE_DEST_ROTATION_CONFIG, 0);
+  load (s, VIVS_DE_DEST_CONFIG, dconfig | VIVS_DE_DEST_CONFIG_COMMAND_BIT_BLT);
+  load (s, VIVS_DE_CLIP_TOP_LEFT, 0);
+  load (s, VIVS_DE_CLIP_BOTTOM_RIGHT, VIVS_DE_CLIP_BOTTOM_RIGHT_X (clip_w) | VIVS_DE_CLIP_BOTTOM_RIGHT_Y (clip_h));
+  load (s, VIVS_DE_PE_CONTROL, 0);
+  for (uint32_t i = 0; i < n; i++)
+    {
+      load (s, VIVS_DE_SRC_ORIGIN, VIVS_DE_SRC_ORIGIN_X (r[i][4]) | VIVS_DE_SRC_ORIGIN_Y (r[i][5]));
+      load (s, VIVS_DE_SRC_SIZE, VIVS_DE_SRC_SIZE_X (r[i][2]) | VIVS_DE_SRC_SIZE_Y (r[i][3]));
+      align8 (s);
+      out (s, VIV_FE_DRAW_2D_HEADER_OP_DRAW_2D | VIV_FE_DRAW_2D_HEADER_COUNT (1));
+      out (s, 0);
+      out (s, VIV_FE_DRAW_2D_TOP_LEFT_X (r[i][0]) | VIV_FE_DRAW_2D_TOP_LEFT_Y (r[i][1]));
+      out (s, VIV_FE_DRAW_2D_BOTTOM_RIGHT_X (r[i][0] + r[i][2]) | VIV_FE_DRAW_2D_BOTTOM_RIGHT_Y (r[i][1] + r[i][3]));
+      for (int k = 0; k < 3; k++)
+	load (s, 4, 0);
+    }
+}
+
+/* the screen as the destination: its address, stride, size and config */
+static int
+screen_dest (struct etna_dev *gpu, uint32_t *addr, uint32_t *stride, uint32_t *w, uint32_t *h, uint32_t *config)
+{
+  struct etna_screen scr;
+  uint32_t iova;
+  int r = etna_screen_target (gpu, &scr, &iova);
+  if (r)
+    return r;
+  if (scr.bpp != 4)
+    return -ETNA_EOPNOTSUPP;
+  *addr = iova, *stride = scr.stride, *w = scr.width, *h = scr.height;
+  *config = VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_X8R8G8B8)
+    | VIVS_DE_DEST_CONFIG_SWIZZLE (scr.rgb ? DE_SWIZZLE_ABGR : DE_SWIZZLE_ARGB);
+  return 0;
+}
+
+/* After the work is queued: what the request gives back, waiting for
+   it unless F_ASYNC */
+static int
+finish_request (struct etna_dev *gpu, struct drm_riscos_etna_2d *a, uint32_t size, uint32_t seq, uint32_t passes)
+{
+  struct etna2d *g = &gpu->g2d;
+  if (size >= sizeof *a && (a->flags & DRM_RISCOS_2D_F_ASYNC))
+    {
+      a->fence = seq;
+      a->out[DRM_RISCOS_2D_OUT_PASSES] = passes;
+      return 0;
+    }
+  int r = wait_done (gpu, seq);
+  etna_2d_service (gpu);
+  struct g2d_job *j = job_of (g, seq);
+  a->out[DRM_RISCOS_2D_OUT_US] = j ? j->us : g->last_us;
+  a->out[DRM_RISCOS_2D_OUT_ACK] = j ? j->ack : g->last_ack;
+  a->out[DRM_RISCOS_2D_OUT_IRQ] = g->irq_claimed ? (j ? j->irqs : g->last_irq) : ~0u;
+  a->out[DRM_RISCOS_2D_OUT_IDLE] = g->last_idle;
+  a->out[DRM_RISCOS_2D_OUT_PASSES] = passes;
+  if (size >= sizeof *a)
+    a->fence = 0;
   return r;
+}
+
+/* 'R' 0x20's destination: a BO (linear or tiled) or a place on the screen */
+static int
+request_dest (struct etna_dev *gpu, int f, const struct drm_riscos_etna_2d *a, uint32_t *addr,
+	      uint32_t *stride, uint32_t *config, int *bo_out)
+{
+  *bo_out = 0;
+  if (!a->dst_width || !a->dst_height || a->dst_width > 8192 || a->dst_height > 8192)
+    return -ETNA_EINVAL;
+  if (a->flags & DRM_RISCOS_2D_F_DST_SCREEN)
+    {
+      uint32_t base, sstride, sw, sh;
+      if (a->flags & (DRM_RISCOS_2D_F_DST_TILED | DRM_RISCOS_2D_F_DST_MINOR_TILED))
+	return -ETNA_EINVAL;
+      int r = screen_dest (gpu, &base, &sstride, &sw, &sh, config);
+      if (r)
+	return r;
+      if (a->dst_x < 0 || a->dst_y < 0 || (uint64_t) a->dst_x + a->dst_width > sw
+	  || (uint64_t) a->dst_y + a->dst_height > sh)
+	return -ETNA_EINVAL;
+      *addr = base + (uint32_t) a->dst_y * sstride + (uint32_t) a->dst_x * 4u;
+      *stride = sstride;
+      return 0;
+    }
+  int tiled = !!(a->flags & (DRM_RISCOS_2D_F_DST_TILED | DRM_RISCOS_2D_F_DST_MINOR_TILED));
+  if ((a->dst_offset & 63) || !a->dst_stride || (a->dst_stride & 15) || a->dst_stride < a->dst_width * 4u
+      || (tiled && ((a->dst_width & 3) || (a->dst_height & 3))))
+    return -ETNA_EINVAL;
+  int bo = bo_span (gpu, f, a->dst_handle, a->dst_offset,
+		    (uint64_t) a->dst_stride * ((a->dst_height + 3) & ~3u));
+  if (bo < 0)
+    return bo;
+  int r = bo_ready (gpu, bo, 1);
+  if (r)
+    return r;
+  *bo_out = bo;
+  *addr = etna_bo_iova (gpu, bo) + a->dst_offset;
+  *stride = a->dst_stride;
+  *config = VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8) | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB)
+    | (a->flags & DRM_RISCOS_2D_F_DST_TILED ? VIVS_DE_DEST_CONFIG_TILED_ENABLE : 0)
+    | (a->flags & DRM_RISCOS_2D_F_DST_MINOR_TILED ? VIVS_DE_DEST_CONFIG_MINOR_TILED_ENABLE : 0);
+  return 0;
+}
+
+static int
+op_clear (struct etna_dev *gpu, int f, struct drm_riscos_etna_2d *a, uint32_t size, uint32_t in_fence)
+{
+  uint32_t addr, stride, config;
+  int bo, r = request_dest (gpu, f, a, &addr, &stride, &config, &bo);
+  if (r)
+    return r;
+  struct g2d_stream s = { scratch (gpu), 0, G2D_SCRATCH_WORDS, 0 };
+  if (!s.p)
+    return -ETNA_ENOMEM;
+  begin (&s);
+  load (&s, VIVS_DE_SRC_ADDRESS, 0);
+  load (&s, VIVS_DE_SRC_STRIDE, 0);
+  load (&s, VIVS_DE_SRC_CONFIG, 0);
+  load (&s, VIVS_DE_SRC_ORIGIN, 0);
+  load (&s, VIVS_DE_SRC_SIZE, 0);
+  load (&s, VIVS_DE_SRC_COLOR_BG, 0);
+  load (&s, VIVS_DE_SRC_COLOR_FG, 0);
+  load (&s, VIVS_DE_STRETCH_FACTOR_LOW, 0);
+  load (&s, VIVS_DE_STRETCH_FACTOR_HIGH, 0);
+  load (&s, VIVS_DE_DEST_ADDRESS, addr);
+  load (&s, VIVS_DE_DEST_STRIDE, stride);
+  load (&s, VIVS_DE_DEST_ROTATION_CONFIG, 0);
+  load (&s, VIVS_DE_DEST_CONFIG, config | VIVS_DE_DEST_CONFIG_COMMAND_CLEAR);
+  load (&s, VIVS_DE_CLIP_TOP_LEFT, 0);
+  load (&s, VIVS_DE_CLIP_BOTTOM_RIGHT, VIVS_DE_CLIP_BOTTOM_RIGHT_X (a->dst_width)
+	| VIVS_DE_CLIP_BOTTOM_RIGHT_Y (a->dst_height));
+  de_common (&s);
+  load (&s, VIVS_DE_PE_CONTROL, 0);
+  load (&s, VIVS_DE_CLEAR_PIXEL_VALUE32, a->colour);	/* PE 2.0 */
+  load (&s, VIVS_DE_CLEAR_BYTE_MASK, 0xff);		/* PE 1.0 */
+  load (&s, VIVS_DE_CLEAR_PIXEL_VALUE_LOW, a->colour);
+  load (&s, VIVS_DE_CLEAR_PIXEL_VALUE_HIGH, a->colour);
+  align8 (&s);
+  out (&s, VIV_FE_DRAW_2D_HEADER_OP_DRAW_2D | VIV_FE_DRAW_2D_HEADER_COUNT (1));
+  out (&s, 0);
+  out (&s, VIV_FE_DRAW_2D_TOP_LEFT_X (0) | VIV_FE_DRAW_2D_TOP_LEFT_Y (0));
+  out (&s, VIV_FE_DRAW_2D_BOTTOM_RIGHT_X (a->dst_width) | VIV_FE_DRAW_2D_BOTTOM_RIGHT_Y (a->dst_height));
+  /* (etna_viv's tests follow a DRAW_2D with three loads of state 1) */
+  for (int i = 0; i < 3; i++)
+    load (&s, 4, 0);
+  finish (&s);
+  uint32_t seq;
+  int bos[1] = { bo };
+  r = submit (gpu, &s, bos, 1, in_fence, &seq);
+  if (r)
+    return r;
+  if (bo > 0)
+    gpu->bos[bo].last_write_seq = gpu->bos[bo].last_seq = seq;
+  r = finish_request (gpu, a, size, seq, 0);
+  if (bo > 0 && !(a->flags & DRM_RISCOS_2D_F_ASYNC))
+    bo_ready (gpu, bo, 1);		/* (the CPU's lines dropped again) */
+  return r;
+}
+
+static int
+op_yuv (struct etna_dev *gpu, int f, struct drm_riscos_etna_2d *a, uint32_t size, uint32_t in_fence)
+{
+  if (a->flags & DRM_RISCOS_2D_F_FULL_RANGE)
+    return -ETNA_EINVAL;		/* (this core's conversion is video range only) */
+  struct yuv_src src;
+  int r = yuv_source (gpu, f, a->src_handle, a->src_format, a->src_width, a->src_height, a->y_offset,
+		      a->y_stride, a->u_offset, a->v_offset, a->c_stride, 1, &src);
+  if (r)
+    return r;
+  uint32_t dst, dstride, dconfig;
+  int dbo;
+  r = request_dest (gpu, f, a, &dst, &dstride, &dconfig, &dbo);
+  if (r)
+    return r;
+  struct g2d_stream s = { scratch (gpu), 0, G2D_SCRATCH_WORDS, 0 };
+  if (!s.p)
+    return -ETNA_ENOMEM;
+  begin (&s);
+  int mbo = emit_convert (gpu, &s, &src, dst, dstride, dconfig, a->dst_width, a->dst_height, a->flags);
+  if (mbo < 0)
+    return mbo;
+  finish (&s);
+  uint32_t seq;
+  int bos[3] = { src.bo, dbo, mbo };
+  r = submit (gpu, &s, bos, 3, in_fence, &seq);
+  if (r)
+    return r;
+  if (dbo > 0)
+    gpu->bos[dbo].last_write_seq = gpu->bos[dbo].last_seq = seq;
+  gpu->bos[src.bo].last_seq = seq;
+  if (a->flags & DRM_RISCOS_2D_F_DST_SCREEN)
+    gpu->last_present_seq = seq;
+  r = finish_request (gpu, a, size, seq, a->dst_height != a->src_height ? 2 : 1);
+  if (dbo > 0 && !(a->flags & DRM_RISCOS_2D_F_ASYNC))
+    bo_ready (gpu, dbo, 1);
+  return r;
+}
+
+/* ---- RISC3D's YUV present (reason 9, a YU12 or NV12 source) ---- */
+
+int
+etna_2d_present_r3d (struct etna_dev *gpu, int f, const struct r3d_present *b, uint32_t size, uint32_t *fence)
+{
+  *fence = 0;
+  gpu->stats.presents++;
+  gpu->stats.g2d_presents++;
+  uint32_t allowed = R3D_PRESENT_SCALE | R3D_PRESENT_BILINEAR | R3D_PRESENT_CPU_WROTE | R3D_PRESENT_FENCE
+    | R3D_PRESENT_IN_FENCE | R3D_PRESENT_BT709;
+  int r = 0;
+  if (b->flags & R3D_PRESENT_VSYNC)
+    r = -ETNA_EOPNOTSUPP;
+  else if (size < 72 || (b->flags & ~allowed) || b->layout != R3D_LAYOUT_LINEAR || b->out_sync
+	   || (b->in_sync && !(b->flags & R3D_PRESENT_IN_FENCE)) || !b->rect_count || b->rect_count > 256
+	   || ((b->flags & R3D_PRESENT_BILINEAR) && !(b->flags & R3D_PRESENT_SCALE)))
+    r = -ETNA_EINVAL;
+  if (!r && up (gpu))
+    r = -ETNA_ENODEV;
+  uint32_t in_fence = b->flags & R3D_PRESENT_IN_FENCE ? b->in_sync : 0;
+  if (!r && in_fence && (int32_t) (in_fence - gpu->next_fence) > 0)
+    r = -ETNA_EINVAL;
+  if (!r && in_fence && etna_fence_lost (gpu, in_fence))
+    r = -ETNA_EIO;
+  struct yuv_src src;
+  if (!r)
+    r = yuv_source (gpu, f, b->handle, b->format, b->width, b->height, 0, b->pitch, b->plane1, b->plane2,
+		    b->pitch2, !!(b->flags & R3D_PRESENT_CPU_WROTE), &src);
+  uint32_t sw = b->width, sh = b->height;
+  if (!r && (b->flags & R3D_PRESENT_SCALE))
+    {
+      sw = b->scaled_width, sh = b->scaled_height;
+      if (!sw || !sh || sw > 4096 || sh > 4096)
+	r = -ETNA_EINVAL;
+    }
+  uint32_t scr, sstride, scr_w, scr_h, sconfig;
+  if (!r)
+    r = screen_dest (gpu, &scr, &sstride, &scr_w, &scr_h, &sconfig);
+  if (r)
+    {
+      gpu->stats.present_refused++;
+      return r;
+    }
+  /* the rectangles clipped to the screen and the (scaled) frame */
+  static int32_t rc[256][6];
+  uint32_t n = 0;
+  const struct drm_riscos_present_rect *in = (const struct drm_riscos_present_rect *) (uintptr_t) b->rects;	/* (as etna_present.c's uptr) */
+  if (!in)
+    return -ETNA_EFAULT;
+  for (uint32_t i = 0; i < b->rect_count; i++)
+    {
+      int64_t dx = in[i].dst_x, dy = in[i].dst_y, w = in[i].width, h = in[i].height;
+      int64_t sx = in[i].src_x, sy = in[i].src_y;
+      if (w <= 0 || h <= 0)
+	continue;
+      if (dx < 0)
+	sx -= dx, w += dx, dx = 0;
+      if (dy < 0)
+	sy -= dy, h += dy, dy = 0;
+      if (sx < 0)
+	dx -= sx, w += sx, sx = 0;
+      if (sy < 0)
+	dy -= sy, h += sy, sy = 0;
+      if (dx + w > scr_w)
+	w = scr_w - dx;
+      if (dy + h > scr_h)
+	h = scr_h - dy;
+      if (sx + w > sw)
+	w = sw - sx;
+      if (sy + h > sh)
+	h = sh - sy;
+      if (w <= 0 || h <= 0)
+	continue;
+      rc[n][0] = (int32_t) dx, rc[n][1] = (int32_t) dy, rc[n][2] = (int32_t) w, rc[n][3] = (int32_t) h;
+      rc[n][4] = (int32_t) sx, rc[n][5] = (int32_t) sy;
+      n++;
+    }
+  gpu->stats.present_rects += n;
+  if (!n)
+    return 0;				/* (nothing on the screen) */
+  uint32_t flags = (b->flags & R3D_PRESENT_BT709 ? DRM_RISCOS_2D_F_BT709 : 0)
+    | (b->flags & R3D_PRESENT_BILINEAR ? DRM_RISCOS_2D_F_BILINEAR : 0);
+  struct g2d_stream s = { scratch (gpu), 0, G2D_SCRATCH_WORDS, 0 };
+  if (!s.p)
+    return -ETNA_ENOMEM;
+  begin (&s);
+  int bos[4] = { src.bo, 0, 0, 0 };
+  if (n == 1 && rc[0][4] == 0 && rc[0][5] == 0 && (uint32_t) rc[0][2] == sw && (uint32_t) rc[0][3] == sh)
+    {
+      /* the whole frame on the screen: converted straight onto it */
+      int mbo = emit_convert (gpu, &s, &src, scr + (uint32_t) rc[0][1] * sstride + (uint32_t) rc[0][0] * 4,
+			      sstride, sconfig, sw, sh, flags);
+      if (mbo < 0)
+	return mbo;
+      bos[1] = mbo;
+      gpu->stats.g2d_presents_whole++;
+    }
+  else
+    {
+      /* part of it (a window partly covered or off the screen): the
+	 whole frame converted into the frame buffer, then each piece
+	 copied from it */
+      uint32_t fstride = ((sw + 7) & ~7u) * 4;
+      int fbo, mbo;
+      /* (two middle buffers at once: the frame here, and the scaling
+	 pass's own) */
+      fbo = temp_buffer (gpu, fstride * sh + (sh != src.h ? ((sw + 7) & ~7u) * 4 * src.h : 0));
+      if (fbo < 0)
+	return fbo;
+      uint32_t frame = etna_bo_iova (gpu, fbo);
+      /* the scaling pass's buffer after the frame, in the same BO */
+      if (sh != src.h)
+	{
+	  uint32_t mstride = ((sw + 7) & ~7u) * 4;
+	  uint32_t kernel[FB_DWORDS];
+	  if ((flags & DRM_RISCOS_2D_F_BILINEAR))
+	    bilinear_kernel (kernel);
+	  else
+	    identity_kernel (kernel);
+	  uint32_t mid = frame + fstride * sh;
+	  de_common (&s);
+	  load (&s, VIVS_DE_CLIP_TOP_LEFT, 0);
+	  load (&s, VIVS_DE_CLIP_BOTTOM_RIGHT, 0);
+	  load (&s, VIVS_DE_SRC_SIZE, 0);
+	  load (&s, VIVS_DE_SRC_ORIGIN, 0);
+	  load (&s, VIVS_DE_PE_CONTROL, flags & DRM_RISCOS_2D_F_BT709 ? VIVS_DE_PE_CONTROL_YUV_709 : 0);
+	  load (&s, VIVS_DE_VR_CONFIG_EX, 0);
+	  load (&s, VIVS_DE_STRETCH_FACTOR_LOW,
+		VIVS_DE_STRETCH_FACTOR_LOW_X (sw > 1 ? ((src.w - 1) << 16) / (sw - 1) : 1u << 16));
+	  load (&s, VIVS_DE_STRETCH_FACTOR_HIGH,
+		VIVS_DE_STRETCH_FACTOR_HIGH_Y (sh > 1 ? ((src.h - 1) << 16) / (sh - 1) : 1u << 16));
+	  load_n (&s, VIVS_DE_FILTER_KERNEL (0), kernel, FB_DWORDS);
+	  vr_pass (&s, 0, src.format, src.y, src.ys, src.u, src.cs, src.v, src.cs, src.w, src.h,
+		   mid, mstride, VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8)
+		   | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB), sw, src.h);
+	  vr_pass (&s, 1, DE_FORMAT_A8R8G8B8, mid, mstride, 0, 0, 0, 0, sw, src.h, frame, fstride,
+		   VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8) | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB),
+		   sw, sh);
+	  mbo = fbo;
+	}
+      else
+	{
+	  mbo = emit_convert (gpu, &s, &src, frame, fstride, VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8)
+			      | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB), sw, sh, flags);
+	  if (mbo < 0)
+	    return mbo;
+	}
+      bos[1] = fbo;
+      bos[2] = mbo > 0 ? mbo : 0;
+      emit_blits (&s, frame, fstride, scr, sstride, sconfig, scr_w, scr_h, (const int32_t (*)[6]) rc, n);
+      gpu->stats.g2d_presents_pieces++;
+    }
+  finish (&s);
+  uint32_t seq;
+  r = submit (gpu, &s, bos, 3, in_fence, &seq);
+  if (r)
+    return r;
+  gpu->bos[src.bo].last_seq = seq;
+  gpu->last_present_seq = seq;
+  *fence = seq;
+  return 0;
 }
 
 /* ---- the request ---- */
 
 int
-etna_2d_ioctl (struct etna_dev *gpu, int f, struct drm_riscos_etna_2d *a)
+etna_2d_ioctl (struct etna_dev *gpu, int f, struct drm_riscos_etna_2d *a, uint32_t size)
 {
+  /* (0.27) ASYNC and IN_FENCE have their fields in the 148-byte form only */
+  if (size < sizeof *a && (a->flags & (DRM_RISCOS_2D_F_ASYNC | DRM_RISCOS_2D_F_IN_FENCE)))
+    return -ETNA_EINVAL;
   int r = up (gpu);
   describe (gpu, a);
   if (a->op == DRM_RISCOS_2D_INFO)
@@ -633,10 +1186,22 @@ etna_2d_ioctl (struct etna_dev *gpu, int f, struct drm_riscos_etna_2d *a)
       gpu->stats.g2d_refused++;
       return r;
     }
+  uint32_t in_fence = 0;
+  if (a->flags & (DRM_RISCOS_2D_F_ASYNC | DRM_RISCOS_2D_F_IN_FENCE))
+    {
+      if (a->flags & DRM_RISCOS_2D_F_IN_FENCE)
+	{
+	  in_fence = a->in_fence;
+	  if (in_fence && (int32_t) (in_fence - gpu->next_fence) > 0)
+	    return -ETNA_EINVAL;		/* (not yet issued) */
+	  if (in_fence && etna_fence_lost (gpu, in_fence))
+	    return -ETNA_EIO;
+	}
+    }
   switch (a->op)
     {
-    case DRM_RISCOS_2D_CLEAR: r = op_clear (gpu, f, a); break;
-    case DRM_RISCOS_2D_YUV: r = op_yuv (gpu, f, a); break;
+    case DRM_RISCOS_2D_CLEAR: r = op_clear (gpu, f, a, size, in_fence); break;
+    case DRM_RISCOS_2D_YUV: r = op_yuv (gpu, f, a, size, in_fence); break;
     default: return -ETNA_EINVAL;
     }
   describe (gpu, a);
@@ -647,18 +1212,45 @@ void
 etna_2d_fini (struct etna_dev *gpu)
 {
   struct etna2d *g = &gpu->g2d;
+  /* (its work let finish, a second at most) */
+  uint32_t t0 = plat_time_cs ();
+  while (g->count && plat_time_cs () - t0 < G2D_TIMEOUT_CS)
+    {
+      etna_2d_service (gpu);
+      plat_wait ();
+    }
+  if (g->hw_up && g->state != 2 && g->state != 3)
+    {
+      unsigned st = plat_irq_off ();
+      etna2d_wr (VIVS_HI_INTR_ENBL, 0);
+      (void) etna2d_rd (VIVS_HI_INTR_ACKNOWLEDGE);
+      plat_irq_restore (st);
+    }
+  g->hw_up = 0;
+  g->state = -1;
+  if (g->irq_claimed)
+    {
+      plat_2d_irq_claim (0);
+      g->irq_claimed = 0;
+    }
+  /* (anything still queued: let go) */
+  for (uint32_t n = 0; n < g->count; n++)
+    {
+      struct g2d_job *j = job_at (g, n);
+      if (j->cmd.allocated)
+	etnaviv_cmdbuf_free (gpu, &j->cmd);
+      for (int k = 0; k < 4; k++)
+	if (j->bo[k] > 0)
+	  etna_bo_put (gpu, j->bo[k]);
+      memset (j, 0, sizeof *j);
+    }
+  g->count = 0;
+  g->running = -1;
   if (g->temp_bo)
     {
       etna_bo_put (gpu, g->temp_bo);
       g->temp_bo = 0;
     }
-  if (g->cmd.allocated)
-    etnaviv_cmdbuf_free (gpu, &g->cmd);
-  if (g->state == 1)
-    {
-      etna2d_wr (VIVS_HI_INTR_ENBL, 0);
-      (void) etna2d_rd (VIVS_HI_INTR_ACKNOWLEDGE);
-      plat_2d_down ();
-    }
+  plat_2d_down ();
   g->state = -1;
 }

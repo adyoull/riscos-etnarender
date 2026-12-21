@@ -40,4 +40,12 @@ const char *sys_command (const char *command);
    import (0 if there's none to have) */
 void *sys_user_memory (uint32_t bytes);
 
+/* (kit 27) RISC3D's call to the driver (EtnaRender_Debug 6), as RISC3D
+   makes it: reason; in[0..5] its r1-r6 -> out[0..6] its r0-r6. 0, or an
+   error message (the build machine: reasons 9 and 12 only) */
+const char *sys_r3d (unsigned reason, const uint32_t in[6], uint32_t out[7]);
+/* (kit 27) memory a 32-bit address reaches, for RISC3D's blocks (the
+   build machine's pointers are 64-bit): 64 KB, the same each time */
+void *sys_low (void);
+
 #endif

@@ -235,12 +235,19 @@ give_handle (struct etna_dev *gpu, int f, int bo, uint32_t *handle)
 static int
 gem_userptr (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_userptr *args)
 {
-  if (args->flags & ~(u32) (ETNA_USERPTR_READ | ETNA_USERPTR_WRITE) || args->flags == 0)
+  const u32 riscos = ETNA_USERPTR_RISCOS_UNCACHED | ETNA_USERPTR_RISCOS_NO_CPU_WRITES
+    | ETNA_USERPTR_RISCOS_NO_CPU_READS;
+  if (args->flags & ~(u32) (ETNA_USERPTR_READ | ETNA_USERPTR_WRITE | riscos)
+      || !(args->flags & (ETNA_USERPTR_READ | ETNA_USERPTR_WRITE)))
     return -ETNA_EINVAL;
+  /* (0.27) RISC3D_Import's meanings (ETNA_IMPORT_* 1, 2, 4) */
+  u32 imp = (args->flags & ETNA_USERPTR_RISCOS_UNCACHED ? ETNA_IMPORT_UNCACHED : 0)
+    | (args->flags & ETNA_USERPTR_RISCOS_NO_CPU_WRITES ? ETNA_IMPORT_NO_CPU_WRITES : 0)
+    | (args->flags & ETNA_USERPTR_RISCOS_NO_CPU_READS ? ETNA_IMPORT_NO_CPU_READS : 0);
   if ((args->user_ptr | args->user_size) & (ETNA_PAGE - 1)
       || (uintptr_t) args->user_ptr != args->user_ptr || (u32) args->user_size != args->user_size)
     return -ETNA_EINVAL;
-  int bo, ret = etna_bo_import (gpu, (uintptr_t) args->user_ptr, (u32) args->user_size, 0, &bo);
+  int bo, ret = etna_bo_import (gpu, (uintptr_t) args->user_ptr, (u32) args->user_size, imp, &bo);
   if (ret)
     return ret;
   ret = give_handle (gpu, f, bo, &args->handle);
@@ -398,11 +405,12 @@ etna_ioctl (struct etna_dev *gpu, int f, uint32_t request, void *arg)
      back with an error too, to say why */
   else if (type == DRM_RISCOS_IOCTL_BASE && nr == 0x20)
     {
-      if (dir != (_IOC_READ | _IOC_WRITE) || usize != sizeof (struct drm_riscos_etna_2d))
-	ret = -ETNA_EINVAL;
+      if (dir != (_IOC_READ | _IOC_WRITE)
+	  || (usize != DRM_RISCOS_2D_V1_SIZE && usize != sizeof (struct drm_riscos_etna_2d)))
+	ret = -ETNA_EINVAL;		/* (0.26's 140 bytes, or 0.27's 148) */
       else
 	{
-	  ret = etna_2d_ioctl (gpu, f, &a.g2d);
+	  ret = etna_2d_ioctl (gpu, f, &a.g2d, usize);
 	  memcpy (arg, &a, usize);
 	}
     }

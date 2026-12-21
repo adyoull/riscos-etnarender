@@ -1,4 +1,4 @@
-EtnaRender test kit 26 (EtnaRender 0.26, 21 December 2026)
+EtnaRender test kit 28 (EtnaRender 0.28, 21 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -138,7 +138,7 @@ What GC320 tests (kit 26)
 
 The i.MX6 has a second graphics core, the GC320, for 2D work: it can
 turn the YUV pictures a video decoder makes into RGB, scaling as it
-goes. EtnaRender 0.26 can use it, when *EtnaRender 2d on says so (it's
+goes. EtnaRender 0.26 on can use it, when *EtnaRender 2d on says so (it's
 off unless asked for), and never while R-Comp's Turbo Graphics has it.
 GC320 turns it on for the test and off after. It brings the core up,
 clears a buffer with it, converts a test picture (BT.601, BT.709,
@@ -146,6 +146,22 @@ NV12), writes into a tiled buffer (to find out whether GL can sample
 its output without another pass), scales, draws onto the screen at
 the top left, and times 720p pictures. Every result is compared with
 the processor's own conversion.
+
+What Video tests (kits 27 and 28)
+
+EtnaRender 0.28 lets programs give video to the 2D core without
+waiting: each piece of work gets a fence (the same numbering as the 3D
+core's, so either core's work can wait for the other's), and the core's
+own interrupt says when it's done. RISC3D's present takes YUV pictures
+(I420 and NV12) and draws them on the screen through the 2D core, scaled
+smoothly if asked. Video turns the setting "Use the 2D core for video"
+on (the setting RISC3D's Configure will show) and off after. It queues
+six conversions at once and checks each, waits for a 2D fence both
+ways, puts a 3D clear and a 2D conversion in order (and the other way
+round, a 3D present of 2D work), scales stripes to see bilinear
+smoothing, and presents YUV through RISC3D: whole frames straight onto
+the screen, a scaled frame in three pieces, one partly off the screen,
+one waiting on a fence, then 30 720p frames timed. Run GC320 first.
 
 What YUV tests (kit 22)
 -----------------------
