@@ -2,7 +2,7 @@
 | the CPU writes, the changed rectangle only: with CLEAN_SRC (EtnaRender
 | 0.23) every pixel must arrive; without it, stale cache lines may show.
 | Appends to Results.
-RMEnsure EtnaRender 0.25 Error Run Check first
+RMEnsure EtnaRender 0.26 Error Run Check first
 WimpSlot -min 12000K -max 12000K
 Run <Obey$Dir>.EtnaCheck presentclean -o <Obey$Dir>.Results
 EtnaRender { >> <Obey$Dir>.Results }

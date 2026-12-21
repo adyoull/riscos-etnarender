@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p out/obj
-CORE="core/etna_hw.c core/etna_buffer.c core/etna_mmu.c core/etna_cmd.c core/etna_gem.c core/etna_submit.c core/etna_ioctl.c core/etna_present.c core/etna_pctr.c"
+CORE="core/etna_hw.c core/etna_buffer.c core/etna_mmu.c core/etna_cmd.c core/etna_gem.c core/etna_submit.c core/etna_ioctl.c core/etna_present.c core/etna_pctr.c core/etna_2d.c"
 INC="-Iinclude -Icore"
 HOSTC="gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined $INC"
 
@@ -83,6 +83,12 @@ grep -q "with CLEAN_SRC: 300 rounds, [0-9]* pixels, 0 wrong in 0 rounds; 0 refus
   && grep -q "passed: every pixel of the big rectangle reached the screen" out/obj/checkhost-pclean.txt \
   && grep -q "passed: every pixel of the other file's clear reached the screen" out/obj/checkhost-pclean.txt \
   || { cat out/obj/checkhost-pclean.txt; echo "the presentclean test: not as expected"; exit 1; }
+# (kit 26) the 2D core on the model: every check passes
+out/checkhost gc320 > out/obj/checkhost-gc320.txt || true
+grep -q "^EtnaCheck: [0-9]* passed, 0 failed" out/obj/checkhost-gc320.txt \
+  && grep -q "passed: the picture on the screen" out/obj/checkhost-gc320.txt \
+  || { cat out/obj/checkhost-gc320.txt; echo "the gc320 test: not as expected"; exit 1; }
+echo "EtnaCheck gc320: the 2D core's work right on the model"
 echo "EtnaCheck presentclean: every changed pixel presented on the model"
 # (kit 22) the YUV tiler test on the model (its tiler as the kit supposes)
 out/checkhost yuv > out/obj/checkhost-yuv.txt || { cat out/obj/checkhost-yuv.txt; exit 1; }
@@ -166,7 +172,7 @@ cp "out/EtnaRender,ffa" out/obj/
 # nothing looked. An empty Obey file runs without a word.)
 ver=$(sed -n 's/^#define VERSION \([0-9]*\).*/\1/p' riscos/module.c)
 vs=$(printf "0.%02d" "$ver")		# (0.10: two digits)
-for f in kit/Check,feb kit/CheckForce,feb kit/HangTest,feb kit/Present,feb kit/Speed,feb kit/Split,feb kit/Extras,feb kit/Coherence,feb kit/YUV,feb kit/PClean,feb; do
+for f in kit/Check,feb kit/CheckForce,feb kit/HangTest,feb kit/Present,feb kit/Speed,feb kit/Split,feb kit/Extras,feb kit/Coherence,feb kit/YUV,feb kit/PClean,feb kit/GC320,feb; do
   grep -q "EtnaCheck" "$f" && grep -q "RMEnsure EtnaRender $vs " "$f" \
     || { echo "kit: $f is empty or names another version than $vs"; exit 1; }
 done
@@ -176,13 +182,13 @@ kit=$(sed -n '1s/^EtnaRender test kit \([0-9]*\) .*/\1/p' kit/ReadMe,fff)
 grep -q "hardware test kit $kit)" kit/src/etnacheck.c || { echo "kit: EtnaCheck's banner names another kit than $kit"; exit 1; }
 if grep -n "^| (0\.[0-9][0-9])" kit/*,feb | grep -v "($vs)"; then echo "kit: an Obey comment names an older version"; exit 1; fi
 python3 tools/mkkit.py out/EtnaRenderTest.zip EtnaRenderTest kit/ReadMe,fff kit/Check,feb \
-  kit/CheckForce,feb kit/HangTest,feb kit/Present,feb kit/Speed,feb kit/Split,feb kit/Extras,feb kit/Coherence,feb kit/YUV,feb kit/PClean,feb "out/obj/EtnaCheck,ff8" "out/obj/EtnaRender,ffa"
+  kit/CheckForce,feb kit/HangTest,feb kit/Present,feb kit/Speed,feb kit/Split,feb kit/Extras,feb kit/Coherence,feb kit/YUV,feb kit/PClean,feb kit/GC320,feb "out/obj/EtnaCheck,ff8" "out/obj/EtnaRender,ffa"
 python3 - out/EtnaRenderTest.zip <<'PY'
 import sys, zipfile
 z = zipfile.ZipFile(sys.argv[1])
 empty = [i.filename for i in z.infolist() if not i.filename.endswith("/") and i.file_size < 100]
 names = sorted(i.filename.split("/")[-1] for i in z.infolist() if not i.filename.endswith("/"))
-if empty or names != ["Check", "CheckForce", "Coherence", "EtnaCheck", "EtnaRender", "Extras", "HangTest", "PClean", "Present", "ReadMe", "Speed", "Split", "YUV"]:
+if empty or names != ["Check", "CheckForce", "Coherence", "EtnaCheck", "EtnaRender", "Extras", "GC320", "HangTest", "PClean", "Present", "ReadMe", "Speed", "Split", "YUV"]:
     sys.exit("kit: the zip isn't right: empty %s, files %s" % (empty, names))
 print("kit: thirteen files, none empty")
 PY

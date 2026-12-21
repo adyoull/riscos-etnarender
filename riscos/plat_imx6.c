@@ -1391,3 +1391,95 @@ plat_present_screen (struct etna_dev *gpu, struct etna_screen *scr)
   scr->pa = screen_pa;
   return 0;
 }
+
+/* ---- (0.26) the 2D core (the GC320) ---- */
+
+#define GPU2D_BASE	0x00134000u
+#define GIC_DIST_BASE	0x00A01000u	/* the Cortex-A9 MPCore's interrupt distributor */
+#define GICD_ISPENDR1	0x204u		/* pending, interrupts 32-63 */
+#define GPU2D_IRQ	42u		/* SPI 10 (Linux's imx6qdl.dtsi) */
+#define HAL_IRQDISABLE	2u
+
+static volatile uint32_t *gpu2d, *gicd;
+static int g2d_clock_ours, g2d_irq_masked;
+
+uint32_t
+etna2d_rd (uint32_t reg)
+{
+  return gpu2d[reg / 4];
+}
+
+void
+etna2d_wr (uint32_t reg, uint32_t val)
+{
+  plat_barrier ();
+  gpu2d[reg / 4] = val;
+}
+
+/* R-Comp's Turbo Graphics drives the GC320 on some machines. Its module's
+   name isn't known here for certain (none is on the owner's ARMX6), so
+   any of these counts; the list wants R-Comp's word. */
+static int
+turbo_graphics_loaded (void)
+{
+  static const char names[][16] = { "TurboGraphics", "TurboGfx", "Turbo", "RCompTurbo", "GC320" };
+  for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
+    {
+      regs r = {{ 18, (unsigned) names[i] }};
+      if (!swix_regs (OS_Module, &r))
+	return 1;
+    }
+  return 0;
+}
+
+int
+plat_2d_up (uint32_t *clock)
+{
+  if (turbo_graphics_loaded ())
+    return 2;
+  if (!imx6.ccm || !imx6.anatop)
+    return 3;
+  /* the PU domain powered (ERR004341: never touch a power-gated GPU2D) */
+  if (((imx6.anatop[PMU_REG_CORE / 4] >> 9) & 0x1F) == 0)
+    return 3;
+  if (!gpu2d && map (GPU2D_BASE, 0x4000, &gpu2d))
+    return 3;
+  if (!gicd)
+    map (GIC_DIST_BASE, 0x1000, &gicd);
+  /* its clock (CCGR1 CG12): on, or turned on here and off again after */
+  uint32_t ccgr1 = imx6.ccm[CCM_CCGR1 / 4];
+  if (((ccgr1 >> 24) & 3) == 0)
+    {
+      imx6.ccm[CCM_CCGR1 / 4] = ccgr1 | (3u << 24);
+      plat_udelay (2);
+      g2d_clock_ours = 1;
+    }
+  *clock = g2d_clock_ours ? 2 : 1;
+  /* its interrupt masked: nothing here claims it, and the kit only
+     looks at whether it's pending */
+  if (!g2d_irq_masked)
+    {
+      regs r = {{ GPU2D_IRQ, 0, 0, 0, 0, 0, 0, 0, 0, HAL_IRQDISABLE }};	/* OS_Hardware 0 */
+      swix_regs (OS_Hardware, &r);
+      g2d_irq_masked = 1;
+    }
+  return 0;
+}
+
+void
+plat_2d_down (void)
+{
+  if (g2d_clock_ours && imx6.ccm)
+    {
+      imx6.ccm[CCM_CCGR1 / 4] &= ~(3u << 24);
+      g2d_clock_ours = 0;
+    }
+}
+
+int
+plat_2d_irq_asserted (void)
+{
+  if (!gicd)
+    return -1;
+  return (gicd[GICD_ISPENDR1 / 4] >> (GPU2D_IRQ - 32)) & 1;
+}

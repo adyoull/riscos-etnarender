@@ -90,6 +90,20 @@ struct simgpu
   uint32_t pctr_cycles_base;		/* the cycle counter's value at now_cs 0, less the resets */
   int pctr_gated_reads;			/* counters read with module clock gating on (they read 0) */
   int pctr_busy_pipe_selects;		/* pixel pipe chosen (not 0) while a job was on the GPU */
+  /* (0.26) the 2D core (a GC320): its registers, run when its front end
+     is started (to the END at once) */
+  struct
+  {
+    uint32_t regs[0x4000 / 4];
+    int no_clock, turbo;		/* plat_2d_up: 3, 2 */
+    int irq;				/* its interrupt line */
+    int no_irq_status;			/* plat_2d_irq_asserted can't say */
+    int hang;				/* the front end never ends */
+    int runs, clears, vr_passes, resets, ends, pipe_2d, mmu_flushes;
+    int tiled_mode;			/* how a TILED destination's stride is taken: 0 a pixel row's
+					   (Mesa's), 1 a tile row's, 2 ignored (linear) */
+    uint32_t pc;
+  } g2d;
 };
 
 extern struct simgpu sim;

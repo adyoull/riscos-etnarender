@@ -326,6 +326,7 @@ union etna_args
   struct drm_riscos_present present;
   struct drm_riscos_reserve reserve;	/* (0.15) */
   struct drm_riscos_fences fences;
+  struct drm_riscos_etna_2d g2d;	/* (0.26) */
 };
 
 /* A request, as Linux's drm_ioctl takes it: the number carries the
@@ -393,6 +394,19 @@ etna_ioctl (struct etna_dev *gpu, int f, uint32_t request, void *arg)
     ret = dir == (_IOC_READ | _IOC_WRITE) && usize == sizeof (struct drm_riscos_fences)
       ? fences (gpu, f, &a.fences) : -ETNA_EINVAL;
 
+  /* (0.26) EtnaRender's own: the 2D core (etna_2d.c). Its out[] comes
+     back with an error too, to say why */
+  else if (type == DRM_RISCOS_IOCTL_BASE && nr == 0x20)
+    {
+      if (dir != (_IOC_READ | _IOC_WRITE) || usize != sizeof (struct drm_riscos_etna_2d))
+	ret = -ETNA_EINVAL;
+      else
+	{
+	  ret = etna_2d_ioctl (gpu, f, &a.g2d);
+	  memcpy (arg, &a, usize);
+	}
+    }
+
   if (ret == 0 && (dir & _IOC_READ) && usize)
     memcpy (arg, &a, usize);
   return ret;
@@ -435,5 +449,6 @@ etna_fini (struct etna_dev *gpu)
   for (int f = 0; f < ETNA_MAX_FILES; f++)
     etna_close (gpu, f);
   etna_present_fini (gpu);
+  etna_2d_fini (gpu);			/* (0.26) */
   etna_bo_fini (gpu);
 }

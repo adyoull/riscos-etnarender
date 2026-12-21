@@ -1,5 +1,50 @@
 # Changes
 
+## 0.26 (21 December 2026) - the 2D core (GC320) for video, first stage
+
+The owner's go (21 Dec) for RISC3D's agreed YUV design
+(2026-12-21-risc3d-yuv-video-gpu-design-proposal, with the GPU-wide
+fences amendment): the i.MX6's 2D core converts YUV 4:2:0 frames to
+RGB, scaling as it goes. This first stage is what kit 26 tests the
+hardware with; RISC3D's YUV present and RISC3D_Convert follow on what
+it finds.
+
+- `etna_2d.c`: the GC320 brought up when first wanted: identified
+  (model &320), soft-reset by its clock control, its memory controller
+  set as the 3D core's (the same linear window and MMU version 1 page
+  table, so every buffer has the same GPU address on both; Linux's
+  GC320 rev 5007 MC_DEBUG_MEMORY fix-up), its interrupt sources on.
+- Work EtnaRender writes itself (no program writes a 2D stream): a
+  stream in the command memory, the 2D pipe chosen and the TLB flushed
+  first, the pixel engine flushed and an event and END after. The front
+  end is started at it and the request watches the core until it is
+  idle (a second at most, then a reset). The work is done when the
+  request returns: no ring, no fences yet.
+- 'R' 0x20, `DRM_IOCTL_RISCOS_ETNA_2D`: INFO (the core's description and
+  whether it can be had), CLEAR, and YUV (I420, YV12, NV12 to A8R8G8B8;
+  BT.601 or BT.709; into a BO, linear or tiled, or onto the screen;
+  scaled by the filter blit, two passes when the height changes). Every
+  plane and the destination checked inside their BOs; the 3D core's use
+  of them waited for; cached buffers' lines cleaned. The filter's
+  kernel is the identity (nearest), so a frame at its own size comes out
+  exactly converted.
+- Off unless `*EtnaRender 2d on`. Refused (ENODEV) while a Turbo
+  Graphics module is loaded (looked for by name before every use: the
+  names are a guess until R-Comp says), without the PU domain's power,
+  or without the 2D clock (CCGR1 CG12: turned on if off, and off again
+  at the end). Its interrupt (42) is masked and not claimed; the kit
+  reads the GIC's pending bit to see that the core raises it.
+- `*EtnaRender`: the 2D core's state, model and features; work run,
+  timeouts, refusals, interrupts seen. Stats words 114-117.
+- Kit 26: `GC320`: the core up; a clear; I420 converted and compared
+  with BT.601, BT.709 and full range references (BT.709 asked for, the
+  YUVRGB bit, PE_CONTROL left alone); NV12; full range refused; a tiled
+  destination (which layout comes out: Mesa's 4x4 tiles, tiles with the
+  stride as a tile row's, or plain rows); scaled up (two passes) and
+  down; onto the screen; 720p converted and scaled to 540p, timed.
+- The model has a GC320 (its filter blit nearest, BT.601/709 video
+  range, Mesa's 4x4 tiles).
+
 ## 0.25 (20 December 2026) - RISC3D 0.18: IN_FENCE and RISC3D_CPURead
 
 Strada asked for a present that waits on the GPU, not the program (BBC

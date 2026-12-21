@@ -486,6 +486,19 @@ check_screen (struct etna_dev *gpu, struct etna_screen *scr)
   return 0;
 }
 
+/* (0.26) The screen as the 2D core's destination: its description and
+   its GPU address (the pages mapped at ETNA_SCREEN_IOVA, as for a
+   present; the 2D core shares the MMU table). 0 or -errno. */
+int
+etna_screen_target (struct etna_dev *gpu, struct etna_screen *scr, uint32_t *iova)
+{
+  int ret = check_screen (gpu, scr);
+  if (ret)
+    return ret;
+  *iova = map_screen (gpu, scr);
+  return *iova ? 0 : -ETNA_ENODEV;
+}
+
 /* ---- (0.13) the ragged edges, staged by the GPU ---- */
 
 /* A slot free for a present's edges. With all of them waiting (a

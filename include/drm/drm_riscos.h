@@ -108,11 +108,67 @@ struct drm_riscos_fences
 #define DRM_IOCTL_RISCOS_FENCES \
   _IOC (_IOC_READ | _IOC_WRITE, DRM_RISCOS_IOCTL_BASE, 0x06, sizeof (struct drm_riscos_fences))
 
+/* (EtnaRender 0.26) The i.MX6's 2D core (the GC320), for video: work
+   EtnaRender writes and checks itself (no program writes a 2D stream).
+   EtnaRender's own request, 'R' 0x20: the first stage of RISC3D's YUV
+   design (2026-12-21-risc3d-yuv-video-gpu-design-proposal and its
+   amendments), and what kit 26 tests the hardware with. Off unless
+   *EtnaRender 2d on; never while R-Comp's Turbo Graphics has the core.
+   0.26's work is done before the request returns (fence 0). */
+struct drm_riscos_etna_2d
+{
+  __u32 op;				/* DRM_RISCOS_2D_x */
+  __u32 flags;				/* DRM_RISCOS_2D_F_x */
+  __u32 src_handle;			/* YUV: the source BO */
+  __u32 src_format;			/* DRM_FORMAT_YUV420 (I420), _YVU420 (YV12), _NV12 */
+  __u32 src_width, src_height;		/* pixels (even) */
+  __u32 y_offset, y_stride;		/* bytes */
+  __u32 u_offset, v_offset;		/* I420/YV12: U and V planes; NV12: u_offset is UV */
+  __u32 c_stride;			/* the chroma planes' stride */
+  __u32 dst_handle;			/* the destination BO (0 with F_DST_SCREEN) */
+  __u32 dst_offset, dst_stride;		/* bytes */
+  __s32 dst_x, dst_y;			/* F_DST_SCREEN: the top left on the screen */
+  __u32 dst_width, dst_height;		/* pixels: scales when not the source's */
+  __u32 colour;				/* CLEAR: A8R8G8B8 */
+  __u32 out[16];			/* back: see DRM_RISCOS_2D_OUT_x */
+};
+#define DRM_RISCOS_2D_INFO 0u		/* bring the core up if it can be: out[] its description */
+#define DRM_RISCOS_2D_CLEAR 1u		/* dst_width x dst_height of colour at the destination */
+#define DRM_RISCOS_2D_YUV 2u		/* the source converted (and scaled) to A8R8G8B8 */
+#define DRM_RISCOS_2D_F_BT709 1u	/* BT.709 (else BT.601) */
+#define DRM_RISCOS_2D_F_FULL_RANGE 2u	/* 0-255 (else 16-235): refused (EINVAL) unless the core has it */
+#define DRM_RISCOS_2D_F_DST_TILED 4u	/* the destination 4x4-tiled (DE_DEST_CONFIG TILED) */
+#define DRM_RISCOS_2D_F_DST_SCREEN 8u	/* the destination is the screen, at dst_x, dst_y */
+#define DRM_RISCOS_2D_F_YUVRGB 16u	/* (kit) DE_PE_CONTROL's YUVRGB enabled too */
+#define DRM_RISCOS_2D_F_DST_MINOR_TILED 32u	/* (kit) DE_DEST_CONFIG MINOR_TILED too */
+#define DRM_RISCOS_2D_F_NO_PE_CONTROL 64u	/* (kit) DE_PE_CONTROL not written */
+/* out[] (every op): */
+#define DRM_RISCOS_2D_OUT_STATE 0	/* 1 up; 0 off (*EtnaRender 2d off); 2 Turbo Graphics has it;
+					   3 no clock or power; 4 not a GC320; 5 didn't reset */
+#define DRM_RISCOS_2D_OUT_MODEL 1
+#define DRM_RISCOS_2D_OUT_REVISION 2
+#define DRM_RISCOS_2D_OUT_FEATURES 3
+#define DRM_RISCOS_2D_OUT_MINOR0 4	/* .. 7: minor features 0-3 */
+#define DRM_RISCOS_2D_OUT_US 8		/* the work's time, microseconds (0: no fine clock) */
+#define DRM_RISCOS_2D_OUT_ACK 9		/* VIVS_HI_INTR_ACKNOWLEDGE read after it */
+#define DRM_RISCOS_2D_OUT_IRQ 10	/* its interrupt (42) asserted before the ack: 1, after: 2 (bits);
+					   ~0: the HAL couldn't say */
+#define DRM_RISCOS_2D_OUT_IDLE 11	/* VIVS_HI_IDLE_STATE after */
+#define DRM_RISCOS_2D_OUT_DATE 12
+#define DRM_RISCOS_2D_OUT_TIME 13
+#define DRM_RISCOS_2D_OUT_PASSES 14	/* filter-blit passes run */
+#define DRM_RISCOS_2D_OUT_CLOCK 15	/* the 2D clock: 1 found on, 2 turned on by EtnaRender */
+#define DRM_IOCTL_RISCOS_ETNA_2D \
+  _IOC (_IOC_READ | _IOC_WRITE, DRM_RISCOS_IOCTL_BASE, 0x20, sizeof (struct drm_riscos_etna_2d))
+
 /* DRM formats (drm_fourcc.h's) */
 #define DRM_FORMAT_XRGB8888 0x34325258u	/* bytes B, G, R, X */
 #define DRM_FORMAT_ARGB8888 0x34325241u	/* bytes B, G, R, A */
 #define DRM_FORMAT_XBGR8888 0x34324258u	/* bytes R, G, B, X */
 #define DRM_FORMAT_ABGR8888 0x34324241u	/* bytes R, G, B, A */
 #define DRM_FORMAT_RGB565 0x36314752u	/* R in the top 5 bits */
+#define DRM_FORMAT_YUV420 0x32315559u	/* (0.26) 'YU12', I420: Y, then U, then V */
+#define DRM_FORMAT_YVU420 0x32315659u	/* (0.26) 'YV12': Y, then V, then U */
+#define DRM_FORMAT_NV12 0x3231564Eu	/* (0.26) Y, then interleaved U/V */
 
 #endif

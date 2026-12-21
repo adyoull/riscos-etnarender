@@ -277,6 +277,11 @@ struct etna_stats
   uint32_t cpu_reads;			/* RISC3D_CPURead calls */
   uint32_t cpu_read_kb;			/* ... KB invalidated by range */
   uint32_t cpu_read_wholes;		/* ... the whole cache instead */
+  /* 0.26: the 2D core (the GC320) */
+  uint32_t g2d_jobs;			/* its work run */
+  uint32_t g2d_timeouts;		/* ... that didn't finish in a second (the core reset) */
+  uint32_t g2d_refused;			/* requests refused: off, Turbo Graphics, no clock... */
+  uint32_t g2d_irq_seen;		/* its interrupt (42) seen asserted after its work */
 };
 
 /* (0.13) A present's ragged edges, copied by the CPU once its job has
@@ -413,6 +418,19 @@ struct etna_dev
   struct etna_file files[ETNA_MAX_FILES];
   struct etna_stats stats;
 
+  /* (0.26) the 2D core (etna_2d.c) */
+  struct etna2d
+  {
+    int enabled;			/* *EtnaRender 2d on (off by default) */
+    int state;				/* DRM_RISCOS_2D_OUT_STATE's values; -1 not looked at yet */
+    uint32_t model, revision, date, time, features, minor[4];
+    uint32_t clock;			/* 1 found on, 2 turned on by EtnaRender */
+    struct etnaviv_cmdbuf cmd;		/* its work's stream, in the command memory */
+    int temp_bo;			/* a scaled blit's middle step (0: none yet) */
+    uint32_t temp_bytes;
+    uint32_t last_us, last_ack, last_irq, last_idle;
+  } g2d;
+
   /* (0.06) presents (the screen comes from plat_present_screen) */
   uint32_t screen_mapped_pa;		/* the pages mapped at ETNA_SCREEN_IOVA (0: none) */
   uint32_t screen_mapped_pages;
@@ -481,6 +499,7 @@ struct etna_dev
 #define ETNA_ENOMEM 12
 #define ETNA_EFAULT 14
 #define ETNA_EBUSY 16
+#define ETNA_ENODEV 19		/* (0.26) the 2D core isn't to be had */
 #define ETNA_EINVAL 22
 #define ETNA_ENOTTY 25
 #define ETNA_ENOSPC 28
@@ -641,6 +660,13 @@ void etna_present_fini (struct etna_dev *gpu);
    the GPU wrote, at p in the caller's context: cleaned and invalidated
    from the caches, by the cost plan (a range or the whole cache) */
 int etna_cpu_read (struct etna_dev *gpu, const void *p, uint32_t bytes);
+
+/* etna_2d.c (0.26): the 2D core, for work EtnaRender writes itself */
+struct drm_riscos_etna_2d;
+int etna_2d_ioctl (struct etna_dev *gpu, int f, struct drm_riscos_etna_2d *a);
+void etna_2d_fini (struct etna_dev *gpu);	/* the core left idle, its clock as found */
+/* etna_present.c: the screen as a 2D destination (its GPU address, mapped) */
+int etna_screen_target (struct etna_dev *gpu, struct etna_screen *scr, uint32_t *iova);
 
 /* etna_pctr.c (0.07): the performance counters. Each takes interrupts
    off itself. */

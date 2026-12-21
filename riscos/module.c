@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 25		/* 0.23 */
+#define VERSION 26		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -142,7 +142,7 @@ ERROR_BLOCK (err_reason, 0x82400E, "RISC3D asked EtnaRender for something it doe
    which shared &81D38E in the provisional block, have their own */
 ERROR_BLOCK (err_setting, 0x824010, "EtnaRender has no setting of that name");
 ERROR_BLOCK (err_range, 0x824011, "That value is outside the setting's range");
-ERROR_BLOCK (err_syntax, 0x82400F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | cleancost | sleep on|off | memory [<keep MB> [<ahead MB>]] | upcalls on|off | irqack on|off | claimclean on|off | gpuclock 1|2|4|8]");
+ERROR_BLOCK (err_syntax, 0x82400F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | cleancost | sleep on|off | memory [<keep MB> [<ahead MB>]] | upcalls on|off | irqack on|off | claimclean on|off | gpuclock 1|2|4|8 | 2d on|off]");
 
 /* (0.16) libgcc's division by zero would call raise(), which a module
    hasn't: the division routines (used from 0.16, for averages and the
@@ -1629,6 +1629,38 @@ write_clean_cost (void)
   newline ();
 }
 
+/* (0.26) the 2D core */
+static void
+write_2d (void)
+{
+  const struct etna2d *g = &dev->g2d;
+  static const char why[][40] = { "off (*EtnaRender 2d on to use it)", "up", "Turbo Graphics has it",
+				  "no clock or power", "not a GC320", "didn't reset" };
+  write0 ("2D core (GC320):       ");
+  write0 (g->state == 0 && g->enabled ? "on, not used yet"
+	  : g->state > 0 && g->state <= 5 ? why[g->state] : why[0]);
+  if (g->model)
+    {
+      write0 ("; model &");
+      write_hex8 (g->model);
+      write0 (" revision &");
+      write_hex8 (g->revision);
+      write0 (" features &");
+      write_hex8 (g->features);
+    }
+  newline ();
+  write0 ("  work:                ");
+  write_dec (dev->stats.g2d_jobs);
+  write0 (" (");
+  write_dec (dev->stats.g2d_timeouts);
+  write0 (" didn't finish); ");
+  write_dec (dev->stats.g2d_refused);
+  write0 (" requests refused; its interrupt seen ");
+  write_dec (dev->stats.g2d_irq_seen);
+  write0 (" times");
+  newline ();
+}
+
 static void
 line (const char *label, uint32_t v)
 {
@@ -1916,6 +1948,19 @@ mod_command_body (int index, const char *tail, int argc)
 	  etnaviv_gpu_set_freq_scale (dev, scale);
 	  return 0;
 	}
+      if (word_is (tail, "2d"))
+	{
+	  /* (0.26) *EtnaRender 2d on|off: the 2D core (the GC320) used for
+	     video, or not (the default). Never while Turbo Graphics has it */
+	  const char *t = tail + 2;
+	  while (*t == ' ')
+	    t++;
+	  if ((t[0] | 32) != 'o' || ((t[1] | 32) != 'n' && (t[1] | 32) != 'f'))
+	    return ERR (err_syntax);
+	  if (dev)
+	    dev->g2d.enabled = (t[1] | 32) == 'n';
+	  return 0;
+	}
       if (word_is (tail, "claimclean"))
 	{
 	  /* (0.21) *EtnaRender claimclean on|off: new write-combined pages
@@ -2193,6 +2238,7 @@ mod_command_body (int index, const char *tail, int argc)
   write0 (" times");
   newline ();
   write_clean_cost ();			/* (0.24) */
+  write_2d ();				/* (0.26) */
   write0 ("  screen mapped:       ");
   write_dec (s->screen_maps);
   write0 (" times; its address found ");

@@ -1773,6 +1773,421 @@ yuv_test (void)
    every pixel on the screen must be the new colour; without it (0.22's
    way when the program makes no CPU_FINI), lines still dirty in the
    caches reach the screen stale, as the dashes Strada's owner saw. */
+/* ---- (kit 26) the 2D core (the GC320): EtnaRender 0.26 ---- */
+
+/* the test picture: luma a gradient, chroma one value per 16 x 16 block,
+   so the chroma's siting doesn't matter away from a block's edge */
+static uint8_t
+tp_y (uint32_t x, uint32_t y)
+{
+  return (uint8_t) (16 + (x * 3 + y * 5) % 220);
+}
+
+static uint8_t
+tp_u (uint32_t x, uint32_t y)
+{
+  return (uint8_t) (64 + ((x / 16) * 37 + (y / 16) * 11) % 128);
+}
+
+static uint8_t
+tp_v (uint32_t x, uint32_t y)
+{
+  return (uint8_t) (64 + ((x / 16) * 13 + (y / 16) * 29) % 128);
+}
+
+static uint8_t
+c8 (int v)
+{
+  return v < 0 ? 0 : v > 255 ? 255 : (uint8_t) v;
+}
+
+/* the references: 0 BT.601 video range, 1 BT.709 video range, 2 BT.601
+   full range (&RRGGBB) */
+#define G2D_REFS 3
+static uint32_t
+yuv_ref (int which, int y, int u, int v)
+{
+  int r, g, b;
+  if (which == 2)
+    {
+      int d = u - 128, e = v - 128;
+      r = (256 * y + 359 * e + 128) >> 8, g = (256 * y - 88 * d - 183 * e + 128) >> 8, b = (256 * y + 454 * d + 128) >> 8;
+    }
+  else
+    {
+      int c = y - 16, d = u - 128, e = v - 128;
+      if (which == 1)
+	r = (298 * c + 459 * e + 128) >> 8, g = (298 * c - 55 * d - 136 * e + 128) >> 8, b = (298 * c + 541 * d + 128) >> 8;
+      else
+	r = (298 * c + 409 * e + 128) >> 8, g = (298 * c - 100 * d - 208 * e + 128) >> 8, b = (298 * c + 516 * d + 128) >> 8;
+    }
+  return (uint32_t) c8 (r) << 16 | (uint32_t) c8 (g) << 8 | c8 (b);
+}
+
+static int
+chan_err (uint32_t a, uint32_t b)
+{
+  int m = 0;
+  for (int s = 0; s < 24; s += 8)
+    {
+      int d = (int) (a >> s & 255) - (int) (b >> s & 255);
+      d = d < 0 ? -d : d;
+      m = d > m ? d : m;
+    }
+  return m;
+}
+
+static const char *const g2d_why[] = { "off: *EtnaRender 2d on first", "up", "Turbo Graphics has it",
+				       "no clock or power", "not a GC320", "didn't reset" };
+
+static int
+g2d_req (struct drm_riscos_etna_2d *a)
+{
+  return io (DRM_IOCTL_RISCOS_ETNA_2D, a);
+}
+
+#define TP_W 256
+#define TP_H 64
+
+/* the test picture into a source BO: I420 (Y, U, V) or NV12 (Y, UV).
+   Its handle, or 0 */
+static uint32_t
+g2d_source (int nv12, uint32_t w, uint32_t h, struct drm_riscos_etna_2d *a)
+{
+  uint32_t ys = (w + 63) & ~63u, cs = nv12 ? ys : ((w / 2 + 63) & ~63u);
+  uint32_t ybytes = ys * h, cbytes = cs * (h / 2);
+  uint32_t *cpu = 0, handle = new_bo (ybytes + (nv12 ? 1 : 2) * cbytes, &cpu);
+  if (!handle)
+    return 0;
+  uint8_t *p = (uint8_t *) cpu;
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++)
+      p[y * ys + x] = tp_y (x, y);
+  for (uint32_t y = 0; y < h / 2; y++)
+    for (uint32_t x = 0; x < w / 2; x++)
+      if (nv12)
+	{
+	  p[ybytes + y * cs + x * 2] = tp_u (x * 2, y * 2);
+	  p[ybytes + y * cs + x * 2 + 1] = tp_v (x * 2, y * 2);
+	}
+      else
+	{
+	  p[ybytes + y * cs + x] = tp_u (x * 2, y * 2);
+	  p[ybytes + cbytes + y * cs + x] = tp_v (x * 2, y * 2);
+	}
+  a->src_handle = handle;
+  a->src_format = nv12 ? DRM_FORMAT_NV12 : DRM_FORMAT_YUV420;
+  a->src_width = w, a->src_height = h;
+  a->y_offset = 0, a->y_stride = ys;
+  a->u_offset = ybytes, a->v_offset = nv12 ? 0 : ybytes + cbytes, a->c_stride = cs;
+  return handle;
+}
+
+/* how a converted w x h picture (unscaled) compares with each
+   reference, away from the chroma blocks' edges: the worst channel
+   error, and the pixels more than 3 out. The best reference's number. */
+static int
+g2d_compare (const char *what, const uint32_t *px, uint32_t stride_px, uint32_t w, uint32_t h, int *worst_out)
+{
+  int worst[G2D_REFS] = { 0 }, best = 0;
+  uint32_t off[G2D_REFS] = { 0 }, n = 0;
+  static const char *const names[G2D_REFS] = { "BT.601 video", "BT.709 video", "BT.601 full" };
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++)
+      {
+	if (x % 16 < 2 || x % 16 > 13 || y % 16 < 2 || y % 16 > 13)
+	  continue;
+	n++;
+	uint32_t got = px[y * stride_px + x] & 0xffffff;
+	for (int r = 0; r < G2D_REFS; r++)
+	  {
+	    int e = chan_err (got, yuv_ref (r, tp_y (x, y), tp_u (x, y), tp_v (x, y)));
+	    worst[r] = e > worst[r] ? e : worst[r];
+	    off[r] += e > 3;
+	  }
+      }
+  for (int r = 1; r < G2D_REFS; r++)
+    if (off[r] < off[best] || (off[r] == off[best] && worst[r] < worst[best]))
+      best = r;
+  say ("  %s, %u pixels compared:", what, (unsigned) n);
+  for (int r = 0; r < G2D_REFS; r++)
+    say (" %s worst %d, %u over 3%s", names[r], worst[r], (unsigned) off[r], r + 1 < G2D_REFS ? ";" : "\n");
+  say ("  closest: %s (first pixel &%06X, BT.601 video would be &%06X)\n", names[best],
+       (unsigned) (px[0] & 0xffffff), (unsigned) yuv_ref (0, tp_y (0, 0), tp_u (0, 0), tp_v (0, 0)));
+  *worst_out = worst[best];
+  return off[best] == 0 ? best : -1 - best;
+}
+
+static void
+g2d_run_report (const struct drm_riscos_etna_2d *a, int r)
+{
+  say ("  answer %d; %u us; interrupt register &%08X; line 42 %s; idle &%08X; passes %u\n", r,
+       (unsigned) a->out[DRM_RISCOS_2D_OUT_US], (unsigned) a->out[DRM_RISCOS_2D_OUT_ACK],
+       a->out[DRM_RISCOS_2D_OUT_IRQ] == ~0u ? "(couldn't be read)"
+       : a->out[DRM_RISCOS_2D_OUT_IRQ] == 1 ? "asserted, then clear after the acknowledge"
+       : a->out[DRM_RISCOS_2D_OUT_IRQ] == 0 ? "not asserted" : "asserted after the acknowledge too",
+       (unsigned) a->out[DRM_RISCOS_2D_OUT_IDLE], (unsigned) a->out[DRM_RISCOS_2D_OUT_PASSES]);
+}
+
+static void
+g2d_test (void)
+{
+  say ("The 2D core (GC320), kit 26: EtnaRender 0.26\n");
+  if (driver_version < 26)
+    {
+      result (0, "EtnaRender 0.26 or later");
+      return;
+    }
+  /* (the owner's setting is off by default: on for the test, off after) */
+  const char *ce = sys_command ("EtnaRender 2d on");
+  if (ce)
+    say ("  (*EtnaRender 2d on: %s)\n", ce);
+  struct drm_riscos_etna_2d a;
+  memset (&a, 0, sizeof a);
+  a.op = DRM_RISCOS_2D_INFO;
+  int r = g2d_req (&a);
+  uint32_t st = a.out[DRM_RISCOS_2D_OUT_STATE];
+  say ("  state %u (%s); model &%X revision &%X date &%08X time &%08X; 2D clock %s\n", (unsigned) st,
+       st <= 5 ? g2d_why[st] : "?", (unsigned) a.out[DRM_RISCOS_2D_OUT_MODEL], (unsigned) a.out[DRM_RISCOS_2D_OUT_REVISION],
+       (unsigned) a.out[DRM_RISCOS_2D_OUT_DATE], (unsigned) a.out[DRM_RISCOS_2D_OUT_TIME],
+       a.out[DRM_RISCOS_2D_OUT_CLOCK] == 2 ? "turned on by EtnaRender" : a.out[DRM_RISCOS_2D_OUT_CLOCK] == 1 ? "found on" : "?");
+  uint32_t f = a.out[DRM_RISCOS_2D_OUT_FEATURES], m0 = a.out[DRM_RISCOS_2D_OUT_MINOR0], m1 = a.out[DRM_RISCOS_2D_OUT_MINOR0 + 1];
+  uint32_t m2 = a.out[DRM_RISCOS_2D_OUT_MINOR0 + 2], m3 = a.out[DRM_RISCOS_2D_OUT_MINOR0 + 3];
+  say ("  features &%08X, minor &%08X &%08X &%08X &%08X\n", (unsigned) f, (unsigned) m0, (unsigned) m1, (unsigned) m2,
+       (unsigned) m3);
+  say ("  YUV420_SCALER %d, 2DPE20 %d, SUPER_TILED %d, 2D_DITHER %d, NEW_2D %d, 2D_TILING %d, YUV_STANDARD %d,\n"
+       "  YUV_CONVERSION %d, 2D_MULTI_SOURCE_BLT_EX %d\n",
+       !!(f & (1u << 6)), !!(m0 & (1u << 7)), !!(m0 & (1u << 12)), !!(m1 & (1u << 16)), !!(m1 & (1u << 18)),
+       !!(m2 & (1u << 17)), !!(m2 & (1u << 20)), !!(m2 & (1u << 22)), !!(m3 & (1u << 2)));
+  if (!result (r == 0 && st == 1, "the 2D core up"))
+    {
+      sys_command ("EtnaRender 2d off");
+      return;
+    }
+
+  /* a clear */
+  uint32_t *cpu = 0, dh = new_bo (TP_W * TP_H * 4, &cpu);
+  if (!result (dh != 0, "a buffer for it"))
+    return;
+  for (uint32_t i = 0; i < TP_W * TP_H; i++)
+    cpu[i] = 0x5a5a5a5a;
+  memset (&a, 0, sizeof a);
+  a.op = DRM_RISCOS_2D_CLEAR;
+  a.dst_handle = dh, a.dst_stride = TP_W * 4, a.dst_width = TP_W, a.dst_height = TP_H / 2;
+  a.colour = 0xff336699;
+  r = g2d_req (&a);
+  say ("A clear by the 2D core, %u x %u of a %u x %u buffer\n", TP_W, TP_H / 2, TP_W, TP_H);
+  g2d_run_report (&a, r);
+  uint32_t wrong = 0, outside = 0;
+  for (uint32_t i = 0; i < TP_W * TP_H; i++)
+    if (i < TP_W * TP_H / 2)
+      wrong += cpu[i] != 0xff336699u;
+    else
+      outside += cpu[i] != 0x5a5a5a5au;
+  say ("  %u pixels not the colour (first &%08X), %u touched below it\n", (unsigned) wrong, (unsigned) cpu[0],
+       (unsigned) outside);
+  result (r == 0 && !wrong, "every pixel cleared");
+  result (r == 0 && !outside, "nothing below the clear touched");
+  result (r == 0 && (a.out[DRM_RISCOS_2D_OUT_ACK] & 2), "its event in the interrupt register");
+  result (r == 0 && a.out[DRM_RISCOS_2D_OUT_IRQ] == 1, "its interrupt line (42) asserted, then cleared");
+
+  /* conversions at the same size: I420 601, 709, the YUVRGB bit, NV12 */
+  static const struct { int nv12; uint32_t flags; const char *what; int want; } conv[] = {
+    { 0, 0, "I420 to A8R8G8B8, BT.601", 0 },
+    { 0, DRM_RISCOS_2D_F_BT709, "I420, BT.709 asked for", 1 },
+    { 0, DRM_RISCOS_2D_F_YUVRGB, "I420, BT.601, YUVRGB set too", 0 },
+    { 0, DRM_RISCOS_2D_F_BT709 | DRM_RISCOS_2D_F_YUVRGB, "I420, BT.709, YUVRGB set too", 1 },
+    { 0, DRM_RISCOS_2D_F_NO_PE_CONTROL, "I420, DE_PE_CONTROL not written", -1 },
+    { 1, 0, "NV12, BT.601", 0 },
+  };
+  int bt709_ok = 0;
+  for (unsigned k = 0; k < sizeof conv / sizeof conv[0]; k++)
+    {
+      memset (&a, 0, sizeof a);
+      uint32_t sh = g2d_source (conv[k].nv12, TP_W, TP_H, &a);
+      if (!sh)
+	{
+	  result (0, "a source buffer");
+	  break;
+	}
+      for (uint32_t i = 0; i < TP_W * TP_H; i++)
+	cpu[i] = 0x5a5a5a5a;
+      a.op = DRM_RISCOS_2D_YUV, a.flags = conv[k].flags;
+      a.dst_handle = dh, a.dst_stride = TP_W * 4, a.dst_width = TP_W, a.dst_height = TP_H;
+      r = g2d_req (&a);
+      say ("%s, %u x %u\n", conv[k].what, TP_W, TP_H);
+      g2d_run_report (&a, r);
+      int worst = 0, best = r ? -9 : g2d_compare ("the result", cpu, TP_W, TP_W, TP_H, &worst);
+      if (conv[k].want >= 0)
+	{
+	  int ok = r == 0 && best == conv[k].want;
+	  if (conv[k].want == 1)
+	    bt709_ok |= ok;
+	  if (conv[k].want == 0 || k == 1)
+	    result (ok, conv[k].want == 1 ? "BT.709 honoured (within 3 of the reference)"
+		    : conv[k].nv12 ? "NV12 converted (within 3 of BT.601)" : "converted (within 3 of BT.601)");
+	  else
+	    say ("  (%s)\n", ok ? "BT.709 this way" : "not BT.709 this way either");
+	}
+      close_bo (sh);
+    }
+  if (!bt709_ok)
+    say ("  BT.709 wasn't honoured any way tried: this core may convert BT.601 only\n");
+
+  /* full range: refused */
+  memset (&a, 0, sizeof a);
+  uint32_t sh = g2d_source (0, TP_W, TP_H, &a);
+  a.op = DRM_RISCOS_2D_YUV, a.flags = DRM_RISCOS_2D_F_FULL_RANGE;
+  a.dst_handle = dh, a.dst_stride = TP_W * 4, a.dst_width = TP_W, a.dst_height = TP_H;
+  result (g2d_req (&a) == -22, "full range refused (EINVAL)");
+
+  /* the tiled destination: which layout comes out */
+  say ("A tiled destination (DE_DEST_CONFIG TILED), %u x %u\n", TP_W, TP_H);
+  static const struct { uint32_t flags, stride; const char *what; } til[] = {
+    { DRM_RISCOS_2D_F_DST_TILED, TP_W * 4, "TILED, stride a pixel row's" },
+    { DRM_RISCOS_2D_F_DST_TILED, TP_W * 16, "TILED, stride a tile row's" },
+    { DRM_RISCOS_2D_F_DST_TILED | DRM_RISCOS_2D_F_DST_MINOR_TILED, TP_W * 4, "TILED and MINOR_TILED" },
+  };
+  int tiled_ok = 0;
+  uint32_t *tcpu = 0, th = new_bo (TP_W * TP_H * 16, &tcpu);
+  for (unsigned k = 0; th && k < sizeof til / sizeof til[0]; k++)
+    {
+      for (uint32_t i = 0; i < TP_W * TP_H * 4; i++)
+	tcpu[i] = 0x5a5a5a5a;
+      a.flags = til[k].flags, a.dst_handle = th, a.dst_stride = til[k].stride;
+      r = g2d_req (&a);
+      say ("  %s:\n", til[k].what);
+      g2d_run_report (&a, r);
+      /* which layout: Mesa's 4x4 tiles (tile rows 4 x the pixel row), the
+	 same with the stride as the tile row, or plain rows */
+      uint32_t match[3] = { 0, 0, 0 }, n = 0;
+      for (uint32_t y = 2; y < TP_H; y += 16)
+	for (uint32_t x = 2; x < TP_W; x += 5)
+	  {
+	    if (x % 16 < 2 || x % 16 > 13)
+	      continue;
+	    uint32_t want = yuv_ref (0, tp_y (x, y), tp_u (x, y), tp_v (x, y));
+	    uint32_t mesa = (y / 4) * (TP_W * 16) / 4 + (x / 4) * 16 + (y % 4) * 4 + x % 4;
+	    uint32_t tilerow = (y / 4) * (til[k].stride / 4) + (x / 4) * 16 + (y % 4) * 4 + x % 4;
+	    uint32_t linear = y * (til[k].stride / 4) + x;
+	    n++;
+	    match[0] += mesa < TP_W * TP_H * 4 && chan_err (tcpu[mesa], want) <= 3;
+	    match[1] += tilerow < TP_W * TP_H * 4 && chan_err (tcpu[tilerow], want) <= 3;
+	    match[2] += linear < TP_W * TP_H * 4 && chan_err (tcpu[linear], want) <= 3;
+	  }
+      say ("  of %u pixels looked at: %u where Mesa's 4x4 tiles put them, %u where tiles with this stride\n"
+	   "  as the tile row's put them, %u where plain rows put them\n", (unsigned) n, (unsigned) match[0],
+	   (unsigned) match[1], (unsigned) match[2]);
+      if (r == 0 && match[0] == n && til[k].stride == TP_W * 4)
+	tiled_ok = 1;
+      if (r == 0 && match[1] == n && til[k].stride == TP_W * 16)
+	tiled_ok = 2;
+    }
+  if (th)
+    close_bo (th);
+  say ("  so: %s\n", tiled_ok == 1 ? "the GC320 writes Mesa's 4x4 tiled layout (stride a pixel row's): one pass for GL"
+       : tiled_ok == 2 ? "the GC320 writes 4x4 tiles with the stride taken as a tile row's: one pass for GL"
+       : "no 4x4 tiled layout came out: GL needs the RS pass");
+  result (1, "the tiled destination looked at (see above)");
+
+  /* scaled: 256 x 64 -> 320 x 96 (two passes) and -> 128 x 64 (one) */
+  static const struct { uint32_t w, h; } sc[] = { { 320, 96 }, { 128, 64 } };
+  uint32_t *scpu = 0, sdh = new_bo (320 * 96 * 4, &scpu);
+  for (unsigned k = 0; sdh && k < 2; k++)
+    {
+      a.flags = 0, a.dst_handle = sdh, a.dst_stride = sc[k].w * 4, a.dst_width = sc[k].w, a.dst_height = sc[k].h;
+      r = g2d_req (&a);
+      say ("Scaled to %u x %u\n", (unsigned) sc[k].w, (unsigned) sc[k].h);
+      g2d_run_report (&a, r);
+      uint32_t near = 0, n = 0;
+      for (uint32_t y = 0; y < sc[k].h; y++)
+	for (uint32_t x = 0; x < sc[k].w; x++)
+	  {
+	    uint32_t sx = x * TP_W / sc[k].w, sy = y * TP_H / sc[k].h, got = scpu[y * sc[k].w + x] & 0xffffff;
+	    if (sx % 16 < 2 || sx % 16 > 13 || sy % 16 < 2 || sy % 16 > 13)
+	      continue;
+	    n++;
+	    int hit = 0;
+	    for (int dy = -1; dy <= 1 && !hit; dy++)
+	      for (int dx = -1; dx <= 1 && !hit; dx++)
+		hit = chan_err (got, yuv_ref (0, tp_y (sx + dx, sy + dy), tp_u (sx, sy), tp_v (sx, sy))) <= 4;
+	    near += hit;
+	  }
+      say ("  %u of %u pixels within 4 of a source pixel next to where it maps\n", (unsigned) near, (unsigned) n);
+      result (r == 0 && n && near * 100 >= n * 95, "the scaled picture (95% or more)");
+    }
+  if (sdh)
+    close_bo (sdh);
+
+  /* to the screen */
+  const char *e = sys_screen (&scr.base, &scr.stride, &scr.width, &scr.height, &scr.bpp, &scr.rgb, &scr.is565);
+  if (!e && scr.bpp == 4)
+    {
+      const uint32_t X0 = 64, Y0 = 64;
+      a.flags = DRM_RISCOS_2D_F_DST_SCREEN, a.dst_handle = 0, a.dst_x = X0, a.dst_y = Y0;
+      a.dst_width = TP_W, a.dst_height = TP_H, a.dst_stride = 0;
+      dirty (X0, Y0, TP_W, TP_H);
+      r = g2d_req (&a);
+      say ("Onto the screen at (%u, %u), %u x %u\n", (unsigned) X0, (unsigned) Y0, TP_W, TP_H);
+      g2d_run_report (&a, r);
+      uint32_t wrong = 0, n = 0;
+      for (uint32_t y = 0; y < TP_H; y++)
+	for (uint32_t x = 0; x < TP_W; x++)
+	  {
+	    if (x % 16 < 2 || x % 16 > 13 || y % 16 < 2 || y % 16 > 13)
+	      continue;
+	    n++;
+	    uint32_t want = scr_colour (yuv_ref (0, tp_y (x, y), tp_u (x, y), tp_v (x, y)));
+	    wrong += chan_err (scr_px (X0 + x, Y0 + y), want) > 3;
+	  }
+      say ("  %u of %u pixels more than 3 out\n", (unsigned) wrong, (unsigned) n);
+      result (r == 0 && !wrong, "the picture on the screen");
+    }
+  else
+    say ("  (not onto the screen: %s)\n", e ? e : "a 32 bpp screen wanted");
+
+  /* the time: 1280 x 720 at its size, and down to 960 x 540 */
+  memset (&a, 0, sizeof a);
+  if (sh)
+    close_bo (sh);
+  sh = g2d_source (0, 1280, 720, &a);
+  uint32_t *bcpu = 0, bh = sh ? new_bo (1280 * 720 * 4, &bcpu) : 0;
+  static const struct { uint32_t w, h; } tm[] = { { 1280, 720 }, { 960, 540 } };
+  for (unsigned k = 0; bh && k < 2; k++)
+    {
+      a.op = DRM_RISCOS_2D_YUV, a.flags = 0, a.dst_handle = bh;
+      a.dst_stride = tm[k].w * 4, a.dst_width = tm[k].w, a.dst_height = tm[k].h;
+      uint32_t best = ~0u;
+      for (int i = 0; i < 10; i++)
+	{
+	  r = g2d_req (&a);
+	  if (r)
+	    break;
+	  best = a.out[DRM_RISCOS_2D_OUT_US] < best ? a.out[DRM_RISCOS_2D_OUT_US] : best;
+	}
+      say ("1280 x 720 I420 to %u x %u: answer %d, best of 10 %u us", (unsigned) tm[k].w, (unsigned) tm[k].h, r,
+	   (unsigned) best);
+      if (!r && best && best != ~0u)
+	say (" (%u frames a second)", (unsigned) (1000000u / best));
+      say ("\n");
+      result (r == 0, k ? "720p scaled to 540p" : "720p converted");
+    }
+  if (bh)
+    close_bo (bh);
+  if (sh)
+    close_bo (sh);
+  close_bo (dh);
+  sys_command ("EtnaRender 2d off");
+  memset (&a, 0, sizeof a);
+  a.op = DRM_RISCOS_2D_CLEAR;
+  result (g2d_req (&a) == -19 && a.out[DRM_RISCOS_2D_OUT_STATE] == 0, "off again: refused (ENODEV)");
+  e = sys_redraw (dirty_x0, dirty_y0, dirty_x1 - dirty_x0, dirty_y1 - dirty_y0);
+  if (e)
+    say ("  (the screen not redrawn: %s)\n", e);
+  result (stats[ST_TIMEOUTS] == 0 && stats[ST_RESETS] == 0 && stats[ST_MMU_FAULTS] == 0
+	  && stats[ST_BUS_ERRORS] == 0, "no timeouts, resets, MMU faults or bus errors on the 3D core");
+}
+
 /* (kit 25) RISC3D 0.18's IN_FENCE, as Strada will use it: another
    file (the web task's) clears a cached import of the program's memory
    with the GPU; this file presents the same memory, imported here too,
@@ -2022,6 +2437,7 @@ main (int argc, char **argv)
   unsigned coherence = 0;		/* (kit 18) seconds */
   int yuv = 0;				/* (kit 22) */
   int pclean = 0;			/* (kit 23) */
+  int g2dmode = 0;			/* (kit 26) */
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
       hang = 1;
@@ -2041,6 +2457,8 @@ main (int argc, char **argv)
       yuv = 2;
     else if (!strcmp (argv[i], "presentclean"))
       pclean = 1;
+    else if (!strcmp (argv[i], "gc320"))	/* (kit 26) */
+      g2dmode = 1;
     else if (!strcmp (argv[i], "coherence"))
       {
 	coherence = 60;
@@ -2063,7 +2481,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 25)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 26)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
@@ -2154,6 +2572,11 @@ main (int argc, char **argv)
   if (pclean)
     {
       present_clean_test ();
+      goto done;
+    }
+  if (g2dmode)
+    {
+      g2d_test ();
       goto done;
     }
   if (yuv)

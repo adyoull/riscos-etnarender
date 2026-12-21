@@ -12,6 +12,19 @@ struct etna_dev;
 /* the GPU core's registers (Linux's readl/writel on gpu->mmio) */
 uint32_t etna_rd (struct etna_dev *gpu, uint32_t reg);
 void etna_wr (struct etna_dev *gpu, uint32_t reg, uint32_t val);
+/* (0.26) the 2D core (the GC320, at &00134000 on the i.MX6), its
+   registers once plat_2d_up has said yes */
+uint32_t etna2d_rd (uint32_t reg);
+void etna2d_wr (uint32_t reg, uint32_t val);
+/* 0 the core is there to use (its registers mapped, the domain powered,
+   its clock on: *clock 1 found on, 2 turned on here); or
+   DRM_RISCOS_2D_OUT_STATE's 2 (Turbo Graphics has it) or 3 (no clock
+   or power, or no mapping) */
+int plat_2d_up (uint32_t *clock);
+void plat_2d_down (void);		/* its clock off again if plat_2d_up turned it on */
+/* its interrupt line (i.MX6: 42) asserted now: 1 or 0; -1 if the
+   platform can't say */
+int plat_2d_irq_asserted (void);
 
 /* BO pages: claim and map (writable by programs, not cached, bufferable)
    pages first .. first+n-1 of the area, or unmap and release them.

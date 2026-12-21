@@ -38,6 +38,8 @@ ANATOP_LOG = 0x61000000
 CCM_LOG = 0x62000000
 GPC_LOG = 0x63000000
 OCOTP_LOG = 0x64000000          # (0.07) the fuses (temperature calibration)
+GPU2D_LOG = 0x65000000          # (0.26) the 2D core: reads 0 until written (not a GC320)
+GICD_LOG = 0x66000000           # (0.26) the interrupt distributor
 HAL_CLEAR = RETURN + 0x100      # a HAL routine: counts, returns
 HAL_COUNTER = RETURN + 0x120    # (0.16) HAL_CounterRead: a 1 MHz count down from 9999
 ARMOP_RANGE = RETURN + 0x200    # (0.09) Cache_CleanInvalidateRange: records r0, r1, returns
@@ -143,6 +145,9 @@ class IMX6(Machine):
         uc.mmio_map(CCM_LOG, 0x1000, self._blk_read, self.ccm, self._blk_write, "ccm")
         uc.mmio_map(GPC_LOG, 0x1000, self._gpc_read, None, self._blk_write, "gpc")
         uc.mmio_map(OCOTP_LOG, 0x1000, self._blk_read, self.ocotp, self._ro_write, "ocotp")
+        self.gpu2d, self.gicd = {}, {}
+        uc.mmio_map(GPU2D_LOG, 0x4000, self._blk_read, self.gpu2d, self._blk_write, "gpu2d")
+        uc.mmio_map(GICD_LOG, 0x1000, self._blk_read, self.gicd, self._blk_write, "gicd")
         uc.mem_write(HAL_CLEAR, struct.pack("<I", 0xE12FFF1E))     # BX lr
         self.hal_clears = 0
         uc.hook_add(1 << 2, self._code, begin=HAL_CLEAR, end=HAL_CLEAR)  # UC_HOOK_CODE
@@ -640,7 +645,8 @@ class IMX6(Machine):
             if reason == 13:
                 self.mem13.append(r[1])
                 out(3, {0x00130000: GPU_LOG, 0x020C8000: ANATOP_LOG, 0x020C4000: CCM_LOG,
-                        0x020DC000: GPC_LOG, 0x021BC000: OCOTP_LOG}[r[1]])
+                        0x020DC000: GPC_LOG, 0x021BC000: OCOTP_LOG, 0x00134000: GPU2D_LOG,
+                        0x00A01000: GICD_LOG}[r[1]])
                 return
             if reason == 12:
                 pages = (r[1] + 4095) // 4096
@@ -1321,7 +1327,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 25 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 26 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1826,7 +1832,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.25: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.26: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2648,6 +2654,20 @@ def presents():
     check(wait_fence(mod, f, fence2, 50) == 0, "(0.23) ... and then it passes")
     o, v, _ = m.call(d["entry"], {0: 12, 1: 999, 2: 1, 3: 0, 12: d["r12"]})
     check(not v and o[0] == (1 << 32) - 22, "(0.23) ... not a file: -EINVAL")
+    # (0.26) the 2D core ('R' 0x20): off by default, refused (ENODEV) with
+    # out[0] 0; INFO answers 0 and says why it can't be had
+    req2d = 3 << 30 | 140 << 16 | ord('R') << 8 | 0x20
+    r, dd = ioctl(mod, f, req2d, struct.pack("<I", 1) + b"\0" * 136)
+    o2 = struct.unpack("<35I", dd)
+    check(r == -19 and o2[19] == 0, "(0.26) the 2D core off: a clear refused (ENODEV), state 0 (%d %d)" % (r, o2[19]))
+    r, dd = ioctl(mod, f, req2d, b"\0" * 140)
+    check(r == 0, "(0.26) ... INFO answers 0 (%d)" % r)
+    m.output = ""
+    mod.command("EtnaRender", "2d on", 2)
+    r, dd = ioctl(mod, f, req2d, b"\0" * 140)
+    o2 = struct.unpack("<35I", dd)
+    check(r == 0 and o2[19] in (3, 4), "(0.26) ... on: INFO's state %d (the model's 2D core reads 0)" % o2[19])
+    mod.command("EtnaRender", "2d off", 2)
     # (0.25) reason 15, RISC3D_CPURead: r1 file, r2 address, r3 length
     n0 = len(m.cache_ranges)
     o, v, _ = m.call(d["entry"], {0: 15, 1: f, 2: SCRATCH + 0x4000, 3: 4096, 12: d["r12"]})

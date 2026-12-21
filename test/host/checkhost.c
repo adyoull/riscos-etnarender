@@ -46,7 +46,7 @@ sys_info (unsigned *version, unsigned *model, unsigned *revision, unsigned *hz,
   gpu->pool_max = 2048;
   gpu->keep_cap = gpu->area_pages / 4;
   sim.run_on_wait_only = getenv ("SIM_WAITS") != 0;
-  *version = getenv ("SIM_OLDMODULE") ? 4 : 25;	/* (kit 13: P4's split cases and P5c need 0.13 on) */
+  *version = getenv ("SIM_OLDMODULE") ? 4 : 26;	/* (kit 13: P4's split cases and P5c need 0.13 on) */
   *model = gpu->identity.model;
   *revision = gpu->identity.revision;
   *hz = gpu->base_rate_core;
@@ -143,6 +143,10 @@ sys_command (const char *command)
     gpu->sleep_on = 1;
   else if (!strcmp (command, "EtnaRender sleep off"))
     gpu->sleep_on = 0;
+  else if (!strcmp (command, "EtnaRender 2d on"))	/* (kit 26) */
+    gpu->g2d.enabled = 1;
+  else if (!strcmp (command, "EtnaRender 2d off"))
+    gpu->g2d.enabled = 0;
   return 0;
 }
 

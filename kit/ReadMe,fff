@@ -1,4 +1,4 @@
-EtnaRender test kit 25 (EtnaRender 0.25, 20 December 2026)
+EtnaRender test kit 26 (EtnaRender 0.26, 21 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -133,6 +133,19 @@ clears the same memory with the GPU, and the test presents it at once
 with that clear's fence, without waiting (EtnaRender 0.25's IN_FENCE,
 RISC3D 0.18's). Every pixel must be the clear's colour, 20 times, half
 of them out of step with the 16 x 4 grid.
+
+What GC320 tests (kit 26)
+
+The i.MX6 has a second graphics core, the GC320, for 2D work: it can
+turn the YUV pictures a video decoder makes into RGB, scaling as it
+goes. EtnaRender 0.26 can use it, when *EtnaRender 2d on says so (it's
+off unless asked for), and never while R-Comp's Turbo Graphics has it.
+GC320 turns it on for the test and off after. It brings the core up,
+clears a buffer with it, converts a test picture (BT.601, BT.709,
+NV12), writes into a tiled buffer (to find out whether GL can sample
+its output without another pass), scales, draws onto the screen at
+the top left, and times 720p pictures. Every result is compared with
+the processor's own conversion.
 
 What YUV tests (kit 22)
 -----------------------

@@ -990,3 +990,301 @@ plat_present_screen (struct etna_dev *gpu, struct etna_screen *scr)
   scr->pa = sim.screen_no_pa ? 0 : SIM_SCREEN_PA + sim.screen_offset;
   return 0;
 }
+
+/* ---- (0.26) the 2D core: a GC320 ---- */
+
+#include "linux/state_2d.xml.h"
+
+static uint32_t
+g2d (uint32_t reg)
+{
+  return sim.g2d.regs[reg / 4];
+}
+
+/* as the 2D core sees memory: its own memory controller's registers */
+static void *
+g2d_ptr (uint32_t addr)
+{
+  if (addr < GPU_MEM_START)
+    return phys (addr + g2d (VIVS_MC_MEMORY_BASE_ADDR_PE));
+  if (g2d (VIVS_MC_MMU_PE_PAGE_TABLE) != SIM_PT_PA)
+    return 0;
+  uint32_t pte = sim.pt[(addr - GPU_MEM_START) / ETNA_PAGE];
+  if (pte == SIM_BAD_PA)
+    return 0;
+  return phys (pte + addr % ETNA_PAGE);
+}
+
+static uint8_t
+clip8 (int v)
+{
+  return v < 0 ? 0 : v > 255 ? 255 : (uint8_t) v;
+}
+
+/* the model's conversion: BT.601 or BT.709, video range (integer, as
+   the kit's reference) */
+static uint32_t
+yuv_rgb (int y, int u, int v, int bt709)
+{
+  int c = y - 16, d = u - 128, e = v - 128, r, g, b;
+  if (bt709)
+    r = (298 * c + 459 * e + 128) >> 8, g = (298 * c - 55 * d - 136 * e + 128) >> 8,
+      b = (298 * c + 541 * d + 128) >> 8;
+  else
+    r = (298 * c + 409 * e + 128) >> 8, g = (298 * c - 100 * d - 208 * e + 128) >> 8,
+      b = (298 * c + 516 * d + 128) >> 8;
+  return 0xff000000u | (uint32_t) clip8 (r) << 16 | (uint32_t) clip8 (g) << 8 | clip8 (b);
+}
+
+/* a destination pixel's address: linear, or 4x4 tiles (sim.g2d.tiled_mode) */
+static uint32_t
+g2d_dest_addr (uint32_t base, uint32_t stride, uint32_t config, uint32_t x, uint32_t y)
+{
+  if (!(config & VIVS_DE_DEST_CONFIG_TILED_ENABLE) || sim.g2d.tiled_mode == 2)
+    return base + y * stride + x * 4;
+  uint32_t row = sim.g2d.tiled_mode == 0 ? stride * 4 : stride;
+  return base + (y / 4) * row + (x / 4) * 64 + ((y % 4) * 4 + x % 4) * 4;
+}
+
+static void
+g2d_put (uint32_t addr, uint32_t config, uint32_t argb)
+{
+  uint32_t *p = g2d_ptr (addr);
+  if (!p)
+    {
+      bad ("2D: a write outside the MMU's mappings", addr);
+      return;
+    }
+  if (((config & VIVS_DE_DEST_CONFIG_SWIZZLE__MASK) >> VIVS_DE_DEST_CONFIG_SWIZZLE__SHIFT) == DE_SWIZZLE_ABGR)
+    argb = (argb & 0xff00ff00u) | (argb >> 16 & 0xff) | (argb & 0xff) << 16;
+  *p = argb;
+}
+
+static uint8_t
+g2d_byte (uint32_t addr)
+{
+  uint8_t *p = g2d_ptr (addr);
+  if (!p)
+    {
+      bad ("2D: a read outside the MMU's mappings", addr);
+      return 0;
+    }
+  return *p;
+}
+
+static void
+g2d_check_memory (void)
+{
+  if (g2d (VIVS_MC_MMU_PE_PAGE_TABLE) != SIM_PT_PA || g2d (VIVS_MC_MMU_FE_PAGE_TABLE) != SIM_PT_PA
+      || !sim_gpu_dev || g2d (VIVS_MC_MEMORY_BASE_ADDR_PE) != sim_gpu_dev->memory_base)
+    bad ("2D: the memory controller isn't the 3D core's", g2d (VIVS_MC_MMU_PE_PAGE_TABLE));
+  if (!sim.g2d.mmu_flushes)
+    bad ("2D: work without the MMU flushed first", 0);
+}
+
+/* the video rasterizer: a horizontal or vertical filter blit, nearest
+   (the driver's identity kernel) */
+static void
+g2d_vr (uint32_t start)
+{
+  g2d_check_memory ();
+  sim.g2d.vr_passes++;
+  uint32_t sconf = g2d (VIVS_DE_SRC_CONFIG), dconf = g2d (VIVS_DE_DEST_CONFIG);
+  uint32_t fmt = (sconf & VIVS_DE_SRC_CONFIG_SOURCE_FORMAT__MASK) >> VIVS_DE_SRC_CONFIG_SOURCE_FORMAT__SHIFT;
+  uint32_t sw = g2d (VIVS_DE_VR_SOURCE_IMAGE_HIGH) & 0xffff, sh = g2d (VIVS_DE_VR_SOURCE_IMAGE_HIGH) >> 16;
+  uint32_t dw = g2d (VIVS_DE_VR_TARGET_WINDOW_HIGH) & 0xffff, dh = g2d (VIVS_DE_VR_TARGET_WINDOW_HIGH) >> 16;
+  uint32_t fx = g2d (VIVS_DE_STRETCH_FACTOR_LOW) & 0x7fffffff, fy = g2d (VIVS_DE_STRETCH_FACTOR_HIGH) & 0x7fffffff;
+  int vertical = (start & 3) == VIVS_DE_VR_CONFIG_START_VERTICAL_BLIT;
+  int bt709 = (g2d (VIVS_DE_PE_CONTROL) & VIVS_DE_PE_CONTROL_YUV__MASK) == VIVS_DE_PE_CONTROL_YUV_709;
+  uint32_t ya = g2d (VIVS_DE_SRC_ADDRESS), ys = g2d (VIVS_DE_SRC_STRIDE);
+  uint32_t ua = g2d (VIVS_DE_UPLANE_ADDRESS), us = g2d (VIVS_DE_UPLANE_STRIDE);
+  uint32_t va = g2d (VIVS_DE_VPLANE_ADDRESS), vs = g2d (VIVS_DE_VPLANE_STRIDE);
+  uint32_t da = g2d (VIVS_DE_DEST_ADDRESS), ds = g2d (VIVS_DE_DEST_STRIDE);
+  if (fmt != DE_FORMAT_YV12 && fmt != DE_FORMAT_NV12 && fmt != DE_FORMAT_A8R8G8B8)
+    bad ("2D: a filter blit source format the model hasn't", fmt);
+  if (vertical ? dw != sw : dh != sh)
+    bad ("2D: a pass that changes the other direction", vertical ? dw : dh);
+  for (uint32_t y = 0; y < dh; y++)
+    for (uint32_t x = 0; x < dw; x++)
+      {
+	uint32_t sx = vertical ? x : (x * fx + 0x8000) >> 16, sy = vertical ? (y * fy + 0x8000) >> 16 : y;
+	if (sx >= sw)
+	  sx = sw - 1;
+	if (sy >= sh)
+	  sy = sh - 1;
+	uint32_t argb;
+	if (fmt == DE_FORMAT_A8R8G8B8)
+	  {
+	    uint32_t *p = g2d_ptr (ya + sy * ys + sx * 4);
+	    argb = p ? *p : 0;
+	  }
+	else
+	  {
+	    int Y = g2d_byte (ya + sy * ys + sx), U, V;
+	    if (fmt == DE_FORMAT_NV12)
+	      U = g2d_byte (ua + sy / 2 * us + sx / 2 * 2), V = g2d_byte (ua + sy / 2 * us + sx / 2 * 2 + 1);
+	    else
+	      U = g2d_byte (ua + sy / 2 * us + sx / 2), V = g2d_byte (va + sy / 2 * vs + sx / 2);
+	    argb = yuv_rgb (Y, U, V, bt709);
+	  }
+	g2d_put (g2d_dest_addr (da, ds, dconf, x, y), dconf, argb);
+      }
+}
+
+static void
+g2d_clear (uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+  g2d_check_memory ();
+  sim.g2d.clears++;
+  uint32_t dconf = g2d (VIVS_DE_DEST_CONFIG);
+  if ((dconf & VIVS_DE_DEST_CONFIG_COMMAND__MASK) != VIVS_DE_DEST_CONFIG_COMMAND_CLEAR)
+    bad ("2D: a DRAW_2D the model hasn't", dconf);
+  uint32_t cx1 = g2d (VIVS_DE_CLIP_BOTTOM_RIGHT) & 0x7fff, cy1 = g2d (VIVS_DE_CLIP_BOTTOM_RIGHT) >> 16 & 0x7fff;
+  for (uint32_t y = y0; y < y1 && y < cy1; y++)
+    for (uint32_t x = x0; x < x1 && x < cx1; x++)
+      g2d_put (g2d_dest_addr (g2d (VIVS_DE_DEST_ADDRESS), g2d (VIVS_DE_DEST_STRIDE), dconf, x, y), dconf,
+	       g2d (VIVS_DE_CLEAR_PIXEL_VALUE32));
+}
+
+/* the front end, from the address it was given to the END */
+static void
+g2d_run (void)
+{
+  sim.g2d.runs++;
+  uint32_t pc = g2d (VIVS_FE_COMMAND_ADDRESS);
+  if (sim.g2d.hang)
+    {
+      sim.g2d.pc = pc;
+      return;
+    }
+  for (int steps = 0; steps < 100000; steps++)
+    {
+      uint32_t *w = g2d_ptr (pc);
+      if (!w)
+	{
+	  bad ("2D: the front end ran off its stream", pc);
+	  return;
+	}
+      uint32_t op = w[0] >> 27;
+      if (op == 1)			/* LOAD_STATE */
+	{
+	  uint32_t n = (w[0] >> 16) & 0x3ff, idx = w[0] & 0xffff;
+	  n = n ? n : 1024;
+	  for (uint32_t i = 0; i < n; i++)
+	    {
+	      uint32_t reg = (idx + i) * 4, v = w[1 + i];
+	      if (reg < 0x4000)
+		sim.g2d.regs[reg / 4] = v;
+	      if (reg == VIVS_GL_PIPE_SELECT)
+		sim.g2d.pipe_2d = v == ETNA_PIPE_2D;
+	      else if (reg == VIVS_GL_FLUSH_MMU)
+		sim.g2d.mmu_flushes++;
+	      else if (reg == VIVS_GL_EVENT)
+		{
+		  sim.g2d.regs[VIVS_HI_INTR_ACKNOWLEDGE / 4] |= 1u << (v & 31);
+		  if (g2d (VIVS_HI_INTR_ENBL))
+		    sim.g2d.irq = 1;
+		}
+	      else if (reg == VIVS_DE_VR_CONFIG)
+		{
+		  if (!sim.g2d.pipe_2d)
+		    bad ("2D: a filter blit without the 2D pipe chosen", 0);
+		  g2d_vr (v);
+		}
+	    }
+	  pc += ((1 + n + 1) & ~1u) * 4;
+	}
+      else if (op == 4)			/* DRAW_2D */
+	{
+	  uint32_t n = (w[0] >> 8) & 0xff;
+	  n = n ? n : 256;
+	  for (uint32_t i = 0; i < n; i++)
+	    g2d_clear (w[2 + i * 2] & 0xffff, w[2 + i * 2] >> 16, w[3 + i * 2] & 0xffff, w[3 + i * 2] >> 16);
+	  pc += (2 + n * 2) * 4;
+	}
+      else if (op == 9)			/* STALL */
+	pc += 8;
+      else if (op == 2)			/* END */
+	{
+	  sim.g2d.ends++;
+	  sim.g2d.pc = pc;
+	  return;
+	}
+      else
+	{
+	  bad ("2D: a command the model hasn't", w[0]);
+	  return;
+	}
+    }
+  bad ("2D: a stream that never ends", pc);
+}
+
+uint32_t
+etna2d_rd (uint32_t reg)
+{
+  switch (reg)
+    {
+    case VIVS_HI_CHIP_MODEL: return 0x320;
+    case VIVS_HI_CHIP_REV: return 0x5007;
+    case VIVS_HI_CHIP_DATE: return 0x20101014;
+    case VIVS_HI_CHIP_TIME: return 0x12345678;
+    case VIVS_HI_CHIP_FEATURE: return 0xE02C7ECAu;
+    case VIVS_HI_CHIP_MINOR_FEATURE_0: return 0xC1399EFFu;
+    case VIVS_HI_CHIP_MINOR_FEATURE_1: return 0;
+    case VIVS_HI_CHIP_MINOR_FEATURE_2: return 0;
+    case VIVS_HI_CHIP_MINOR_FEATURE_3: return 0;
+    case VIVS_HI_IDLE_STATE: return sim.g2d.hang ? 0x7ffffffe : 0x7fffffff;
+    case VIVS_HI_CLOCK_CONTROL:
+      return sim.g2d.regs[reg / 4] | VIVS_HI_CLOCK_CONTROL_IDLE_3D | VIVS_HI_CLOCK_CONTROL_IDLE_2D;
+    case VIVS_HI_INTR_ACKNOWLEDGE:
+      {
+	uint32_t v = sim.g2d.regs[reg / 4];
+	sim.g2d.regs[reg / 4] = 0;
+	sim.g2d.irq = 0;
+	return v;
+      }
+    case VIVS_FE_DMA_ADDRESS: return sim.g2d.pc;
+    }
+  return reg < 0x4000 ? sim.g2d.regs[reg / 4] : 0;
+}
+
+void
+etna2d_wr (uint32_t reg, uint32_t val)
+{
+  if (reg >= 0x4000)
+    {
+      bad ("2D: a register write outside the core", reg);
+      return;
+    }
+  sim.g2d.regs[reg / 4] = val;
+  if (reg == VIVS_HI_CLOCK_CONTROL && (val & VIVS_HI_CLOCK_CONTROL_SOFT_RESET))
+    {
+      sim.g2d.resets++;
+      sim.g2d.pc = 0;
+      sim.g2d.hang = 0;
+    }
+  if (reg == VIVS_FE_COMMAND_CONTROL && (val & VIVS_FE_COMMAND_CONTROL_ENABLE))
+    g2d_run ();
+}
+
+int
+plat_2d_up (uint32_t *clock)
+{
+  if (sim.g2d.turbo)
+    return 2;
+  if (sim.g2d.no_clock)
+    return 3;
+  *clock = 1;
+  return 0;
+}
+
+void
+plat_2d_down (void)
+{
+}
+
+int
+plat_2d_irq_asserted (void)
+{
+  return sim.g2d.no_irq_status ? -1 : sim.g2d.irq;
+}

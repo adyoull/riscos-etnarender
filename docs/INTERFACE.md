@@ -327,6 +327,34 @@ RISC3D's GPU-agnostic call (RISC3D 0.16 on):
   written when `size` is 64. r1 has it anyway.
 - Reasons 10 and 11: see RESERVE and imports below (0.15).
 
+## The 2D core: 'R' 0x20, DRM_IOCTL_RISCOS_ETNA_2D (0.26)
+
+The i.MX6's GC320, for video: the first stage of RISC3D's YUV design.
+EtnaRender's own request (read and write, `struct drm_riscos_etna_2d`,
+140 bytes); no program writes a 2D stream. Off unless `*EtnaRender 2d
+on`; refused while a Turbo Graphics module is loaded, without the PU
+domain's power, or without the core's clock (turned on if off, and off
+again when EtnaRender stops). `out[]` comes back with an error too:
+out[0] is the state (1 up; 0 off; 2 Turbo Graphics has it; 3 no clock
+or power; 4 not a GC320; 5 didn't reset).
+
+| op | |
+|---|---|
+| 0 INFO | brings the core up if it can be; out[] its model, revision, features, minor features 0-3, date, time, clock. Answers 0 |
+| 1 CLEAR | dst_width x dst_height of `colour` (A8R8G8B8) at the destination |
+| 2 YUV | the source (I420 'YU12', YV12, NV12; even sizes; plane offsets and strides multiples of 8) converted to A8R8G8B8 and scaled to dst_width x dst_height (the filter blit, nearest; two passes when the height changes). BT.601, or BT.709 with flag 1. Full range (flag 2): EINVAL |
+
+The destination: a BO (dst_offset 64-byte aligned, dst_stride a multiple
+of 16, linear; flag 4 4x4-tiled with sizes multiples of 4), or the screen
+(flag 8, 32 bpp, at dst_x, dst_y, inside it). The work is done when the
+request returns (no fence). out[8] its time in microseconds, out[9] the
+interrupt register after, out[10] whether line 42 was pending before (1)
+and after (2) the acknowledge. Flags 16, 32 and 64 are the kit's
+(DE_PE_CONTROL's YUVRGB, MINOR_TILED, DE_PE_CONTROL not written).
+
+Stats words 114 2D work run, 115 timeouts, 116 refusals, 117 its
+interrupt seen.
+
 ## Time
 
 Timeouts (`struct drm_etnaviv_timespec`) are absolute, on the clock
