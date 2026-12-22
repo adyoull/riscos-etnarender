@@ -10,6 +10,10 @@ the end of its rows. 0.37 takes such a start only where the rows have
 room, and refuses the rest (-EINVAL). Parts of a picture are right with
 the chroma on any 8 bytes (kit 39).
 
+Kit 39 on 0.37, on the ARMX6: all passed (Check 22, GC320 28, Video 49,
+Source 12, Present 72, Scale 13, Waits 13, Extras 23, VPU 16), with no
+timeouts, resets or faults.
+
 ## 0.36 (22 December 2026) - where a YUV source may start, and its rows
 
 The rest of the review: what 0.33's hadn't read, and 0.34 and 0.35 again.
