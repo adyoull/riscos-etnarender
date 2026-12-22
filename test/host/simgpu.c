@@ -1125,7 +1125,7 @@ g2d_vr (uint32_t start)
   uint32_t ya = g2d (VIVS_DE_SRC_ADDRESS), ys = g2d (VIVS_DE_SRC_STRIDE);
   uint32_t ua = g2d (VIVS_DE_UPLANE_ADDRESS), us = g2d (VIVS_DE_UPLANE_STRIDE);
   uint32_t va = g2d (VIVS_DE_VPLANE_ADDRESS), vs = g2d (VIVS_DE_VPLANE_STRIDE);
-  uint32_t da = g2d (VIVS_DE_DEST_ADDRESS), ds = g2d (VIVS_DE_DEST_STRIDE);
+  uint32_t da = g2d (VIVS_DE_DEST_ADDRESS) & ~15u	/* (kit 37: the core drops the rest) */, ds = g2d (VIVS_DE_DEST_STRIDE);
   if (fmt != DE_FORMAT_YV12 && fmt != DE_FORMAT_NV12 && fmt != DE_FORMAT_A8R8G8B8)
     bad ("2D: a filter blit source format the model hasn't", fmt);
   if (vertical ? dw != sw : dh != sh)

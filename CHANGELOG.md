@@ -24,7 +24,12 @@ Kit 36 on 0.34, with the clock put right:
   28.6 ms against 39.3.
 - A waited 720p present: 6.4 ms, from 9.4 to 9.6.
 
-Kit 37: the picture and parts of it at 16 places along, both ways.
+Kit 37 on 0.35, on the ARMX6 (all passed: Check 22, GC320 28, Video 49,
+Present 72, Scale 13, Waits 13, VPU 16): the picture and parts of it at
+16 places along are right at every one; the old way was wrong at every
+one but multiples of 4 (Strada saw it too, as a comb at an odd x). All
+12 presents at the blank started at the event. A real 1080p VPU frame,
+presented and waited for: 18 ms, from 34 (kit 34).
 
 ## 0.34 (22 December 2026) - the 0.33 review's faults and speed
 
