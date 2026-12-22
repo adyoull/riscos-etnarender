@@ -1,4 +1,4 @@
-EtnaRender test kit 36 (EtnaRender 0.34, 22 December 2026)
+EtnaRender test kit 37 (EtnaRender 0.35, 22 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -176,6 +176,8 @@ each converted straight onto the screen, and one from an odd pixel.
 Its Scale test gives RISC OS's own clock beside the driver's times
 (kits 26 to 35 gave times over 9.8 ms too short), and tries the
 downwards pass first; its Waits test also waits with upcalls off.
+Kit 37 (EtnaRender 0.35) puts the picture, and parts of it, at 16
+places along, two ways, and counts the wrong pixels at each.
 
 What VPU tests (kit 29)
 

@@ -4,6 +4,6 @@
 | Imports the VPU's buffer as a player will, presents it 1:1 and scaled,
 | checks it against HWVTest's packed copy, then deletes <file> (the
 | frame given back). Appends to Results.
-RMEnsure EtnaRender 0.34 Error Run Check first
+RMEnsure EtnaRender 0.35 Error Run Check first
 WimpSlot -min 12000K -max 12000K
 Run <Obey$Dir>.EtnaCheck vpu %0 -o <Obey$Dir>.Results

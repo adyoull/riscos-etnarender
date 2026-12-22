@@ -2616,6 +2616,12 @@ test_2d_review (void)
   free (sim.user_mem);
   sim.user_mem = 0;
 
+  /* (0.35) the first present asked at the blank waits for the first event */
+  start_2d (1);
+  CHECK (present_whole (R3D_PRESENT_VSYNC, 0, 0, &a) == 0 && gpu->g2d.running < 0);
+  etna_2d_vsync (gpu);
+  CHECK (gpu->g2d.running >= 0 && gpu->stats.g2d_vsync_started == 1);
+
   /* held for a blank, and the blanks stop: the ticker starts it */
   start_2d (1);
   blanks_coming ();
@@ -2631,12 +2637,12 @@ test_2d_review (void)
   start_2d (1);
   blanks_coming ();
   CHECK (present_whole (R3D_PRESENT_VSYNC, 320, 96, &a) == 0 && gpu->g2d.count == 2 && gpu->g2d.running >= 0);
-  CHECK (gpu->stats.g2d_presents_whole == 0 && gpu->stats.g2d_presents_pieces == 1);
+  CHECK (gpu->stats.g2d_presents_whole == 1 && sim.g2d.vr_passes == 0);
   sim.g2d.hang = 1, sim.g2d.pending = 0, sim.g2d.pc = 0;
   sim.now_cs += 150;
   etna_2d_service (gpu);
   sim.g2d.hang = 0;
-  CHECK (gpu->stats.g2d_timeouts == 1 && etna_fence_done (gpu, a) && etna_fence_lost (gpu, a) && sim.g2d.blits == 0);
+  CHECK (gpu->stats.g2d_timeouts == 1 && etna_fence_done (gpu, a) && etna_fence_lost (gpu, a) && sim.g2d.runs == 0);
 
   /* a present that waits for 2D work that is lost is lost too */
   start_2d (1);

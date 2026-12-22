@@ -2780,6 +2780,51 @@ video_test (void)
       r = yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) off, 1, 0, &f);
       w = r ? 1 : (r3d_wait (f, 300), screen_vs_picture (0, Y0, TP_W - 40, TP_H, 40, 0, TP_W, TP_H, &n));
       result (!r && !w, "partly off the screen: the rest drawn");
+      if (driver_version >= 35)
+	{
+	  /* (kit 37) Where the picture goes: the whole frame, then parts of
+	     it, at each of 16 places along, every pixel against the frame's
+	     own at a round place; by the target window (0.35's way) and by
+	     moving the address (before: exp 8) */
+	  static uint32_t ref[TP_H][TP_W];
+	  r = yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) one, 1, 0, &f);
+	  if (!r)
+	    r3d_wait (f, 300);
+	  for (uint32_t y = 0; y < TP_H; y++)
+	    for (uint32_t x = 0; x < TP_W; x++)
+	      ref[y][x] = scr_px (X0 + x, Y0 + y);
+	  static const int32_t cut[5][4] = {	/* from, size */
+	    { 0, 0, TP_W, TP_H }, { 0, 0, 101, 31 }, { 32, 16, 64, 32 }, { 2, 6, 64, 32 }, { 130, 38, 57, 17 } };
+	  uint32_t worst0 = 0, y3 = Y0 + TP_H + 16;
+	  dirty (X0, y3, TP_W + 16, TP_H + 1);
+	  for (int way = 0; way < 2; way++)
+	    {
+	      sys_command (way ? "EtnaRender 2d exp 8" : "EtnaRender 2d exp 0");
+	      say ("  pixels wrong at places 0 to 15 along, %s:\n", way ? "the address moved (before 0.35)" : "by the target window");
+	      for (int c = 0; c < 5; c++)
+		{
+		  say ("    (%d,%d) %dx%d:", (int) cut[c][0], (int) cut[c][1], (int) cut[c][2], (int) cut[c][3]);
+		  for (int32_t at = 0; at < 16; at++)
+		    {
+		      int32_t pr[1][6] = { { (int32_t) X0 + at, (int32_t) y3 + (at & 1), cut[c][2], cut[c][3], cut[c][0], cut[c][1] } };
+		      uint32_t wrong = 0;
+		      r = yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) pr, 1, 0, &f);
+		      if (!r)
+			r3d_wait (f, 300);
+		      for (int32_t y = 0; y < cut[c][3]; y++)
+			for (int32_t x = 0; x < cut[c][2]; x++)
+			  wrong += r != 0 || chan_err (scr_px ((uint32_t) (pr[0][0] + x), (uint32_t) (pr[0][1] + y)),
+						       ref[cut[c][1] + y][cut[c][0] + x]) > 1;
+		      say (" %u", (unsigned) wrong);
+		      if (!way)
+			worst0 = wrong > worst0 ? wrong : worst0;
+		    }
+		  say ("\n");
+		}
+	    }
+	  sys_command ("EtnaRender 2d exp 0");
+	  result (!worst0, "the picture right wherever it goes on the screen");
+	}
       if (driver_version >= 34)
 	{
 	  /* (kit 36) at its own size in pieces that start on even pixels:
@@ -3681,7 +3726,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 36)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 37)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");

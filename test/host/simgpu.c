@@ -1117,7 +1117,8 @@ g2d_vr (uint32_t start)
   uint32_t hx = g2d (VIVS_DE_VR_SOURCE_IMAGE_HIGH) & 0xffff, hy = g2d (VIVS_DE_VR_SOURCE_IMAGE_HIGH) >> 16;
   uint32_t ox = g2d (VIVS_DE_VR_SOURCE_ORIGIN_LOW), oy = g2d (VIVS_DE_VR_SOURCE_ORIGIN_HIGH);
   uint32_t sw = hx - lx, sh = hy - ly;
-  uint32_t dw = g2d (VIVS_DE_VR_TARGET_WINDOW_HIGH) & 0xffff, dh = g2d (VIVS_DE_VR_TARGET_WINDOW_HIGH) >> 16;
+  uint32_t wx = g2d (VIVS_DE_VR_TARGET_WINDOW_LOW) & 0xffff, wy = g2d (VIVS_DE_VR_TARGET_WINDOW_LOW) >> 16;
+  uint32_t dw = (g2d (VIVS_DE_VR_TARGET_WINDOW_HIGH) & 0xffff) - wx, dh = (g2d (VIVS_DE_VR_TARGET_WINDOW_HIGH) >> 16) - wy;
   uint32_t fx = g2d (VIVS_DE_STRETCH_FACTOR_LOW) & 0x7fffffff, fy = g2d (VIVS_DE_STRETCH_FACTOR_HIGH) & 0x7fffffff;
   int vertical = (start & 3) == VIVS_DE_VR_CONFIG_START_VERTICAL_BLIT;
   int bt709 = (g2d (VIVS_DE_PE_CONTROL) & VIVS_DE_PE_CONTROL_YUV__MASK) == VIVS_DE_PE_CONTROL_YUV_709;
@@ -1177,7 +1178,7 @@ g2d_vr (uint32_t start)
 		argb = m;
 	      }
 	  }
-	g2d_put (g2d_dest_addr (da, ds, dconf, x, y), dconf, argb);
+	g2d_put (g2d_dest_addr (da, ds, dconf, wx + x, wy + y), dconf, argb);
       }
 }
 

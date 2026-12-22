@@ -423,8 +423,9 @@ EtnaRender claims on EventV and enables with OS_Byte 14 the first time
 it's asked for, and gives back at finalise): a whole-frame present that
 keeps the height is one piece of work at the blank, as is one in pieces
 at its own size from even pixels (0.34); any other converts at once into
-a buffer and copies at the blank (0.34: a changed height too; 0.33 did
-its second pass at the blank, in columns, which could tear). The GC320 then writes the picture from the top as the beam
+a buffer and copies at the blank (a
+whole one with a changed height does its pass down at once and its pass
+across, along the screen's rows, at the blank: 0.35). The GC320 then writes the picture from the top as the beam
 starts there. The
 fence is the screen work's: it passes when the picture is on the
 screen, so a player that waits for it is paced to the display. When no

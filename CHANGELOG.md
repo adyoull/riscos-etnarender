@@ -1,5 +1,31 @@
 # Changes
 
+## 0.35 (22 December 2026) - video right at any place on the screen
+
+0.34 ran on the ARMX6 (kit 36: Check 22, GC320 28, Video 47 and 1 failed,
+Present 72, Scale 13, Waits 13) and is not delivered. 0.35 is 0.34 plus:
+- **A picture goes where it should by the filter blit's target window,**
+  the destination's address left at its start. Moving the address to the
+  place, as every version since 0.26 did, gave wrong pixels when it
+  wasn't 16-byte aligned: a window not on a multiple of 4 pixels. The
+  kits had only tried round places; kit 36 tried others.
+- **A whole present that changes the height, at the blank,** does its
+  pass down first, into a buffer, and the pass across, along the screen's
+  rows, at the blank. 0.34 converted into a frame buffer and copied; this
+  saves the copy (kit 36: the same picture, in 29.9 ms for both passes at
+  1080p to 1440 x 810, against 28.7 in the usual order).
+- The first present that asks for the blank waits for the first VSync
+  event. With 0.34's quicker waits the first dozen went before it came.
+
+Kit 36 on 0.34, with the clock put right:
+- 1920 x 1080: 15.5 ms at its own size, 28.6 to 1440 x 810, 26.6 to
+  720p, 22.9 to 540p. RISC OS's clock agrees. 720p at its own size: 6.4.
+- 32-pixel columns (0.32) save 27% of a scale, not the 6% given before:
+  28.6 ms against 39.3.
+- A waited 720p present: 6.4 ms, from 9.4 to 9.6.
+
+Kit 37: the picture and parts of it at 16 places along, both ways.
+
 ## 0.34 (22 December 2026) - the 0.33 review's faults and speed
 
 0.33 ran on the ARMX6 (kit 35: Check 22, GC320 28, Video 46, Present 72,

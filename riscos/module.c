@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 34		/* 0.23 */
+#define VERSION 35		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -2163,7 +2163,7 @@ mod_command_body (int index, const char *tail, int argc)
 		m++;
 	      while (*m == ' ')
 		m++;
-	      etna_2d_scale_exp (*m >= '0' && *m <= '7' ? *m - '0' : 0);
+	      etna_2d_scale_exp (*m >= '0' && *m <= '8' ? *m - '0' : 0);
 	      return 0;
 	    }
 	  if ((t[0] | 32) == 'c' && (t[1] | 32) == 'r')	/* (0.30) "crop <mode>": the kit's */

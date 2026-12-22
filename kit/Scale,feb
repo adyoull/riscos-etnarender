@@ -4,6 +4,6 @@
 | the 1440 x 810 case (*EtnaRender 2d exp 0-7), each against the
 | usual two passes; (kit 36) RISC OS's clock beside the driver's times. Obey it with a label (e.g. "idle" or "VPU decoding") to
 | say what else was running. Appends to Results.
-RMEnsure EtnaRender 0.34 Error Run Check first
+RMEnsure EtnaRender 0.35 Error Run Check first
 WimpSlot -min 12000K -max 12000K
 Run <Obey$Dir>.EtnaCheck scale-exp -label "%*0" -o <Obey$Dir>.Results
