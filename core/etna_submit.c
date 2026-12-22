@@ -163,7 +163,8 @@ job_free (struct etna_dev *gpu, struct etna_job *job)
   etnaviv_cmdbuf_free (gpu, &job->cmdbuf);
   for (uint32_t i = 0; i < job->nbos; i++)
     etna_bo_put (gpu, job->bos[i]);
-  plat_free (job->bos);
+  if (job->bos != job->bos_in)
+    plat_free (job->bos);
   job->bos = 0;
   job->next = gpu->free_jobs;
   gpu->free_jobs = job;
@@ -492,6 +493,18 @@ sleep_unmark (struct etna_dev *gpu, int file, int slot)
   plat_irq_restore (s);
 }
 
+/* (0.34) until an interrupt, unless the fence has passed: looked at with
+   interrupts off, so one that comes after the look ends the wait at once
+   instead of being missed until the next */
+static void
+wait_for (struct etna_dev *gpu, uint32_t seq)
+{
+  unsigned s = plat_irq_off ();
+  if (!etna_fence_done (gpu, seq))
+    plat_wait ();
+  plat_irq_restore (s);
+}
+
 int
 etna_wait_fence_file (struct etna_dev *gpu, int file, uint32_t seq,
 		      const struct drm_etnaviv_timespec *timeout)
@@ -533,7 +546,8 @@ etna_wait_fence_file (struct etna_dev *gpu, int file, uint32_t seq,
       gpu->stats.sleeps_asked++;
       gpu->in_upcall[file]++;
       int taken = plat_sleep (&gpu->poll[file][slot], ends);
-      gpu->in_upcall[file]--;
+      if (gpu->in_upcall[file])		/* (0.34: the file may have closed meanwhile) */
+	gpu->in_upcall[file]--;
       if (taken)
 	{
 	  gpu->stats.sleeps_claimed++;
@@ -550,7 +564,7 @@ etna_wait_fence_file (struct etna_dev *gpu, int file, uint32_t seq,
 	  if (ends)
 	    return -ETNA_EINTR;
 	}
-      plat_wait ();
+      wait_for (gpu, seq);
     }
 }
 
@@ -570,7 +584,7 @@ etna_wait_fence (struct etna_dev *gpu, uint32_t seq, const struct drm_etnaviv_ti
 	return -ETNA_EBUSY;
       if (expired (timeout))
 	return -ETNA_ETIMEDOUT;
-      plat_wait ();
+      wait_for (gpu, seq);
     }
 }
 
@@ -706,13 +720,15 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
      listed twice) */
   if (args->nr_bos)
     {
-      job->bos = plat_alloc (args->nr_bos * sizeof (uint16_t));
+      job->bos = args->nr_bos <= ETNA_JOB_BOS ? job->bos_in : plat_alloc (args->nr_bos * sizeof (uint16_t));
       if (!job->bos)
 	{
 	  ret = -ETNA_ENOMEM;
 	  goto fail;
 	}
     }
+  /* (0.34) listed twice? Each BO is marked with this submit's number */
+  uint32_t mark = ++gpu->submit_mark ? gpu->submit_mark : ++gpu->submit_mark;
   for (u32 i = 0; i < args->nr_bos; i++)
     {
       if (bos[i].flags & ~(u32) (ETNA_SUBMIT_BO_READ | ETNA_SUBMIT_BO_WRITE))
@@ -726,12 +742,12 @@ etna_submit (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_submit *args)
 	  ret = -ETNA_EINVAL;
 	  goto fail;
 	}
-      for (u32 j = 0; j < i; j++)
-	if (job->bos[j] == bo)
-	  {
-	    ret = -ETNA_EALREADY;
-	    goto fail;
-	  }
+      if (gpu->bos[bo].mark == mark)
+	{
+	  ret = -ETNA_EALREADY;
+	  goto fail;
+	}
+      gpu->bos[bo].mark = mark;
       etna_bo_get (gpu, bo);
       job->bos[job->nbos++] = (uint16_t) bo;
     }
@@ -894,7 +910,7 @@ etna_submit_kernel (struct etna_dev *gpu, int f, const u32 *stream, u32 words,
   job->exec_state = ETNA_PIPE_3D;
   if (nbos)
     {
-      job->bos = plat_alloc (nbos * sizeof (uint16_t));
+      job->bos = nbos <= ETNA_JOB_BOS ? job->bos_in : plat_alloc (nbos * sizeof (uint16_t));
       if (!job->bos)
 	{
 	  job_free (gpu, job);

@@ -1,11 +1,11 @@
 /* plat_imx6.c: the i.MX6 under RISC OS: registers, power, clocks,
    memory and waits for the core (etna_plat.h).
 
-   NOTHING IN THIS FILE HAS RUN ON AN i.MX6 YET. The addresses, the bits
-   and the sequences are Linux's (given below); what RISC OS's i.MX6 HAL
-   has done to the same registers before this module loads isn't known,
-   so the module records what it found (*EtnaPower) and changes as
-   little as it can.
+   Run on R-Comp's ARMX6 (an i.MX6 Quad) since 13 December 2026, and on
+   no other i.MX6. The addresses, the bits and the sequences are Linux's
+   (given below); what RISC OS's i.MX6 HAL has done to the same registers
+   before this module loads differs, so the module records what it found
+   (*EtnaPower) and changes as little as it can.
 
    The GPU (Linux's arch/arm/boot/dts/nxp/imx/imx6qdl.dtsi, gpu_3d): the
    3D core's registers at &00130000 (16 KB), interrupt SPI 9, clocks
@@ -571,6 +571,7 @@ static armop_void_fn *armop_dsb;		/* (0.10) DSB_ReadWrite: see plat_barrier */
 uint32_t imx6_barrier_armop;		/* (for *EtnaRender) */
 static armop_all_fn *armop_clean_inval_all;
 static uint32_t cache_threshold;
+static int cache_threshold_given;	/* (0.34) by *EtnaRender cache */
 uint32_t imx6_cache_ranges, imx6_cache_wholes, imx6_cache_cs;
 uint32_t imx6_range_dsbs;		/* (0.19) DSBs before range operations */
 uint32_t imx6_claim_cleans, imx6_claim_clean_pages;	/* (0.19) first-claim cleans */
@@ -624,9 +625,11 @@ imx6_cache_init (void)
    HAL_CounterRead (entry 21) counts down from HAL_CounterPeriod - 1
    (entry 20) to 0 once a centisecond, at HAL_CounterRate (entry 19)
    ticks a second; the routines are found once with OS_Hardware 1 and
-   called directly. plat_ticks turns the count into one that goes up and
-   wraps at the period's multiple below 2^32, so a difference of less
-   than a centisecond is right whatever wraps between. If the HAL gives
+   called directly. plat_ticks turns the count into one that goes up.
+   (0.34) Whole periods between two looks are counted with the
+   centisecond clock, which goes up once a period: until then a span
+   longer than a period lost all but the last part of one (the 2D
+   core's 1080p times: 27 ms was given as 7.8). If the HAL gives
    none of these, or their numbers don't agree, there is no fine clock.
    (0.19) A period trimmed within a tenth of rate/100 is accepted. */
 
@@ -636,7 +639,7 @@ imx6_cache_init (void)
 unsigned call_hal (unsigned arg, void *routine, unsigned sb);
 static void *hal_counter_read;
 static unsigned hal_counter_sb, hal_counter_period, hal_ticks_ms;
-static uint32_t ticks_last, ticks_base;
+static uint32_t ticks_last, ticks_base, ticks_cs;
 
 static unsigned
 hal_value (unsigned entry)
@@ -668,6 +671,7 @@ imx6_ticks_init (void)
   hal_counter_period = period;
   hal_ticks_ms = rate / 1000;
   ticks_last = call_hal (0, hal_counter_read, hal_counter_sb);
+  ticks_cs = plat_time_cs ();
   ticks_base = 0;
 }
 
@@ -678,22 +682,32 @@ plat_ticks_per_ms (void)
 }
 
 /* The counter's ticks so far, as a count going up: each look adds what
-   went by since the last (one wrap of the period at most can be seen,
-   so looks must come at least once a centisecond for longer spans to
-   be right: they are only used for steps shorter than that). Interrupts
-   off for the look, as the interrupt's own calls may look too. */
+   went by since the last. Interrupts off for the look, as the
+   interrupt's own calls may look too. The counter starts a new period
+   just before the centisecond clock's interrupt moves that on: between
+   the two (interrupts off, a few microseconds) the count seems to go
+   back, and a period is added. (After more than one period, in just
+   those microseconds, it can be a period short: rare, and only the
+   statistics' times are made of these.) */
 uint32_t
 plat_ticks (void)
 {
   if (!hal_ticks_ms)
     return 0;
   unsigned s = plat_irq_off ();
+  uint32_t cs = plat_time_cs ();
   uint32_t c = call_hal (0, hal_counter_read, hal_counter_sb);
-  uint32_t gone = c <= ticks_last ? ticks_last - c : ticks_last + hal_counter_period - c;
+  uint32_t periods = cs - ticks_cs, gone;
+  if (c <= ticks_last)
+    gone = periods * hal_counter_period + (ticks_last - c);
+  else
+    gone = (periods ? periods : 1) * hal_counter_period - (c - ticks_last);
   ticks_last = c;
+  ticks_cs = cs;
   ticks_base += gone;
+  uint32_t t = ticks_base;
   plat_irq_restore (s);
-  return ticks_base;
+  return t;
 }
 
 /* (0.11) *EtnaRender cache <KB>: from what size the whole cache is
@@ -711,6 +725,7 @@ imx6_cache_threshold (int set, uint32_t bytes)
     {
       /* (0.12) 0: as at load, the kernel's clamped (it says 4 GB on the
 	 ARMX6, which would mean never the whole cache) */
+      cache_threshold_given = bytes != 0;	/* (0.34) */
       cache_threshold = bytes ? bytes : imx6_cache_kernel_threshold;
       if (!cache_threshold || (!bytes && cache_threshold > (16u << 20)))
 	cache_threshold = 1u << 20;
@@ -724,6 +739,24 @@ plat_cache_ok (void)
   return !imx6_no_cached && armop_clean_inval_range && armop_clean_inval_all;
 }
 
+/* (0.34) A cached buffer's clean: the whole cache from the threshold up,
+   or from where that costs less than half what the range does by address
+   (measured at load; the other half is for what everyone then has to read
+   back in, and for a cache with more to write than was measured). On the
+   ARMX6 that is about 490 KB. A threshold given to *EtnaRender cache is
+   kept to exactly */
+static struct plat_clean_cost clean_cost;
+static int
+whole_is_best (uint32_t bytes)
+{
+  if (bytes >= cache_threshold)
+    return 1;
+  if (cache_threshold_given || !clean_cost.measured)
+    return 0;
+  uint64_t ns = clean_cost.range_ns + (((uint64_t) bytes * clean_cost.kb_ns) >> 10);
+  return ns >= 2 * (uint64_t) clean_cost.whole_ns;
+}
+
 void
 plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)
 {
@@ -731,7 +764,7 @@ plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)
   if (!plat_cache_ok () || !bytes)
     return;
   uint32_t t0 = plat_time_cs ();
-  if (bytes >= cache_threshold)
+  if (whole_is_best (bytes))
     {
       armop_clean_inval_all ();
       imx6_cache_wholes++;
@@ -851,7 +884,7 @@ plat_cache_clean_inval_irq (struct etna_dev *gpu, const void *p, uint32_t bytes)
   (void) gpu;
   if (!plat_cache_ok () || !bytes)
     return;
-  if (bytes >= cache_threshold)
+  if (whole_is_best (bytes))
     {
       armop_clean_inval_all ();
       imx6_cache_wholes++;
@@ -1192,8 +1225,8 @@ plat_irq_restore (unsigned cpsr)
     __asm__ volatile ("cpsie i" ::: "memory");
 }
 
-/* Waits for an interrupt (the GPU's, or the 100 Hz timer's) with
-   interrupts on. */
+/* Waits for an interrupt (the GPU's, or the 100 Hz timer's), and lets it
+   be taken. */
 int imx6_no_wfi;
 uint32_t imx6_area_mb = 256;
 uint32_t imx6_area_clamp;
@@ -1201,10 +1234,13 @@ uint32_t imx6_area_clamp;
 void
 plat_wait (void)
 {
+  /* (0.34) WFI with interrupts off ends when one is pending, which is
+     then taken as they come on: one that came just before the WFI isn't
+     missed, and a caller that looked with them off can't lose one either */
   unsigned s = plat_irq_off ();
-  __asm__ volatile ("cpsie i" ::: "memory");
   if (!imx6_no_wfi)
     __asm__ volatile ("dsb sy\n\twfi" ::: "memory");
+  __asm__ volatile ("cpsie i\n\tisb" ::: "memory");
   if (s & 0x80)
     __asm__ volatile ("cpsid i" ::: "memory");
 }
@@ -1420,9 +1456,18 @@ etna2d_wr (uint32_t reg, uint32_t val)
    named in Geminus's manual), Geminus itself (which loads its own GC320
    driver from !GemConfig's Drivers when it finds one), or Turbo Graphics.
    (0.33) IMXGC320 and Geminus added: the earlier names were guesses */
+static int no_other_2d;			/* (0.34) looked, and there was none; asked again when a module starts */
+void
+imx6_modules_changed (void)
+{
+  no_other_2d = 0;
+}
+
 static int
 turbo_graphics_loaded (void)
 {
+  if (no_other_2d)
+    return 0;
   static const char names[][16] = { "IMXGC320", "Geminus", "TurboGraphics", "TurboGfx", "Turbo", "RCompTurbo",
 				    "GC320" };
   for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
@@ -1431,6 +1476,7 @@ turbo_graphics_loaded (void)
       if (!swix_regs (OS_Module, &r))
 	return 1;
     }
+  no_other_2d = 1;
   return 0;
 }
 
@@ -1457,8 +1503,7 @@ plat_2d_up (uint32_t *clock)
       g2d_clock_ours = 1;
     }
   *clock = g2d_clock_ours ? 2 : 1;
-  /* its interrupt masked: nothing here claims it, and the kit only
-     looks at whether it's pending */
+  /* its interrupt masked until it's claimed (plat_2d_irq_claim) */
   if (!g2d_irq_masked)
     {
       regs r = {{ GPU2D_IRQ, 0, 0, 0, 0, 0, 0, 0, 0, HAL_IRQDISABLE }};	/* OS_Hardware 0 */

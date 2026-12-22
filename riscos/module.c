@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 33		/* 0.23 */
+#define VERSION 34		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -588,6 +588,7 @@ ticker_c (void)
       etna_pctr_sample (dev);
     }
   etna_sleep_deadlines (dev);
+  etna_2d_tick (dev);			/* (0.34) */
   if (!callback_pending && !in_call && etna_pool_ahead_due (dev))
     {
       regs r = {{ (unsigned) callback_entry, (unsigned) private_word }};
@@ -1270,7 +1271,14 @@ mod_service (regs *r)
 	counters_select (0, 0, 0);
       for (int f = 0; f < ETNA_MAX_FILES; f++)
 	if (dev->files[f].used && dev->files[f].owner && dev->files[f].owner == r->r[2])
-	  etna_close (dev, f);
+	  {
+	    /* (0.34) killed inside a wait's OS_UpCall 6: those calls never
+	       come back to say they're over */
+	    int left = dev->in_upcall[f];
+	    in_call = in_call > left ? in_call - left : 0;
+	    dev->in_upcall[f] = 0;
+	    etna_close (dev, f);
+	  }
       break;
     case 0xE3:				/* (0.15) Service_PagesUnsafe64 */
       if (inited)
@@ -1294,13 +1302,20 @@ mod_service (regs *r)
       /* presents' edges still to come were for this screen: dropped
 	 (the program's next frame draws the new one) */
       if (inited)
-	etna_present_edges_drop (dev);
+	{
+	  etna_present_edges_drop (dev);
+	  etna_2d_mode_change (dev);	/* (0.34) nor the 2D core's */
+	}
       break;
     case 0x45:				/* Service_PreReset: no more interrupts */
       if (inited)
-	gpu_write (dev, VIVS_HI_INTR_ENBL, 0);
+	{
+	  gpu_write (dev, VIVS_HI_INTR_ENBL, 0);
+	  etna_2d_quiet (dev);		/* (0.34) the 2D core's too */
+	}
       break;
     case 0xDA:				/* Service_ModulePostInit: r2 -> title */
+      imx6_modules_changed ();		/* (0.34) perhaps another GC320 driver */
       {
 	const char *t = (const char *) r->r[2], *want = "RISC3D";
 	int i = 0;
@@ -1763,6 +1778,14 @@ write_clean_cost (void)
   newline ();
 }
 
+static void
+line (const char *label, uint32_t v)
+{
+  write0 (label);
+  write_dec (v);
+  newline ();
+}
+
 /* (0.26) the 2D core */
 static void
 write_2d (void)
@@ -1830,14 +1853,8 @@ write_2d (void)
       write0 (" events seen");
       newline ();
     }
-}
-
-static void
-line (const char *label, uint32_t v)
-{
-  write0 (label);
-  write_dec (v);
-  newline ();
+  if (st->g2d_presents_direct)
+    line ("  pieces straight on:  ", st->g2d_presents_direct);	/* (0.34) */
 }
 
 static void
@@ -2146,7 +2163,7 @@ mod_command_body (int index, const char *tail, int argc)
 		m++;
 	      while (*m == ' ')
 		m++;
-	      etna_2d_scale_exp (*m >= '0' && *m <= '5' ? *m - '0' : 0);
+	      etna_2d_scale_exp (*m >= '0' && *m <= '7' ? *m - '0' : 0);
 	      return 0;
 	    }
 	  if ((t[0] | 32) == 'c' && (t[1] | 32) == 'r')	/* (0.30) "crop <mode>": the kit's */

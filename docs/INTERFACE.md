@@ -421,16 +421,19 @@ YUV format takes `flags` VSYNC (1). The work that writes the screen
 waits in the 2D queue for the next VSync event (RISC OS event 4, which
 EtnaRender claims on EventV and enables with OS_Byte 14 the first time
 it's asked for, and gives back at finalise): a whole-frame present that
-keeps the height is one piece of work at the blank; one that changes
-the height does its first pass at once and the second (into the screen)
-at the blank; a present in pieces converts at once and copies at the
-blank. The GC320 then writes the picture from the top as the beam
-starts there, which it outruns (3-10 ms against a 13-17 ms frame). The
+keeps the height is one piece of work at the blank, as is one in pieces
+at its own size from even pixels (0.34); any other converts at once into
+a buffer and copies at the blank (0.34: a changed height too; 0.33 did
+its second pass at the blank, in columns, which could tear). The GC320 then writes the picture from the top as the beam
+starts there. The
 fence is the screen work's: it passes when the picture is on the
 screen, so a player that waits for it is paced to the display. When no
 VSync event has come in the last 5 cs (a display driver that raises
 none), the work starts at once. Stats 130 VSYNC presents, 131 their
-screen work started at the event, 132 started at once (no events).
+screen work started at the event, 132 started at once (no events), 133
+(0.34) presents whose pieces each went straight onto the screen.
+(0.34) If work it needs is lost, so is it: -EIO from the wait. Before a
+mode change, screen work not begun is dropped and its fence passes.
 A driver before 0.33 gives -EOPNOTSUPP (95): present again without
 VSYNC. RGB presents still refuse VSYNC.
 

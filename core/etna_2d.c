@@ -32,7 +32,7 @@
    attic/test2d/filterblt2d_fromplanar.c (the GC320 on an i.MX6). Its
    kernel here is the identity (each output pixel is the nearest
    source pixel's), so a frame at its own size comes out exactly
-   converted; a smoother kernel for scaling can come later. */
+   converted; scaling can ask for the bilinear one (0.27). */
 
 #include "etna.h"
 #include "linux/state_2d.xml.h"
@@ -285,6 +285,16 @@ job_ended (struct etna_dev *gpu, struct g2d_job *j, int lost)
 
 static uint32_t us_since (uint32_t t0);
 
+/* work has ended (interrupts off): said to whoever waits for it */
+static void
+tell (struct etna_dev *gpu)
+{
+  etna_pub_done (gpu);
+  etna_pump (gpu);			/* (0.29) 3D jobs held for it */
+  if (gpu->sleepers)
+    etna_sleep_wake (gpu, -1);
+}
+
 /* (0.33) the display's VSync event (interrupts off): the work waiting
    for the blank starts now */
 void
@@ -309,35 +319,42 @@ runnable (const struct etna2d *g)
 }
 
 /* the oldest waiting piece of work started, if the core is free and its
-   in-fence has passed (interrupts off) */
+   in-fence has passed (interrupts off). (0.34) None while RISC OS moves
+   pages an import uses (gpu->hold), as for the 3D core */
 void
 etna_2d_kick (struct etna_dev *gpu)
 {
   struct etna2d *g = &gpu->g2d;
-  if (!runnable (g) || g->running >= 0)
+  int ended = 0;
+  if (!runnable (g) || g->running >= 0 || gpu->hold)
     return;
   for (uint32_t n = 0; n < g->count; n++)
     {
       struct g2d_job *j = job_at (g, n);
       if (j->state != 1)
 	continue;
-      if (j->in_fence)
+      if (j->skip)
 	{
-	  if (etna_fence_lost (gpu, j->in_fence))
-	    {
-	      job_ended (gpu, j, 1);	/* (what it was to show was lost) */
-	      continue;
-	    }
-	  if (!etna_fence_done (gpu, j->in_fence))
-	    return;			/* (in order: nothing behind it goes first) */
+	  job_ended (gpu, j, 0);	/* (0.34) nowhere to draw it now */
+	  ended = 1;
+	  continue;
 	}
+      if ((j->after && etna_fence_lost (gpu, j->after)) || (j->in_fence && etna_fence_lost (gpu, j->in_fence)))
+	{
+	  job_ended (gpu, j, 1);	/* (what it was to show was lost) */
+	  ended = 1;
+	  continue;
+	}
+      if (j->in_fence && !etna_fence_done (gpu, j->in_fence))
+	break;				/* (in order: nothing behind it goes first) */
       /* (0.33) timed to the blank: held until the VSync event, while the
 	 events are coming (one in the last 5 cs); started at once if they
-	 aren't, so a display that gives none never stalls video */
+	 aren't, so a display that gives none never stalls video (0.34:
+	 the ticker looks too) */
       if (j->at_vsync && !g->vsync_now)
 	{
 	  if (g->vsyncs && plat_time_cs () - g->last_vsync_cs <= 5)
-	    return;
+	    break;
 	  gpu->stats.g2d_vsync_none++;
 	}
       else if (j->at_vsync)
@@ -359,8 +376,10 @@ etna_2d_kick (struct etna_dev *gpu)
       etna2d_wr (VIVS_FE_COMMAND_ADDRESS, etnaviv_cmdbuf_get_va (gpu, &j->cmd));
       etna2d_wr (VIVS_FE_COMMAND_CONTROL, VIVS_FE_COMMAND_CONTROL_ENABLE
 		 | VIVS_FE_COMMAND_CONTROL_PREFETCH ((j->words + 1) / 2));	/* (64-bit words) */
-      return;
+      break;
     }
+  if (ended)
+    tell (gpu);				/* (0.34) */
 }
 
 static uint32_t
@@ -396,10 +415,7 @@ running_ended (struct etna_dev *gpu, uint32_t ack)
   job_ended (gpu, j, 0);
   g->running = -1;
   etna_2d_kick (gpu);
-  etna_pub_done (gpu);
-  etna_pump (gpu);			/* (0.29) 3D jobs held for it */
-  if (gpu->sleepers)
-    etna_sleep_wake (gpu, -1);
+  tell (gpu);
 }
 
 /* the running work at its END and the core idle */
@@ -448,10 +464,7 @@ etna_2d_service (struct etna_dev *gpu)
 	if (job_at (g, n)->state != 3)
 	  job_ended (gpu, job_at (g, n), 1);
       g->running = -1;
-      etna_pub_done (gpu);
-      etna_pump (gpu);			/* (0.29) 3D jobs held for it */
-      if (gpu->sleepers)
-	etna_sleep_wake (gpu, -1);
+      tell (gpu);
     }
   else if (g->running >= 0)
     {
@@ -469,10 +482,7 @@ etna_2d_service (struct etna_dev *gpu)
 	  else
 	    g->state = 5;
 	  etna_2d_kick (gpu);
-	  etna_pub_done (gpu);
-	  etna_pump (gpu);			/* (0.29) 3D jobs held for it */
-	  if (gpu->sleepers)
-	    etna_sleep_wake (gpu, -1);
+	  tell (gpu);
 	}
     }
   else
@@ -486,12 +496,76 @@ etna_2d_service (struct etna_dev *gpu)
       for (int k = 0; k < 4; k++)
 	if (j->bo[k] > 0)
 	  etna_bo_put (gpu, j->bo[k]);
-      memset (j, 0, sizeof *j);
+      /* (0.34) cleared and taken out of the queue in one: an interrupt
+	 between saw a waiting piece of work numbered 0, and published
+	 everything as done */
       st = plat_irq_off ();
+      memset (j, 0, sizeof *j);
       g->head = (g->head + 1) % G2D_JOBS;
       g->count--;
       plat_irq_restore (st);
     }
+}
+
+/* (0.34) */
+int
+etna_2d_poll (struct etna_dev *gpu)
+{
+  struct etna2d *g = &gpu->g2d;
+  if (!runnable (g) || g->running < 0)
+    return 0;
+  if (at_end (gpu))
+    running_ended (gpu, etna2d_rd (VIVS_HI_INTR_ACKNOWLEDGE));
+  return g->running >= 0;
+}
+
+/* (0.34) Work held for a blank that isn't coming (the display off, or
+   changing mode) goes even when no program calls; and work whose
+   interrupt couldn't be claimed is seen to end */
+void
+etna_2d_tick (struct etna_dev *gpu)
+{
+  struct etna2d *g = &gpu->g2d;
+  if (!g->count)
+    return;
+  if (g->running < 0)
+    etna_2d_kick (gpu);
+  else if (!g->irq_claimed)
+    etna_2d_poll (gpu);
+}
+
+/* (0.34) The screen mode is about to change: work queued to draw on the
+   old screen isn't run (its fence passes when its turn comes: the
+   program's next frame draws the new one), and what's drawing now ends
+   first (a fifth of a second at most) */
+void
+etna_2d_mode_change (struct etna_dev *gpu)
+{
+  struct etna2d *g = &gpu->g2d;
+  unsigned st = plat_irq_off ();
+  for (uint32_t n = 0; n < g->count; n++)
+    if (job_at (g, n)->state == 1 && job_at (g, n)->screen)
+      job_at (g, n)->skip = 1;
+  etna_2d_kick (gpu);
+  plat_irq_restore (st);
+  for (int looks = 0; looks < 200000; looks++)
+    {
+      st = plat_irq_off ();
+      int busy = g->running >= 0 && g->jobs[g->running].screen && etna_2d_poll (gpu)
+	&& g->jobs[g->running].screen;
+      plat_irq_restore (st);
+      if (!busy)
+	break;
+      plat_udelay (1);
+    }
+}
+
+/* (0.34) */
+void
+etna_2d_quiet (struct etna_dev *gpu)
+{
+  if (gpu->g2d.hw_up)
+    etna2d_wr (VIVS_HI_INTR_ENBL, 0);
 }
 
 int
@@ -523,10 +597,13 @@ etna_2d_oldest_pending (struct etna_dev *gpu)
 }
 
 /* a piece of work queued: its stream copied in, its buffers held.
-   -> *seq. Waits (a second at most) for room when the queue is full. */
+   -> *seq. Waits (a second at most) for room when the queue is full.
+   (0.34) how: SUB_x; after: 2D work it needs (lost if that's lost) */
+#define SUB_VSYNC 1u			/* started at the display's blank */
+#define SUB_SCREEN 2u			/* it writes the screen */
 static int
 submit (struct etna_dev *gpu, struct g2d_stream *s, const int *bos, int nbos, uint32_t in_fence,
-	uint32_t *seq)
+	uint32_t how, uint32_t after, uint32_t *seq)
 {
   struct etna2d *g = &gpu->g2d;
   if (s->overflow)
@@ -537,7 +614,11 @@ submit (struct etna_dev *gpu, struct g2d_stream *s, const int *bos, int nbos, ui
      wait for (g->dep), and the caller's if it's the 3D core's (a 2D
      one is kept by the queue's order) */
   if (in_fence && etna_2d_fence_state (gpu, in_fence) >= 0)
-    in_fence = 0;
+    {
+      if (!after)
+	after = in_fence;		/* (0.34: but lost with it) */
+      in_fence = 0;
+    }
   if (g->dep && (!in_fence || (int32_t) (g->dep - in_fence) > 0))
     in_fence = g->dep;
   g->dep = 0;
@@ -565,8 +646,9 @@ submit (struct etna_dev *gpu, struct g2d_stream *s, const int *bos, int nbos, ui
 	j->bo[k] = bos[k];
       }
   j->in_fence = in_fence;
-  j->at_vsync = g->next_vsync;		/* (0.33) */
-  g->next_vsync = 0;
+  j->after = after;
+  j->at_vsync = (how & SUB_VSYNC) != 0;	/* (0.33) */
+  j->screen = (how & SUB_SCREEN) != 0;
   if (j->at_vsync && !g->vsync_claimed)
     g->vsync_claimed = plat_vsync_claim (1);
   unsigned st = plat_irq_off ();
@@ -702,16 +784,17 @@ static uint32_t crop_x, crop_y;
 static int crop_origin_mode;
 
 /* (0.31) kit 32's experiments with a scale that changes the height
-   (*EtnaRender 2d exp <n>): 0 two passes through an A8R8G8B8 buffer (as
-   0.30); 1 the one-pass blit; 2 the one-pass blit with DE_DEST_CONFIG's
+   (*EtnaRender 2d exp <n>): 0 two passes through an A8R8G8B8 buffer; 1 the one-pass blit; 2 the one-pass blit with DE_DEST_CONFIG's
    ONE_PASS_FILTER_BLT command; 3 two passes through a YUY2 buffer; 4 and
-   5 two passes, the vertical one in 16- or 32-pixel columns */
+   5 two passes, the vertical one in 16- or 32-pixel columns; 6 in the
+   hardware's own; (0.34) 7 the vertical pass first, so the last one goes
+   along the rows */
 static int scale_exp;
 
 void
 etna_2d_scale_exp (int mode)
 {
-  scale_exp = mode >= 0 && mode <= 6 ? mode : 0;
+  scale_exp = mode >= 0 && mode <= 7 ? mode : 0;
 }
 
 void
@@ -722,8 +805,9 @@ etna_2d_crop_mode (int mode)
 
 /* one filter-blit pass: source (format, planes) -> destination, through
    the video rasterizer */
+enum { VR_ACROSS, VR_DOWN, VR_ONE, VR_DOWN_FIRST, VR_ACROSS_LAST };
 static void
-vr_pass (struct g2d_stream *s, int vertical, uint32_t src_format, uint32_t y_addr, uint32_t y_stride,
+vr_pass (struct g2d_stream *s, int how, uint32_t src_format, uint32_t y_addr, uint32_t y_stride,
 	 uint32_t u_addr, uint32_t u_stride, uint32_t v_addr, uint32_t v_stride, uint32_t src_w, uint32_t src_h,
 	 uint32_t dst_addr, uint32_t dst_stride, uint32_t dst_config, uint32_t dst_w, uint32_t dst_h)
 {
@@ -739,7 +823,8 @@ vr_pass (struct g2d_stream *s, int vertical, uint32_t src_format, uint32_t y_add
   load (s, VIVS_DE_DEST_STRIDE, dst_stride);
   load (s, VIVS_DE_DEST_ROTATION_CONFIG, 0);
   load (s, VIVS_DE_DEST_CONFIG, dst_config);
-  uint32_t x0 = vertical == 1 ? 0 : crop_x, y0 = vertical == 1 ? 0 : crop_y;
+  int second = how == VR_DOWN || how == VR_ACROSS_LAST;	/* (from the middle buffer: all of it) */
+  uint32_t x0 = second ? 0 : crop_x, y0 = second ? 0 : crop_y;
   int origin = x0 | y0 ? crop_origin_mode == 0 : 0;
   load (s, VIVS_DE_VR_SOURCE_IMAGE_LOW, VIVS_DE_VR_SOURCE_IMAGE_LOW_LEFT (x0) | VIVS_DE_VR_SOURCE_IMAGE_LOW_TOP (y0));
   load (s, VIVS_DE_VR_SOURCE_IMAGE_HIGH, VIVS_DE_VR_SOURCE_IMAGE_HIGH_RIGHT (x0 + src_w)
@@ -750,8 +835,8 @@ vr_pass (struct g2d_stream *s, int vertical, uint32_t src_format, uint32_t y_add
   load (s, VIVS_DE_VR_TARGET_WINDOW_HIGH, VIVS_DE_VR_TARGET_WINDOW_HIGH_RIGHT (dst_w)
 	| VIVS_DE_VR_TARGET_WINDOW_HIGH_BOTTOM (dst_h));
   /* (0.31) 2: the one-pass blit (kit 32's experiment) */
-  load (s, VIVS_DE_VR_CONFIG, vertical == 2 ? VIVS_DE_VR_CONFIG_START_ONE_PASS_BLIT
-	: vertical ? VIVS_DE_VR_CONFIG_START_VERTICAL_BLIT : VIVS_DE_VR_CONFIG_START_HORIZONTAL_BLIT);
+  load (s, VIVS_DE_VR_CONFIG, how == VR_ONE ? VIVS_DE_VR_CONFIG_START_ONE_PASS_BLIT
+	: how == VR_DOWN || how == VR_DOWN_FIRST ? VIVS_DE_VR_CONFIG_START_VERTICAL_BLIT : VIVS_DE_VR_CONFIG_START_HORIZONTAL_BLIT);
 }
 
 /* ---- the operations ---- */
@@ -781,17 +866,6 @@ describe (struct etna_dev *gpu, struct drm_riscos_etna_2d *a)
   a->out[DRM_RISCOS_2D_OUT_DATE] = g->date;
   a->out[DRM_RISCOS_2D_OUT_TIME] = g->time;
   a->out[DRM_RISCOS_2D_OUT_CLOCK] = g->clock;
-}
-
-/* (0.33) a second stream's room, for a present split at the blank */
-static uint32_t *
-scratch2 (struct etna_dev *gpu)
-{
-  static uint32_t *p;
-  (void) gpu;
-  if (!p)
-    p = plat_alloc (G2D_SCRATCH_WORDS * 4);
-  return p;
 }
 
 /* a YUV source, checked: planes inside the BO, even sizes */
@@ -840,11 +914,6 @@ yuv_source (struct etna_dev *gpu, int f, uint32_t handle, uint32_t fourcc, uint3
   return 0;
 }
 
-/* the conversion (and scaling) of a whole source to dw x dh at dst:
-   one pass when the height is the same, else across into the middle
-   buffer and down. The kernel: the identity at the same size (exact),
-   else bilinear or the identity (nearest). -> the middle BO used (0:
-   none), or -errno */
 /* the filter blit's state for a w x h source scaled to dw x dh */
 static void
 vr_setup (struct g2d_stream *s, uint32_t w, uint32_t h, uint32_t dw, uint32_t dh, int two, uint32_t flags)
@@ -876,55 +945,67 @@ vr_setup (struct g2d_stream *s, uint32_t w, uint32_t h, uint32_t dw, uint32_t dh
   load_n (s, VIVS_DE_FILTER_KERNEL (0), kernel, FB_DWORDS);
 }
 
-/* s2 (0.33): with a height change, the second pass (the one that writes
-   dst) goes there instead, for a present timed to the blank */
+/* what the middle buffer takes (0: none) */
+static uint32_t
+mid_bytes (uint32_t w, uint32_t h, uint32_t dw, uint32_t dh)
+{
+  if (dh == h)
+    return 0;
+  if (scale_exp == 7)
+    return ((w + 7) & ~7u) * 4 * dh;
+  return ((dw + 7) & ~7u) * 4 * h;
+}
+
+/* the conversion (and scaling) of a whole source to dw x dh at dst:
+   one pass when the height is the same, else across into the middle
+   buffer (at mid, or a temporary one of its own if that's 0) and down.
+   The kernel: the identity at the same size (exact), else bilinear or
+   the identity (nearest). -> the middle BO used (0: none), or -errno */
 static int
 emit_convert (struct etna_dev *gpu, struct g2d_stream *s, const struct yuv_src *src, uint32_t dst,
-	      uint32_t dstride, uint32_t dconfig, uint32_t dw, uint32_t dh, uint32_t flags, struct g2d_stream *s2)
+	      uint32_t dstride, uint32_t dconfig, uint32_t dw, uint32_t dh, uint32_t flags, uint32_t mid)
 {
-  uint32_t w = src->w, h = src->h, mid = 0;
+  uint32_t w = src->w, h = src->h;
   int two = dh != h, mbo = 0;
   uint32_t mstride = ((dw + 7) & ~7u) * 4;
-  if (two)
+  const uint32_t mconfig = VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8)
+    | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB);
+  if (two && !mid)
     {
-      mbo = temp_buffer (gpu, mstride * h);
+      mbo = temp_buffer (gpu, mid_bytes (w, h, dw, dh));
       if (mbo < 0)
 	return mbo;
       mid = etna_bo_iova (gpu, mbo);
     }
   vr_setup (s, w, h, dw, dh, two, flags);
-  if (s2 && two)
-    {
-      /* (0.33) a present timed to the display's blank: the first pass
-	 (into the middle buffer) in this stream, and the one that writes
-	 the screen in s2, its own stream (set up again) */
-      vr_pass (s, 0, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h,
-	       mid, mstride, VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8)
-	       | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB), dw, h);
-      vr_setup (s2, w, h, dw, dh, two, flags);
-      vr_pass (s2, 1, DE_FORMAT_A8R8G8B8, mid, mstride, 0, 0, 0, 0, dw, h, dst, dstride, dconfig, dw, dh);
-    }
-  else if (two && (scale_exp == 1 || scale_exp == 2))
-    vr_pass (s, 2, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h, dst, dstride,
+  if (two && (scale_exp == 1 || scale_exp == 2))
+    vr_pass (s, VR_ONE, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h, dst, dstride,
 	     dconfig | (scale_exp == 2 ? VIVS_DE_DEST_CONFIG_COMMAND_ONE_PASS_FILTER_BLT : 0), dw, dh);
   else if (two && scale_exp == 3)
     {
       /* YUY2 between the passes: 2 bytes a pixel (the buffer is the
 	 A8R8G8B8 one's size, so there's room) */
       uint32_t ystride = ((dw + 15) & ~15u) * 2;
-      vr_pass (s, 0, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h,
+      vr_pass (s, VR_ACROSS, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h,
 	       mid, ystride, VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_YUY2), dw, h);
-      vr_pass (s, 1, DE_FORMAT_YUY2, mid, ystride, 0, 0, 0, 0, dw, h, dst, dstride, dconfig, dw, dh);
+      vr_pass (s, VR_DOWN, DE_FORMAT_YUY2, mid, ystride, 0, 0, 0, 0, dw, h, dst, dstride, dconfig, dw, dh);
+    }
+  else if (two && scale_exp == 7)
+    {
+      mstride = ((w + 7) & ~7u) * 4;
+      vr_pass (s, VR_DOWN_FIRST, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h,
+	       mid, mstride, mconfig, w, dh);
+      vr_pass (s, VR_ACROSS_LAST, DE_FORMAT_A8R8G8B8, mid, mstride, 0, 0, 0, 0, w, dh, dst, dstride, dconfig,
+	       dw, dh);
     }
   else if (two)
     {
-      vr_pass (s, 0, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h,
-	       mid, mstride, VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8)
-	       | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB), dw, h);
-      vr_pass (s, 1, DE_FORMAT_A8R8G8B8, mid, mstride, 0, 0, 0, 0, dw, h, dst, dstride, dconfig, dw, dh);
+      vr_pass (s, VR_ACROSS, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h,
+	       mid, mstride, mconfig, dw, h);
+      vr_pass (s, VR_DOWN, DE_FORMAT_A8R8G8B8, mid, mstride, 0, 0, 0, 0, dw, h, dst, dstride, dconfig, dw, dh);
     }
   else
-    vr_pass (s, 0, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h,
+    vr_pass (s, VR_ACROSS, src->format, src->y, src->ys, src->u, src->cs, src->v, src->cs, w, h,
 	     dst, dstride, dconfig, dw, dh);
   return mbo;
 }
@@ -1094,7 +1175,7 @@ op_clear (struct etna_dev *gpu, int f, struct drm_riscos_etna_2d *a, uint32_t si
   finish (&s);
   uint32_t seq;
   int bos[1] = { bo };
-  r = submit (gpu, &s, bos, 1, in_fence, &seq);
+  r = submit (gpu, &s, bos, 1, in_fence, a->flags & DRM_RISCOS_2D_F_DST_SCREEN ? SUB_SCREEN : 0, 0, &seq);
   if (r)
     return r;
   if (bo > 0)
@@ -1130,7 +1211,7 @@ op_yuv (struct etna_dev *gpu, int f, struct drm_riscos_etna_2d *a, uint32_t size
   finish (&s);
   uint32_t seq;
   int bos[3] = { src.bo, dbo, mbo };
-  r = submit (gpu, &s, bos, 3, in_fence, &seq);
+  r = submit (gpu, &s, bos, 3, in_fence, a->flags & DRM_RISCOS_2D_F_DST_SCREEN ? SUB_SCREEN : 0, 0, &seq);
   if (r)
     return r;
   if (dbo > 0)
@@ -1230,104 +1311,83 @@ etna_2d_present_r3d (struct etna_dev *gpu, int f, const struct r3d_present *b, u
   uint32_t flags = (b->flags & R3D_PRESENT_BT709 ? DRM_RISCOS_2D_F_BT709 : 0)
     | (b->flags & R3D_PRESENT_BILINEAR ? DRM_RISCOS_2D_F_BILINEAR : 0);
   struct g2d_stream s = { scratch (gpu), 0, G2D_SCRATCH_WORDS, 0 };
-  /* (0.33) the second stream: the part that writes the screen, when it
-     waits for the blank and something comes before it */
-  struct g2d_stream s2 = { vsync ? scratch2 (gpu) : 0, 0, G2D_SCRATCH_WORDS, 0 };
-  if (!s.p || (vsync && !s2.p))
+  if (!s.p)
     return -ETNA_ENOMEM;
   begin (&s);
-  int bos[4] = { src.bo, 0, 0, 0 }, bos2[4] = { 0, 0, 0, 0 }, split = 0;
-  if (n == 1 && rc[0][4] == 0 && rc[0][5] == 0 && (uint32_t) rc[0][2] == sw && (uint32_t) rc[0][3] == sh)
+  int bos[3] = { src.bo, 0, 0 }, fbo = 0;
+  uint32_t seq, frame = 0, fstride = ((sw + 7) & ~7u) * 4;
+  const uint32_t at_blank = vsync ? SUB_VSYNC : 0;
+  int scaled = sw != src.w || sh != src.h;
+  int whole = n == 1 && rc[0][4] == 0 && rc[0][5] == 0 && (uint32_t) rc[0][2] == sw && (uint32_t) rc[0][3] == sh;
+  int even = !scaled;
+  for (uint32_t i = 0; i < n && even; i++)
+    even = !((rc[i][4] | rc[i][5]) & 1);
+  if (whole && !(vsync && sh != src.h))
     {
-      /* the whole frame on the screen: converted straight onto it */
-      split = vsync && sh != src.h;	/* (one pass: the whole of it at the blank) */
-      if (split)
-	begin (&s2);
+      /* the whole frame on the screen: converted straight onto it.
+	 (0.34) Not when it's timed to the blank and the height changes:
+	 the last pass then goes down the screen a column at a time, so
+	 it can't keep ahead of the beam; it goes through the frame
+	 buffer, and the copy along the rows starts at the blank */
       int mbo = emit_convert (gpu, &s, &src, scr + (uint32_t) rc[0][1] * sstride + (uint32_t) rc[0][0] * 4,
-			      sstride, sconfig, sw, sh, flags, split ? &s2 : 0);
+			      sstride, sconfig, sw, sh, flags, 0);
       if (mbo < 0)
 	return mbo;
       bos[1] = mbo;
-      bos2[0] = mbo;
       gpu->stats.g2d_presents_whole++;
+    }
+  else if (even)
+    {
+      /* (0.34) at its own size, in pieces that start on even pixels (the
+	 chroma's): each converted straight onto the screen, with no
+	 frame buffer and nothing converted that isn't seen */
+      vr_setup (&s, src.w, src.h, sw, sh, 0, flags);
+      for (uint32_t i = 0; i < n; i++)
+	{
+	  crop_x = (uint32_t) rc[i][4], crop_y = (uint32_t) rc[i][5];
+	  vr_pass (&s, VR_ACROSS, src.format, src.y, src.ys, src.u, src.cs, src.v, src.cs, (uint32_t) rc[i][2],
+		   (uint32_t) rc[i][3], scr + (uint32_t) rc[i][1] * sstride + (uint32_t) rc[i][0] * 4, sstride,
+		   sconfig, (uint32_t) rc[i][2], (uint32_t) rc[i][3]);
+	}
+      crop_x = crop_y = 0;
+      gpu->stats.g2d_presents_pieces++;
+      gpu->stats.g2d_presents_direct++;
     }
   else
     {
-      /* part of it (a window partly covered or off the screen): the
-	 whole frame converted into the frame buffer, then each piece
-	 copied from it */
-      uint32_t fstride = ((sw + 7) & ~7u) * 4;
-      int fbo, mbo;
-      /* (two middle buffers at once: the frame here, and the scaling
-	 pass's own) */
-      fbo = temp_buffer (gpu, fstride * sh + (sh != src.h ? ((sw + 7) & ~7u) * 4 * src.h : 0));
+      /* part of a scaled one (a window partly covered or off the
+	 screen): the whole frame converted into the frame buffer (the
+	 scaling's middle buffer after it, in the same BO), then each
+	 piece copied from it */
+      fbo = temp_buffer (gpu, fstride * sh + mid_bytes (src.w, src.h, sw, sh));
       if (fbo < 0)
 	return fbo;
-      uint32_t frame = etna_bo_iova (gpu, fbo);
-      /* the scaling pass's buffer after the frame, in the same BO */
-      if (sh != src.h)
-	{
-	  uint32_t mstride = ((sw + 7) & ~7u) * 4;
-	  uint32_t kernel[FB_DWORDS];
-	  if ((flags & DRM_RISCOS_2D_F_BILINEAR))
-	    bilinear_kernel (kernel);
-	  else
-	    identity_kernel (kernel);
-	  uint32_t mid = frame + fstride * sh;
-	  de_common (&s);
-	  load (&s, VIVS_DE_CLIP_TOP_LEFT, 0);
-	  load (&s, VIVS_DE_CLIP_BOTTOM_RIGHT, 0);
-	  load (&s, VIVS_DE_SRC_SIZE, 0);
-	  load (&s, VIVS_DE_SRC_ORIGIN, 0);
-	  load (&s, VIVS_DE_PE_CONTROL, flags & DRM_RISCOS_2D_F_BT709 ? VIVS_DE_PE_CONTROL_YUV_709 : 0);
-	  load (&s, VIVS_DE_VR_CONFIG_EX, 0);
-	  load (&s, VIVS_DE_STRETCH_FACTOR_LOW,
-		VIVS_DE_STRETCH_FACTOR_LOW_X (sw > 1 ? ((src.w - 1) << 16) / (sw - 1) : 1u << 16));
-	  load (&s, VIVS_DE_STRETCH_FACTOR_HIGH,
-		VIVS_DE_STRETCH_FACTOR_HIGH_Y (sh > 1 ? ((src.h - 1) << 16) / (sh - 1) : 1u << 16));
-	  load_n (&s, VIVS_DE_FILTER_KERNEL (0), kernel, FB_DWORDS);
-	  vr_pass (&s, 0, src.format, src.y, src.ys, src.u, src.cs, src.v, src.cs, src.w, src.h,
-		   mid, mstride, VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8)
-		   | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB), sw, src.h);
-	  vr_pass (&s, 1, DE_FORMAT_A8R8G8B8, mid, mstride, 0, 0, 0, 0, sw, src.h, frame, fstride,
-		   VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8) | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB),
-		   sw, sh);
-	  mbo = fbo;
-	}
-      else
-	{
-	  mbo = emit_convert (gpu, &s, &src, frame, fstride, VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8)
-			      | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB), sw, sh, flags, 0);
-	  if (mbo < 0)
-	    return mbo;
-	}
+      frame = etna_bo_iova (gpu, fbo);
+      emit_convert (gpu, &s, &src, frame, fstride, VIVS_DE_DEST_CONFIG_FORMAT (DE_FORMAT_A8R8G8B8)
+		    | VIVS_DE_DEST_CONFIG_SWIZZLE (DE_SWIZZLE_ARGB), sw, sh, flags, frame + fstride * sh);
       bos[1] = fbo;
-      bos[2] = mbo > 0 ? mbo : 0;
-      /* (0.33) timed to the blank: the copies to the screen are their
-	 own piece of work, after the conversion */
-      split = vsync;
-      if (split)
-	begin (&s2);
-      emit_blits (split ? &s2 : &s, frame, fstride, scr, sstride, sconfig, scr_w, scr_h, (const int32_t (*)[6]) rc,
-		  n);
-      bos2[0] = fbo;
       gpu->stats.g2d_presents_pieces++;
+      if (vsync)
+	{
+	  /* (0.33) timed to the blank: the conversion goes now, and the
+	     copies to the screen are their own piece of work. (0.34) That
+	     needs this one: if it's lost, so is that */
+	  finish (&s);
+	  r = submit (gpu, &s, bos, 2, in_fence, 0, 0, &seq);
+	  if (r)
+	    return r;
+	  gpu->bos[src.bo].last_seq = seq;
+	  s.n = 0;
+	  begin (&s);
+	  bos[0] = fbo, bos[1] = 0;
+	  in_fence = seq;
+	}
+      emit_blits (&s, frame, fstride, scr, sstride, sconfig, scr_w, scr_h, (const int32_t (*)[6]) rc, n);
     }
   finish (&s);
-  uint32_t seq;
-  gpu->g2d.next_vsync = vsync && !split;
-  r = submit (gpu, &s, bos, 3, in_fence, &seq);
+  r = submit (gpu, &s, bos, 2, in_fence, SUB_SCREEN | at_blank, 0, &seq);
   if (r)
     return r;
-  if (split)
-    {
-      /* (in the queue's order after the first: no in-fence of its own) */
-      finish (&s2);
-      gpu->g2d.next_vsync = 1;
-      r = submit (gpu, &s2, bos2, 1, 0, &seq);
-      if (r)
-	return r;
-    }
   if (vsync)
     gpu->stats.g2d_vsync_presents++;
   gpu->bos[src.bo].last_seq = seq;
@@ -1424,7 +1484,7 @@ etna_2d_convert_r3d (struct etna_dev *gpu, int f, struct r3d_convert *c, uint32_
   finish (&s);
   uint32_t seq;
   int bos[3] = { src.bo, dbo, mbo };
-  r = submit (gpu, &s, bos, 3, b.in_fence, &seq);
+  r = submit (gpu, &s, bos, 3, b.in_fence, 0, 0, &seq);
   if (r)
     return r;
   gpu->bos[dbo].last_write_seq = gpu->bos[dbo].last_seq = seq;
@@ -1490,6 +1550,8 @@ etna_2d_fini (struct etna_dev *gpu)
   if (g->hw_up && g->state != 2 && g->state != 3)
     {
       unsigned st = plat_irq_off ();
+      if (g->running >= 0)
+	reset (gpu);			/* (0.34) still going: stopped before its memory goes */
       etna2d_wr (VIVS_HI_INTR_ENBL, 0);
       (void) etna2d_rd (VIVS_HI_INTR_ACKNOWLEDGE);
       plat_irq_restore (st);

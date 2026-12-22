@@ -456,7 +456,7 @@ etna_fini (struct etna_dev *gpu)
   plat_irq_restore (s);
   for (int f = 0; f < ETNA_MAX_FILES; f++)
     etna_close (gpu, f);
+  etna_2d_fini (gpu);			/* (0.26); (0.34) before the screen is unmapped */
   etna_present_fini (gpu);
-  etna_2d_fini (gpu);			/* (0.26) */
   etna_bo_fini (gpu);
 }

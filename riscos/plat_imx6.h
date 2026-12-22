@@ -60,4 +60,5 @@ void imx6_ticks_init (void);
 int imx6_clean_cost_measure (void);	/* (0.24) a present clean's costs, measured: 1, or 0 (the defaults) */
 void imx6_pub_free (void);		/* (0.15) the published fences' area goes */
 
+void imx6_modules_changed (void);	/* (0.34) a module has started or gone */
 #endif

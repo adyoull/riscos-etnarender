@@ -78,7 +78,7 @@ enum { ST_JOBS, ST_IRQS, ST_IRQS_EMPTY, ST_EVENTS, ST_TIMEOUTS, ST_RESETS, ST_RE
        ST_G2D_CONVERTS = 121 /* 0.29 on */, ST_JOBS_HELD_2D,
        ST_G2D_TIMED = 123 /* 0.32 on */, ST_G2D_WAIT_US, ST_G2D_WAIT_MAX, ST_G2D_RUN_US, ST_G2D_RUN_MAX,
        ST_G2D_BEHIND, ST_G2D_HELD_3D, ST_G2D_VSYNC_PRESENTS /* 0.33 on */, ST_G2D_VSYNC_STARTED,
-       ST_G2D_VSYNC_NONE };
+       ST_G2D_VSYNC_NONE, ST_G2D_PRESENTS_DIRECT /* 0.34 */ };
 
 static FILE *out;
 static int file, passed, failed;
@@ -2780,6 +2780,35 @@ video_test (void)
       r = yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) off, 1, 0, &f);
       w = r ? 1 : (r3d_wait (f, 300), screen_vs_picture (0, Y0, TP_W - 40, TP_H, 40, 0, TP_W, TP_H, &n));
       result (!r && !w, "partly off the screen: the rest drawn");
+      if (driver_version >= 34)
+	{
+	  /* (kit 36) at its own size in pieces that start on even pixels:
+	     each straight onto the screen; odd places and sizes there. Then
+	     an odd start: through the frame buffer */
+	  uint32_t d0 = stats[ST_G2D_PRESENTS_DIRECT], y2 = Y0 + TP_H + 16;
+	  int32_t ev[4][6] = {
+	    { (int32_t) X0 + 1, (int32_t) y2, 101, 30, 0, 0 },
+	    { (int32_t) X0 + 3, (int32_t) y2 + 33, 57, 31, 2, 32 },
+	    { (int32_t) X0 + 130, (int32_t) y2 + 5, 90, 17, 130, 6 },
+	    { (int32_t) X0 + 133, (int32_t) y2 + 40, 7, 9, 134, 40 },
+	  };
+	  uint32_t bad[4], all = 0, nn;
+	  dirty (X0, y2, TP_W, TP_H + 8);
+	  r = yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) ev, 4, 0, &f);
+	  if (!r)
+	    r3d_wait (f, 300);
+	  for (int k = 0; k < 4; k++)
+	    all += bad[k] = r ? 1 : screen_vs_picture ((uint32_t) ev[k][0], (uint32_t) ev[k][1], (uint32_t) ev[k][2],
+						       (uint32_t) ev[k][3], (uint32_t) ev[k][4], (uint32_t) ev[k][5],
+						       TP_W, TP_H, &nn);
+	  say ("  four pieces at the frame's own size: answer %d, pixels more than 4 out: %u %u %u %u\n", r,
+	       (unsigned) bad[0], (unsigned) bad[1], (unsigned) bad[2], (unsigned) bad[3]);
+	  result (!r && !all && stats[ST_G2D_PRESENTS_DIRECT] - d0 == 1, "... each converted straight onto the screen");
+	  int32_t od[1][6] = { { (int32_t) X0, (int32_t) y2, 99, 40, 1, 3 } };
+	  r = yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) od, 1, 0, &f);
+	  w = r ? 1 : (r3d_wait (f, 300), screen_vs_picture (X0, y2, 99, 40, 1, 3, TP_W, TP_H, &n));
+	  result (!r && !w && stats[ST_G2D_PRESENTS_DIRECT] - d0 == 1, "a piece from an odd pixel: through the frame buffer");
+	}
       /* an in-fence: a 3D clear of the source's Y plane first? (the
 	 source is the CPU's here: a 2D job's fence instead) */
       a.dst_handle = qh[3], a.flags = DRM_RISCOS_2D_F_ASYNC;
@@ -3181,6 +3210,19 @@ waits_test (void)
   t1 = now_cs ();
   say ("  %d presents, each waited for (DRM_ETNAVIV_WAIT_FENCE): %u cs (%u us each)\n", N, t1 - t0,
        (t1 - t0) * 10000u / N);
+  /* 5 (kit 36): the same as 3 with no OS_UpCall 6: EtnaRender's own
+     wait alone. The difference is the UpCall's handler's */
+  sys_command ("EtnaRender upcalls off");
+  t0 = now_cs ();
+  for (int k = 0; k < N; k++)
+    {
+      fails += yuv_present (sh, &a, 0, 0, 0, (const int32_t (*)[6]) one, 1, 0, &f) != 0;
+      r3d_wait (f, 300);
+    }
+  t1 = now_cs ();
+  sys_command ("EtnaRender upcalls on");
+  say ("  %d presents, each waited for with *EtnaRender upcalls off: %u cs (%u us each)\n", N, t1 - t0,
+       (t1 - t0) * 10000u / N);
   timed = stats[ST_G2D_TIMED];
   say ("  in all: %u pieces timed, on the core %u us each (longest %u), waiting to start %u us each (longest %u)\n",
        (unsigned) timed, timed ? (unsigned) (stats[ST_G2D_RUN_US] / timed) : 0u, (unsigned) stats[ST_G2D_RUN_MAX],
@@ -3198,10 +3240,12 @@ waits_test (void)
 
 /* n conversions, each waited for (the 'R' 0x20 request's own time):
    best and mean in us; 0 or the request's answer */
+static uint32_t scale_wall;		/* us each by RISC OS's clock, waits and all */
 static int
 scale_time (struct drm_riscos_etna_2d *a, int n, uint32_t *best, uint32_t *mean)
 {
   uint64_t sum = 0;
+  unsigned t0 = now_cs ();		/* (kit 36) RISC OS's clock beside the driver's own times */
   *best = ~0u;
   for (int k = 0; k < n; k++)
     {
@@ -3213,6 +3257,7 @@ scale_time (struct drm_riscos_etna_2d *a, int n, uint32_t *best, uint32_t *mean)
       *best = us < *best ? us : *best;
     }
   *mean = (uint32_t) (sum / (uint64_t) n);
+  scale_wall = (now_cs () - t0) * 10000u / (unsigned) n;
   return 0;
 }
 
@@ -3239,7 +3284,7 @@ scale_test (int experiments, const char *label)
       return;
     }
   static const uint32_t size[][2] = { { 1920, 1080 }, { 1440, 1080 }, { 1440, 810 }, { 1280, 720 }, { 960, 540 } };
-  say ("  case            to memory: best / mean us    to the screen: best / mean us   (10 each, bilinear)\n");
+  say ("  case            to memory: best / mean us    to the screen: best / mean us   by RISC OS's clock, memory / screen (10 each, bilinear)\n");
   int fails = 0;
   if (screen_ok)
     dirty (0, 0, 1920, 1080);
@@ -3250,13 +3295,15 @@ scale_test (int experiments, const char *label)
       a.dst_handle = dh, a.dst_stride = size[k][0] * 4, a.dst_width = size[k][0], a.dst_height = size[k][1];
       a.dst_x = a.dst_y = 0;
       int r1 = scale_time (&a, 10, &b1, &m1), r2 = -1;
+      uint32_t wall1 = scale_wall;
       if (screen_ok)
 	{
 	  a.flags |= DRM_RISCOS_2D_F_DST_SCREEN;
 	  r2 = scale_time (&a, 10, &b2, &m2);
 	}
-      say ("  %4u x %4u     %s%6u / %6u          %s%6u / %6u\n", (unsigned) size[k][0], (unsigned) size[k][1],
-	   r1 ? "!" : " ", (unsigned) b1, (unsigned) m1, r2 ? "!" : " ", (unsigned) b2, (unsigned) m2);
+      say ("  %4u x %4u     %s%6u / %6u          %s%6u / %6u     %6u / %6u\n", (unsigned) size[k][0], (unsigned) size[k][1],
+	   r1 ? "!" : " ", (unsigned) b1, (unsigned) m1, r2 ? "!" : " ", (unsigned) b2, (unsigned) m2,
+	   (unsigned) wall1, screen_ok ? (unsigned) scale_wall : 0u);
       fails += r1 != 0 || (screen_ok && r2 != 0);
     }
   result (!fails, "every case converted");
@@ -3264,12 +3311,12 @@ scale_test (int experiments, const char *label)
     {
       /* 1920 x 1080 -> 1440 x 810: 0.30's way, kept, then each
 	 experiment against it */
-      static const char *const exp_name[7] = { "two passes, A8R8G8B8 between (0.32: 32-pixel columns)", "the one-pass blit",
+      static const char *const exp_name[8] = { "two passes, A8R8G8B8 between (0.32: 32-pixel columns)", "the one-pass blit",
 	"the one-pass blit, ONE_PASS_FILTER_BLT command", "two passes, YUY2 between",
 	"two passes, vertical in 16-pixel columns", "two passes, vertical in 32-pixel columns",
-	"two passes, the hardware's own columns (0.30)" };
+	"two passes, the hardware's own columns (0.30)", "two passes, down first, then along the rows (0.34)" };
       uint32_t *ref = malloc (1440 * 810 * 4);
-      for (int x = 0; ref && x < 7; x++)
+      for (int x = 0; ref && x < (driver_version >= 34 ? 8 : 6); x++)
 	{
 	  char cmd[32];
 	  snprintf (cmd, sizeof cmd, "EtnaRender 2d exp %d", x);
@@ -3308,9 +3355,9 @@ scale_test (int experiments, const char *label)
 		  }
 	      r = scale_time (&a, 10, &best, &mean);
 	    }
-	  say ("  exp %d, %s: answer %d%s; %u of 1166400 pixels more than 8 from 0.30's (worst %u); best %u us, mean %u us\n",
+	  say ("  exp %d, %s: answer %d%s; %u of 1166400 pixels more than 8 from 0.30's (worst %u); best %u us, mean %u us; %u by RISC OS's clock\n",
 	       x, exp_name[x], r, stats[ST_G2D_TIMEOUTS] != g0 ? " (timed out: the core reset)" : "",
-	       (unsigned) over8, (unsigned) worst, (unsigned) best, (unsigned) mean);
+	       (unsigned) over8, (unsigned) worst, (unsigned) best, (unsigned) mean, (unsigned) scale_wall);
 	}
       free (ref);
       sys_command ("EtnaRender 2d exp 0");
@@ -3634,7 +3681,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 35)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 36)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");

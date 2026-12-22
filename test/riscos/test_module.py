@@ -1356,7 +1356,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 33 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 34 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1861,7 +1861,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.33: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.34: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2700,7 +2700,14 @@ def presents():
     # (0.33) another GC320 driver loaded (Geminus, R-Comp's IMXGC320): state 2
     for other in ("Geminus", "IMXGC320"):
         saved = set(m.modules)
+        ioctl(mod, f, req2d, b"\0" * 140)      # (0.34) looked: none there
         m.modules = saved | {other}
+        # (0.34) looked for again when a module has started, not before
+        m.uc.mem_write(SCRATCH + 0x5000, other.encode() + b"\0")
+        looks = len(m.module_lookups)
+        r, dd = ioctl(mod, f, req2d, b"\0" * 140)
+        check(struct.unpack("<35I", dd)[19] != 2 and len(m.module_lookups) == looks, "(0.34) no lookups in between")
+        m.call(mod.base + mod.service, {1: 0xDA, 2: SCRATCH + 0x5000, 12: m.pw})
         r, dd = ioctl(mod, f, req2d, b"\0" * 140)
         o2 = struct.unpack("<35I", dd)
         check(r == 0 and o2[19] == 2, "(0.33) %s loaded: INFO's state 2 (%d %d)" % (other, r, o2[19]))

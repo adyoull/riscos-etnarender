@@ -134,6 +134,7 @@ struct etnaviv_cmdbuf
   u8 allocated;
 };
 
+#define ETNA_JOB_BOS 64
 struct etna_job
 {
   struct etna_job *next;
@@ -145,7 +146,8 @@ struct etna_job
   int16_t file;
   uint32_t first_cs;			/* when it became the oldest job */
   struct etnaviv_cmdbuf cmdbuf;
-  uint16_t *bos;			/* BOs held (references), nbos of them */
+  uint16_t *bos;			/* BOs held (references), nbos of them: bos_in, or claimed */
+  uint16_t bos_in[ETNA_JOB_BOS];	/* (0.34) room for most jobs' (no memory claim a submit) */
   uint32_t nbos;
   uint32_t wait_2d;			/* (0.29) held until this 2D work has ended */
 };
@@ -163,6 +165,7 @@ struct etna_bo
   uint32_t cpu_stale_seq;		/* (0.09) last_write_seq when the CPU's copy was last made right */
   uint32_t cpu_prep_op;			/* (0.11) the last CPU_PREP's op (Linux's last_cpu_prep_op) */
   uint32_t handle;			/* (0.15) its handle in its file (0: none, a driver's own) */
+  uint32_t mark;			/* (0.34) the last submit that listed it (gpu->submit_mark) */
   /* (0.15) a program's own memory (GEM_USERPTR, RISC3D_Import): the
      area's pages first.. give it GPU addresses only (never claimed or
      mapped for the CPU); the GPU's MMU points them at pa[] */
@@ -299,6 +302,7 @@ struct etna_stats
   uint32_t g2d_vsync_presents;		/* (0.33, word 130) YUV presents with VSYNC */
   uint32_t g2d_vsync_started;		/* (131) their screen work started at the blank */
   uint32_t g2d_vsync_none;		/* (132) ... started at once: no VSync events coming */
+  uint32_t g2d_presents_direct;		/* (0.34, word 133) presents in pieces, each straight onto the screen */
 };
 
 /* (0.13) A present's ragged edges, copied by the CPU once its job has
@@ -416,6 +420,7 @@ struct etna_dev
   struct etna_job *head, *tail;
   struct etna_job jobs[ETNA_MAX_JOBS];
   struct etna_job *free_jobs;
+  uint32_t submit_mark;			/* (0.34) a number for each submit, for its BOs' marks */
   uint32_t kernel_wait_2d;		/* (0.29) a present's 2D in-fence, for its jobs (etna_submit_kernel) */
   volatile int fault;			/* the handler saw an MMU exception */
   uint32_t watch_seq, watch_cs, watch_first_cs;	/* the hang watch */
@@ -459,6 +464,9 @@ struct etna_dev
       uint32_t t0, cs0, irqs0;
       uint32_t tq;			/* (0.32) ticks when it was made */
       uint8_t at_vsync;			/* (0.33) started at the display's blank */
+      uint8_t screen;			/* (0.34) it writes the screen */
+      uint8_t skip;			/* (0.34) the screen it was for has gone: ended when its turn comes */
+      uint32_t after;			/* (0.34) 2D work it needs: lost if that's lost */
       uint32_t us, ack, irqs;		/* how it went */
     } jobs[8];
     uint32_t head, count;		/* the oldest, how many */
@@ -469,7 +477,6 @@ struct etna_dev
     int hw_up;
     uint32_t dep;			/* (0.29) the 3D job the work being made waits for (its buffers') */
     /* (0.33) presents timed to the blank */
-    int next_vsync;			/* the work being made waits for it */
     int vsync_now;			/* in the VSync event */
     int vsync_claimed;			/* EventV claimed, event 4 on */
     uint32_t vsyncs, last_vsync_cs;	/* events seen; when the last came */				/* (0.27) brought up and reset once: its registers safe to touch */
@@ -728,6 +735,10 @@ struct r3d_convert;
 void etna_2d_crop_mode (int mode);
 void etna_2d_scale_exp (int mode);
 void etna_2d_vsync (struct etna_dev *gpu);	/* (0.33) the VSync event */	/* (0.31) kit 32's */	/* (0.30) the kit's: how a convert's part is given to the VR */
+int etna_2d_poll (struct etna_dev *gpu);	/* (0.34) a look at the running work: 1 still running (interrupts off) */
+void etna_2d_tick (struct etna_dev *gpu);	/* (0.34) from the 5 cs ticker, interrupts off */
+void etna_2d_mode_change (struct etna_dev *gpu);	/* (0.34) the screen is about to go */
+void etna_2d_quiet (struct etna_dev *gpu);	/* (0.34) its interrupt off, for a reset of the machine */
 int etna_2d_convert_r3d (struct etna_dev *gpu, int f, struct r3d_convert *c, uint32_t *fence);	/* (0.29) reason 16 */
 int etna_2d_available (struct etna_dev *gpu);	/* the 2D core can be used now: 1 */
 /* etna_present.c: the screen as a 2D destination (its GPU address, mapped) */

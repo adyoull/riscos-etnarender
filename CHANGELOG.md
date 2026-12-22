@@ -1,5 +1,59 @@
 # Changes
 
+## 0.34 (22 December 2026) - the 0.33 review's faults and speed
+
+0.33 ran on the ARMX6 (kit 35: Check 22, GC320 28, Video 46, Present 72,
+Scale 13, Waits 13, all passed) and is not delivered. A review of the
+whole driver followed; 0.34 is what it found, put right.
+
+Faults:
+- **Times over 9.8 ms were too short.** The fine clock (0.16) comes from
+  a counter that starts again every period (9,800 us on the ARMX6), and a
+  span longer than that lost whole periods. Every 2D core time given for
+  1080p since 0.26 was wrong; 720p at its own size was right. Whole
+  periods are now counted with the centisecond clock.
+- **The 2D core stops while RISC OS moves an import's pages,** as the 3D
+  core has since 0.15: work running ends first, and none starts until
+  the pages are safe.
+- **A scaled present timed to the blank could tear:** its last pass went
+  down the screen in columns. It now goes through the frame buffer, and
+  a copy along the rows starts at the blank.
+- Work held for a blank that isn't coming is started from the ticker; it
+  waited for the next request before.
+- Work that needs other 2D work (the copy after a conversion, a 2D
+  in-fence) is lost with it (-EIO), not run and called done.
+- Before a screen mode change, 2D work queued for the old screen is
+  dropped (its fence passes) and any drawing now ends first.
+- A VSYNC present refused for lack of room no longer makes the next piece
+  of work wait for the blank.
+- Ended 2D work is taken from the queue in one step: an interrupt in the
+  middle published every fence as done.
+- Work ended without running (a lost in-fence) wakes whoever waits for it.
+- A task killed inside a GPU wait no longer makes the next program with
+  its file number poll, or stops memory being claimed ahead.
+- At the module's end the 2D core is stopped if it's still going, before
+  its memory and the screen's mapping go. Service_PreReset turns its
+  interrupt off too.
+- `*EtnaRender 2d exp 6` was taken as 0.
+
+Speed:
+- A wait looks at the fence with interrupts off and sleeps from there, so
+  an interrupt just after the look ends it at once.
+- A submit claims no memory for its list of buffers (up to 64), and finds
+  one listed twice by a mark instead of comparing every pair.
+- A cached buffer's clean does the whole cache where that is under half
+  the cost by address (about 490 KB on the ARMX6, from 1 MB before). A
+  threshold given to `*EtnaRender cache` is still kept to.
+- A YUV present at the frame's own size in pieces that start on even
+  pixels converts each piece straight onto the screen, with no frame
+  buffer. Stats word 133 counts them.
+- The other GC320 drivers are looked for once, and again when a module
+  starts, not at every present.
+
+Kit 36: RISC OS's clock beside the driver's times (Scale), a down-first
+scale (`2d exp 7`), the pieces above (Video), waits with upcalls off
+(Waits). The model has a test for each fault it can show.
+
 ## 0.33 (21 December 2026) - stepping aside for Geminus and IMXGC320; YUV presents at the blank
 
 0.32 ran on the ARMX6 (kit 34: Check 22/22, GC320 28/28, Video 45/45)

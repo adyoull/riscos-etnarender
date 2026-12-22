@@ -548,6 +548,7 @@ etna_pages_unsafe (struct etna_dev *gpu, const uint32_t *pa, uint32_t n)
       int busy = 0;
       for (struct etna_job *job = gpu->head; job; job = job->next)
 	busy |= !job->done && job->event >= 0;
+      busy |= etna_2d_poll (gpu);	/* (0.34) the 2D core too */
       plat_irq_restore (s);
       if (!busy)
 	return 1;
@@ -592,6 +593,7 @@ etna_pages_safe (struct etna_dev *gpu)
   gpu->hold = 0;
   unsigned s = plat_irq_off ();
   etna_pump (gpu);
+  etna_2d_kick (gpu);			/* (0.34) */
   plat_irq_restore (s);
 }
 
@@ -695,6 +697,7 @@ etna_open (struct etna_dev *gpu, uint32_t owner)
 	  return -ETNA_ENOMEM;
 	file->used = 1;
 	file->owner = owner;
+	gpu->in_upcall[f] = 0;		/* (0.34: a task killed in a wait left it up) */
 	return f;
       }
   return -ETNA_ENOSPC;

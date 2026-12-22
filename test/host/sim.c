@@ -3,9 +3,11 @@
 
    SPDX-License-Identifier: GPL-2.0-only
    Copyright (c) 2026 Andrew Youll */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include "simgpu.h"
 #include "risc3d/r3d_present.h"
 #include "../../kit/src/mesa/rs_states.h"
@@ -2530,6 +2532,192 @@ test_present_in_fence (void)
   CHECK (sim.errors == 0);
 }
 
+/* (0.34) the 0.33 review's faults in the 2D core's queue */
+static int32_t *low_rects;		/* (RISC3D's block has 32-bit pointers) */
+static uint32_t yuv_h;
+static int gf;
+
+static void
+start_2d (int defer)
+{
+  static int before;
+  if (before++)
+    etna_fini (gpu);
+  start ();
+  CHECK (etna_init (gpu) == 0);
+  gf = etna_open (gpu, 1);
+  screen (640, 480, 2560, 4, 1, 0, 0);
+  gpu->g2d.enabled = 1;
+  uint32_t *c;
+  yuv_h = new_bo (gf, 256 * 96, &c);
+  for (uint32_t i = 0; i < 256 * 96; i++)
+    ((uint8_t *) c)[i] = i < 256 * 64 ? (uint8_t) (16 + (i * 7 + i / 256 * 13) % 220) : 0x80;
+  sim.g2d.defer = sim.g2d.on_wait_only = defer;
+}
+
+static int
+yuv_present (uint32_t flags, uint32_t sw, uint32_t sh, uint32_t n, uint32_t in_fence, uint32_t *fence)
+{
+  struct r3d_present b = { 72, yuv_h, R3D_FORMAT_YU12, 0, 256, 256, 64,
+    flags | (sw ? R3D_PRESENT_SCALE : 0) | (in_fence ? R3D_PRESENT_IN_FENCE : 0), sw, sh, n,
+    (uint32_t) (uintptr_t) low_rects, in_fence, 0, 128, 0, 256 * 64, 256 * 64 + 128 * 32 };
+  return etna_2d_present_r3d (gpu, gf, &b, 72, fence);
+}
+
+static int
+present_whole (uint32_t flags, uint32_t sw, uint32_t sh, uint32_t *fence)
+{
+  int32_t r[6] = { 0, 0, sw ? (int32_t) sw : 256, sh ? (int32_t) sh : 64, 0, 0 };
+  memcpy (low_rects, r, sizeof r);
+  return yuv_present (flags, sw, sh, 1, 0, fence);
+}
+
+static int
+seen_done (uint32_t seq)
+{
+  etna_2d_service (gpu);
+  return etna_fence_done (gpu, seq);
+}
+
+static void
+blanks_coming (void)
+{
+  gpu->g2d.vsyncs = 1;
+  gpu->g2d.last_vsync_cs = sim.now_cs;
+}
+
+static void
+test_2d_review (void)
+{
+  uint32_t a = 0, b = 0;
+  low_rects = mmap (0, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+  CHECK (low_rects != MAP_FAILED);
+
+  /* pages an import uses are moving: nothing starts till they're safe */
+  start_2d (0);
+  gpu->hold = 1;
+  CHECK (present_whole (0, 0, 0, &a) == 0 && sim.g2d.runs == 0 && !etna_fence_done (gpu, a));
+  etna_pages_safe (gpu);
+  CHECK (sim.g2d.runs == 1 && seen_done (a));
+  /* ... and work already running ends before they move */
+  start_2d (1);
+  sim.user_mem = aligned_alloc (ETNA_PAGE, SIM_USER_BYTES);
+  memset (sim.user_mem, 0x80, SIM_USER_BYTES);
+  memset (sim.user_pa, 0, sizeof sim.user_pa);
+  struct drm_etnaviv_gem_userptr up = { (uintptr_t) sim.user_mem, 256 * 96, ETNA_USERPTR_READ, 0 };
+  CHECK (etna_ioctl (gpu, gf, IOC (RW, DRM_ETNAVIV_GEM_USERPTR, up), &up) == 0 && up.handle);
+  yuv_h = up.handle;
+  CHECK (present_whole (0, 0, 0, &a) == 0 && gpu->g2d.running >= 0);
+  uint32_t pa = SIM_USER_PA;
+  sim.g2d.on_wait_only = 0;		/* (it ends while that waits) */
+  CHECK (etna_pages_unsafe (gpu, &pa, 1) == 1 && gpu->g2d.running < 0 && etna_fence_done (gpu, a));
+  etna_pages_safe (gpu);
+  close_bo (gf, up.handle);
+  free (sim.user_mem);
+  sim.user_mem = 0;
+
+  /* held for a blank, and the blanks stop: the ticker starts it */
+  start_2d (1);
+  blanks_coming ();
+  CHECK (present_whole (R3D_PRESENT_VSYNC, 0, 0, &a) == 0 && gpu->g2d.running < 0);
+  etna_2d_tick (gpu);
+  CHECK (gpu->g2d.running < 0);
+  sim.now_cs += 10;
+  etna_2d_tick (gpu);
+  CHECK (gpu->g2d.running >= 0 && gpu->stats.g2d_vsync_none == 1);
+
+  /* scaled at the blank: converted at once, the copy along the rows held.
+     The first lost: the second is too, not run and called done */
+  start_2d (1);
+  blanks_coming ();
+  CHECK (present_whole (R3D_PRESENT_VSYNC, 320, 96, &a) == 0 && gpu->g2d.count == 2 && gpu->g2d.running >= 0);
+  CHECK (gpu->stats.g2d_presents_whole == 0 && gpu->stats.g2d_presents_pieces == 1);
+  sim.g2d.hang = 1, sim.g2d.pending = 0, sim.g2d.pc = 0;
+  sim.now_cs += 150;
+  etna_2d_service (gpu);
+  sim.g2d.hang = 0;
+  CHECK (gpu->stats.g2d_timeouts == 1 && etna_fence_done (gpu, a) && etna_fence_lost (gpu, a) && sim.g2d.blits == 0);
+
+  /* a present that waits for 2D work that is lost is lost too */
+  start_2d (1);
+  CHECK (present_whole (0, 0, 0, &a) == 0 && yuv_present (0, 0, 0, 1, a, &b) == 0);
+  sim.g2d.hang = 1, sim.g2d.pending = 0, sim.g2d.pc = 0;
+  sim.now_cs += 150;
+  etna_2d_service (gpu);
+  sim.g2d.hang = 0;
+  CHECK (etna_fence_lost (gpu, a) && etna_fence_lost (gpu, b));
+
+  /* a VSYNC present refused leaves nothing behind for the next */
+  start_2d (0);
+  blanks_coming ();
+  uint32_t map[sizeof gpu->granule_map / 4];
+  memcpy (map, gpu->granule_map, sizeof map);
+  memset (gpu->granule_map, 0xff, sizeof map);
+  CHECK (present_whole (R3D_PRESENT_VSYNC, 0, 0, &a) != 0);
+  memcpy (gpu->granule_map, map, sizeof map);
+  CHECK (present_whole (0, 0, 0, &a) == 0 && seen_done (a));
+
+  /* the mode changes: screen work not begun is let go, in its turn */
+  start_2d (1);
+  CHECK (present_whole (0, 0, 0, &a) == 0 && present_whole (0, 0, 0, &b) == 0);
+  sim.g2d.on_wait_only = 0;
+  etna_2d_mode_change (gpu);
+  CHECK (seen_done (a) && seen_done (b) && !etna_fence_lost (gpu, b) && sim.g2d.runs == 1);
+
+  /* pieces at the frame's own size: straight on, the whole's pixels */
+  start_2d (0);
+  static uint32_t want[64][256];
+  CHECK (present_whole (0, 0, 0, &a) == 0 && seen_done (a));
+  for (int y = 0; y < 64; y++)
+    memcpy (want[y], sim.screen_mem + sim.screen_offset + (size_t) y * 2560, 1024);
+  int32_t r[3][6] = { { 1, 100, 101, 30, 0, 0 }, { 303, 133, 57, 31, 2, 32 }, { 130, 105, 90, 17, 130, 6 } };
+  memcpy (low_rects, r, sizeof r);
+  CHECK (yuv_present (0, 0, 0, 3, 0, &a) == 0 && seen_done (a) && gpu->stats.g2d_presents_direct == 1
+	 && sim.g2d.blits == 0);
+  int bad = 0;
+  for (int k = 0; k < 3; k++)
+    for (int y = 0; y < r[k][3]; y++)
+      for (int x = 0; x < r[k][2]; x++)
+	{
+	  uint32_t got;
+	  memcpy (&got, sim.screen_mem + sim.screen_offset + (size_t) (r[k][1] + y) * 2560 + (size_t) (r[k][0] + x) * 4, 4);
+	  bad += got != want[r[k][5] + y][r[k][4] + x];
+	}
+  CHECK (!bad);
+  /* from an odd pixel: through the frame buffer */
+  low_rects[4] = 1;
+  CHECK (yuv_present (0, 0, 0, 3, 0, &a) == 0 && seen_done (a) && gpu->stats.g2d_presents_direct == 1 && sim.g2d.blits == 3);
+  /* the scaled way downwards first gives a picture too */
+  etna_2d_scale_exp (7);
+  CHECK (present_whole (0, 320, 96, &a) == 0 && seen_done (a));
+  etna_2d_scale_exp (0);
+  CHECK (sim.errors == 0);
+
+  /* a task killed in a wait: its file's next owner sleeps as usual */
+  start_2d (0);
+  gpu->in_upcall[gf] = 1;
+  etna_close (gpu, gf);
+  CHECK (etna_open (gpu, 2) == gf && gpu->in_upcall[gf] == 0);
+
+  /* more BOs than a job has room for, and one listed twice */
+  start_2d (0);
+  static struct drm_etnaviv_gem_submit_bo sb[80];
+  for (int i = 0; i < 80; i++)
+    sb[i] = (struct drm_etnaviv_gem_submit_bo) { ETNA_SUBMIT_BO_READ, new_bo (gf, 4096, 0), 0 };
+  uint32_t nop[2] = { VIV_FE_NOP_HEADER_OP_NOP, 0 };
+  struct drm_etnaviv_gem_submit sub;
+  memset (&sub, 0, sizeof sub);
+  sub.exec_state = ETNA_PIPE_3D, sub.nr_bos = 80, sub.bos = (uintptr_t) sb;
+  sub.stream_size = 8, sub.stream = (uintptr_t) nop;
+  CHECK (etna_ioctl (gpu, gf, IOC (RW, DRM_ETNAVIV_GEM_SUBMIT, sub), &sub) == 0);
+  sub.nr_bos = 10;
+  CHECK (etna_ioctl (gpu, gf, IOC (RW, DRM_ETNAVIV_GEM_SUBMIT, sub), &sub) == 0);
+  sb[9].handle = sb[2].handle;
+  CHECK (etna_ioctl (gpu, gf, IOC (RW, DRM_ETNAVIV_GEM_SUBMIT, sub), &sub) == -114);
+  etna_fini (gpu);
+  CHECK (sim.errors == 0);
+}
+
 int
 main (void)
 {
@@ -2552,6 +2740,7 @@ main (void)
   test_import ();
   test_present_clean_src ();
   test_present_in_fence ();
+  test_2d_review ();
   printf ("sim: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

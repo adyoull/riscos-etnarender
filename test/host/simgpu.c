@@ -962,10 +962,13 @@ plat_irq_restore (unsigned state)
 void
 plat_wait (void)
 {
+  int was = sim.irqs_on;		/* (0.34) called with interrupts off too: on for the wait */
   sim.now_cs++;
   sim_in_wait = 1;
+  sim.irqs_on = 1;
   if (sim_gpu_dev)
     sim_poll (sim_gpu_dev);
+  sim.irqs_on = was;
   sim_in_wait = 0;
 }
 
