@@ -1861,7 +1861,7 @@ g2d_req (struct drm_riscos_etna_2d *a)
 static uint32_t
 g2d_source (int nv12, uint32_t w, uint32_t h, struct drm_riscos_etna_2d *a)
 {
-  uint32_t ys = (w + 63) & ~63u, cs = nv12 ? ys : ((w / 2 + 63) & ~63u);
+  uint32_t ys = (w + 63) & ~63u, cs = nv12 ? ys : ys / 2;	/* (kit 38: it must be half) */
   uint32_t ybytes = ys * h, cbytes = cs * (h / 2);
   uint32_t *cpu = 0, handle = new_bo (ybytes + (nv12 ? 1 : 2) * cbytes, &cpu);
   if (!handle)
@@ -2221,7 +2221,7 @@ g2d_compare_quiet (const uint32_t *px, uint32_t w, uint32_t h)
 static uint32_t
 g2d_stripes (uint32_t w, uint32_t h, struct drm_riscos_etna_2d *a, int rows)
 {
-  uint32_t ys = (w + 63) & ~63u, cs = (w / 2 + 63) & ~63u, ybytes = ys * h, cbytes = cs * (h / 2);
+  uint32_t ys = (w + 63) & ~63u, cs = ys / 2, ybytes = ys * h, cbytes = cs * (h / 2);
   uint32_t *cpu = 0, handle = new_bo (ybytes + 2 * cbytes, &cpu);
   if (!handle)
     return 0;
@@ -3189,6 +3189,119 @@ vpu_test (const char *hold)
    a present waited for (RISC3D_Wait, 300 cs); against the GC320's own
    time (stats 123-129, EtnaRender 0.32) ---- */
 
+/* ---- (kit 38) where a source's planes may start, and their rows ---- */
+#define SRC_ROOM (128u * 1024u)
+/* the picture written at these places, converted, and its pixels over 3
+   out counted (away from the chroma blocks' edges). -1: refused */
+static int
+source_try (uint8_t *p, uint32_t sh, uint32_t dh, uint32_t *dc, int nv12, uint32_t yo, uint32_t ys, uint32_t uo,
+	    uint32_t vo, uint32_t cs, uint32_t w, uint32_t h, uint32_t dhh)
+{
+  memset (p, 0xee, SRC_ROOM);
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++)
+      p[yo + y * ys + x] = tp_y (x, y);
+  for (uint32_t y = 0; y < h / 2; y++)
+    for (uint32_t x = 0; x < w / 2; x++)
+      if (nv12)
+	{
+	  p[uo + y * cs + x * 2] = tp_u (x * 2, y * 2);
+	  p[uo + y * cs + x * 2 + 1] = tp_v (x * 2, y * 2);
+	}
+      else
+	{
+	  p[uo + y * cs + x] = tp_u (x * 2, y * 2);
+	  p[vo + y * cs + x] = tp_v (x * 2, y * 2);
+	}
+  struct drm_riscos_etna_2d a;
+  memset (&a, 0, sizeof a);
+  a.src_handle = sh, a.src_format = nv12 ? DRM_FORMAT_NV12 : DRM_FORMAT_YUV420;
+  a.src_width = w, a.src_height = h, a.y_offset = yo, a.y_stride = ys, a.u_offset = uo, a.v_offset = vo;
+  a.c_stride = cs;
+  struct r3d_convert cv;
+  convert_block (&cv, &a, dh, (w + 15) & ~15u, dhh);
+  cv.dst_width = w;
+  uint32_t f = 0;
+  if (r3d_convert_call (&cv, &f) || r3d_wait (f, 300))
+    return -1;
+  int wrong = 0;
+  for (uint32_t y = 0; y < dhh; y++)
+    for (uint32_t x = 0; x < w; x++)
+      {
+	uint32_t sy = y * h / dhh;
+	if (x % 16 < 3 || x % 16 > 12 || sy % 16 < 3 || sy % 16 > 12)
+	  continue;
+	uint32_t got = dc[y * ((w + 15) & ~15u) + x] & 0xffffff;
+	int e = 99;			/* (scaled: between two rows) */
+	for (int dy = dhh == h ? 0 : -1; dy <= (dhh == h ? 0 : 1); dy++)
+	  {
+	    int e2 = chan_err (got, yuv_ref (0, tp_y (x, sy + (uint32_t) dy), tp_u (x, sy), tp_v (x, sy)));
+	    e = e2 < e ? e2 : e;
+	  }
+	wrong += e > 4;
+      }
+  return wrong;
+}
+
+static void
+source_test (void)
+{
+  say ("Where a YUV source's planes may start, and how long their rows may be (kit 38)\n");
+  uint32_t *pc = 0, *dc = 0;
+  uint32_t sh = new_bo (SRC_ROOM, &pc), dh = new_bo (TP_W * TP_H * 2 * 4, &dc);
+  if (!result (driver_version >= 30 && sh && dh && video2d (1), "the setting video2d on, and buffers"))
+    return;
+  uint8_t *p = (uint8_t *) pc;
+  static const uint32_t step[8] = { 0, 8, 16, 24, 32, 40, 48, 56 };
+  const uint32_t U = 32768, V = 65536;
+  int all = 0, refused = 0, mistaken = 0;
+  for (int two = 0; two < 2; two++)
+    {
+      static const char *const what[10] = { "Y starts at 64n +", "U starts at 64n +", "V starts at 64n +", "Y rows of 256 +",
+	"U, V rows of 128 +", "NV12: UV starts at 64n +", "NV12: UV rows of 256 +",
+	"Y rows 256 + 2n, U, V half", "NV12: both rows 256 +", "NV12: Y starts at 64n +" };
+      say ("  %s: pixels wrong at + 0, 8, 16, 24, 32, 40, 48, 56 (-1: refused)\n",
+	   two ? "scaled to twice the height" : "at its own size");
+      for (int c = 0; c < 10; c++)
+	{
+	  say ("    %-27s", what[c]);
+	  for (int k = 0; k < 8; k++)
+	    {
+	      uint32_t s = step[k];
+	      int nv = c == 5 || c == 6 || c >= 8;
+	      uint32_t yrow = c == 3 || c == 8 ? 256 + s : c == 7 ? 256 + 2 * s : 256;
+	      uint32_t crow = c == 4 ? 128 + s : c == 6 || c == 8 ? 256 + s : c == 7 ? 128 + s : nv ? 256 : 128;
+	      int n = source_try (p, sh, dh, dc, nv, c == 0 || c == 9 ? s : 0, yrow, c == 1 || c == 5 ? U + s : U,
+				  c == 2 ? V + s : V, crow, TP_W, TP_H, two ? TP_H * 2 : TP_H);
+	      say (" %d", n);
+	      all += n > 0, refused += n < 0;
+	      /* (0.36) what must be taken: all but uneven rows, and I420's Y
+		 at an odd 8 */
+	      if (driver_version >= 36)
+		mistaken += (n < 0) != ((s && (c == 3 || c == 4 || c == 6)) || (c == 0 && (s & 8)));
+	    }
+	  say ("\n");
+	}
+    }
+  /* widths a video can have, its rows packed as a decoder might */
+  static const uint32_t size[6][2] = { { 256, 64 }, { 250, 62 }, { 242, 64 }, { 234, 48 }, { 176, 64 }, { 98, 64 } };
+  say ("  other widths, rows rounded up to 8 and to 64:");
+  for (int k = 0; k < 6; k++)
+    for (int r = 8; r <= 64; r += 56)
+      {
+	uint32_t w = size[k][0], h = size[k][1], m = (uint32_t) r - 1;
+	uint32_t crow = (w / 2 + m) & ~m;	/* (the luma's rows twice the chroma's) */
+	int n = source_try (p, sh, dh, dc, 0, 0, crow * 2, U, V, crow, w, h, h);
+	say (" %u: %d", (unsigned) w, n);
+	all += n > 0, refused += n < 0, mistaken += n < 0;
+      }
+  say ("\n");
+  result (!all, "every place taken gives the right picture");
+  result (!mistaken, "only what the core can't do is refused");
+  say ("  (%d refused)\n", refused);
+  video2d (0);
+}
+
 static void
 waits_test (void)
 {
@@ -3694,6 +3807,8 @@ main (int argc, char **argv)
       g2dmode = 1;
     else if (!strcmp (argv[i], "video"))	/* (kit 27) */
       g2dmode = 2;
+    else if (!strcmp (argv[i], "source"))	/* (kit 38) */
+      g2dmode = 7;
     else if (!strcmp (argv[i], "waits"))	/* (kit 35) */
       g2dmode = 6;
     else if (!strcmp (argv[i], "scale"))	/* (kit 32) */
@@ -3726,7 +3841,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 37)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 38)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");
@@ -3821,7 +3936,9 @@ main (int argc, char **argv)
     }
   if (g2dmode)
     {
-      if (g2dmode == 6)
+      if (g2dmode == 7)
+	source_test ();
+      else if (g2dmode == 6)
 	waits_test ();
       else if (g2dmode >= 4)
 	scale_test (g2dmode == 5, scale_label);

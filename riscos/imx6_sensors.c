@@ -41,6 +41,8 @@
 #define TEMPSENSE1_MEASURE_FREQ	0xFFFFu
 #define CCM_CCSR		0x00Cu
 #define CCM_CACRR		0x010u
+#define CCM_CCGR2		0x070u
+#define CCGR2_OCOTP		(3u << 12)	/* CG6: iim_clk, the fuses' */
 #define OCOTP_ANA1		0x4E0u
 
 /* Linux's imx_thermal.c */
@@ -94,7 +96,19 @@ up (void)
       if (mapped > 0)
 	{
 	  /* imx6_calibrate_data: n1, the count at 25 C */
+	  /* (0.36) the fuses' clock on for the read: reading them without
+	     it can stop the machine, and only the ARMX6 is known to
+	     leave it on */
+	  uint32_t gate = ccm[CCM_CCGR2 / 4];
+	  if ((gate & CCGR2_OCOTP) != CCGR2_OCOTP)
+	    {
+	      ccm[CCM_CCGR2 / 4] = gate | CCGR2_OCOTP;
+	      (void) ccm[CCM_CCGR2 / 4];
+	      __asm__ volatile ("dsb sy" ::: "memory");
+	    }
 	  uint32_t ana1 = ocotp[OCOTP_ANA1 / 4], n1 = ana1 >> 20;
+	  if ((gate & CCGR2_OCOTP) != CCGR2_OCOTP)
+	    ccm[CCM_CCGR2 / 4] = gate;
 	  if (ana1 && ana1 != 0xFFFFFFFFu && n1 && FACTOR1 * n1 > FACTOR2)
 	    {
 	      c1 = udiv ((uint64_t) FACTOR0 * 1000u, FACTOR1 * n1 - FACTOR2);

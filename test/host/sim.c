@@ -2690,9 +2690,17 @@ test_2d_review (void)
 	  bad += got != want[r[k][5] + y][r[k][4] + x];
 	}
   CHECK (!bad);
+  /* (0.36) 256 pieces, the most there can be: the stream has room */
+  for (int k = 0; k < 256; k++)
+    {
+      int32_t one[6] = { k % 32 * 8, 200 + k / 32 * 4, 7, 3, k % 32 * 8, k / 32 * 4 };
+      memcpy (low_rects + k * 6, one, sizeof one);
+    }
+  CHECK (yuv_present (0, 0, 0, 256, 0, &a) == 0 && seen_done (a) && gpu->stats.g2d_presents_direct == 2);
+  memcpy (low_rects, r, sizeof r);
   /* from an odd pixel: through the frame buffer */
   low_rects[4] = 1;
-  CHECK (yuv_present (0, 0, 0, 3, 0, &a) == 0 && seen_done (a) && gpu->stats.g2d_presents_direct == 1 && sim.g2d.blits == 3);
+  CHECK (yuv_present (0, 0, 0, 3, 0, &a) == 0 && seen_done (a) && gpu->stats.g2d_presents_direct == 2 && sim.g2d.blits == 3);
   /* the scaled way downwards first gives a picture too */
   etna_2d_scale_exp (7);
   CHECK (present_whole (0, 320, 96, &a) == 0 && seen_done (a));

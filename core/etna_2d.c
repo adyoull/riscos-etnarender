@@ -788,10 +788,12 @@ bilinear_kernel (uint32_t *k)
    by the convert itself, moves the planes' addresses instead, as 0.29
    did). *EtnaRender 2d crop <mode> picks, for the kit */
 static uint32_t crop_x, crop_y;
+static uint32_t plane_x;		/* (0.36) the source's x0 (yuv_source sets it) */
 static int crop_origin_mode;
 
 /* (0.31) kit 32's experiments with a scale that changes the height
-   (*EtnaRender 2d exp <n>): 0 two passes through an A8R8G8B8 buffer; 1 the one-pass blit; 2 the one-pass blit with DE_DEST_CONFIG's
+   (*EtnaRender 2d exp <n>): 0 two passes through an A8R8G8B8 buffer; 1
+   the one-pass blit; 2 the one-pass blit with DE_DEST_CONFIG's
    ONE_PASS_FILTER_BLT command; 3 two passes through a YUY2 buffer; 4 and
    5 two passes, the vertical one in 16- or 32-pixel columns; 6 in the
    hardware's own; (0.34) 7 the vertical pass first, so the last one goes
@@ -842,7 +844,7 @@ vr_pass (struct g2d_stream *s, int how, uint32_t src_format, uint32_t y_addr, ui
   load (s, VIVS_DE_DEST_ROTATION_CONFIG, 0);
   load (s, VIVS_DE_DEST_CONFIG, dst_config);
   int second = how == VR_DOWN || how == VR_ACROSS_LAST;	/* (from the middle buffer: all of it) */
-  uint32_t x0 = second ? 0 : crop_x, y0 = second ? 0 : crop_y;
+  uint32_t x0 = second ? 0 : crop_x + plane_x, y0 = second ? 0 : crop_y;
   int origin = x0 | y0 ? crop_origin_mode == 0 : 0;
   load (s, VIVS_DE_VR_SOURCE_IMAGE_LOW, VIVS_DE_VR_SOURCE_IMAGE_LOW_LEFT (x0) | VIVS_DE_VR_SOURCE_IMAGE_LOW_TOP (y0));
   load (s, VIVS_DE_VR_SOURCE_IMAGE_HIGH, VIVS_DE_VR_SOURCE_IMAGE_HIGH_RIGHT (x0 + src_w)
@@ -890,6 +892,7 @@ describe (struct etna_dev *gpu, struct drm_riscos_etna_2d *a)
 /* a YUV source, checked: planes inside the BO, even sizes */
 struct yuv_src
 {
+  uint32_t x0;			/* (0.36) where along its rows the picture starts */
   uint32_t format;			/* DE_FORMAT_YV12 or _NV12 */
   uint32_t y, ys, u, v, cs;		/* GPU addresses, strides */
   uint32_t w, h;
@@ -914,6 +917,12 @@ yuv_source (struct etna_dev *gpu, int f, uint32_t handle, uint32_t fourcc, uint3
   if (!w || !h || (w | h) & 1 || w > 4096 || h > 4096 || !ys || !cs || ys < w || cs < (nv12 ? w : w / 2)
       || ((y_off | u_off | v_off | ys | cs) & 7))
     return -ETNA_EINVAL;
+  /* (0.36) The core goes by the luma's row length alone: the chroma's
+     rows must be half as long (NV12's as long), whatever its own stride
+     registers say. Before, others were taken and came out as garbage
+     (kit 38) */
+  if (ys != (nv12 ? cs : cs * 2))
+    return -ETNA_EINVAL;
   uint64_t y_end = y_off + (uint64_t) ys * (h - 1) + w;
   uint64_t c_rows = h / 2, c_bytes = nv12 ? w : w / 2;
   uint64_t u_end = u_off + (uint64_t) cs * (c_rows - 1) + c_bytes;
@@ -927,9 +936,18 @@ yuv_source (struct etna_dev *gpu, int f, uint32_t handle, uint32_t fourcc, uint3
   if (r)
     return r;
   uint32_t base = etna_bo_iova (gpu, bo);
-  src->y = base + y_off, src->ys = ys;
-  src->u = base + u_off, src->v = nv12 ? 0 : base + v_off, src->cs = cs;
+  /* (0.36) The luma must start on 64 bytes (kit 38; the chroma needn't):
+     one that doesn't is given from the 64 before, and the pass reads from
+     that far along; the chroma starts as much earlier, so both agree.
+     (Nothing before the picture is read: the source rectangle starts at
+     it.) I420's chroma moves half as far, so it's by 16s there */
+  uint32_t in = (base + y_off) & 63;
+  if (in & (nv12 ? 7 : 15))
+    return -ETNA_EINVAL;
+  src->y = base + y_off - in, src->ys = ys, src->x0 = in;
+  src->u = base + u_off - (nv12 ? in : in / 2), src->v = nv12 ? 0 : base + v_off - in / 2, src->cs = cs;
   src->w = w, src->h = h, src->bo = bo;
+  plane_x = in;
   return 0;
 }
 

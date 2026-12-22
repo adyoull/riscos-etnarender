@@ -74,13 +74,14 @@ memcpy (void *d, const void *s, size_t n)
 {
   unsigned char *p = d;
   const unsigned char *q = s;
-  if ((((unsigned) p | (unsigned) q | n) & 3) == 0)
+  if ((((unsigned) p | (unsigned) q) & 3) == 0)
     {
       unsigned *pw = (unsigned *) p;
       const unsigned *qw = (const unsigned *) q;
-      for (n >>= 2; n; n--)
+      for (; n >= 4; n -= 4)
 	*pw++ = *qw++;
-      return d;
+      p = (unsigned char *) pw;		/* (an odd length's last bytes) */
+      q = (const unsigned char *) qw;
     }
   while (n--)
     *p++ = *q++;

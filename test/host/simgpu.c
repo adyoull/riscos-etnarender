@@ -1128,6 +1128,13 @@ g2d_vr (uint32_t start)
   uint32_t da = g2d (VIVS_DE_DEST_ADDRESS) & ~15u	/* (kit 37: the core drops the rest) */, ds = g2d (VIVS_DE_DEST_STRIDE);
   if (fmt != DE_FORMAT_YV12 && fmt != DE_FORMAT_NV12 && fmt != DE_FORMAT_A8R8G8B8)
     bad ("2D: a filter blit source format the model hasn't", fmt);
+  if (fmt != DE_FORMAT_A8R8G8B8)
+    {
+      /* (kit 38) as the GC320: the luma's address loses its low 6 bits,
+	 and the chroma's rows go by the luma's */
+      ya &= ~63u;
+      us = vs = fmt == DE_FORMAT_NV12 ? ys : ys / 2;
+    }
   if (vertical ? dw != sw : dh != sh)
     bad ("2D: a pass that changes the other direction", vertical ? dw : dh);
   /* (0.27) the kernel: the identity (nearest), or anything else taken

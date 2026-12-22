@@ -1,5 +1,29 @@
 # Changes
 
+## 0.36 (22 December 2026) - where a YUV source may start, and its rows
+
+The rest of the review: what 0.33's hadn't read, and 0.34 and 0.35 again.
+- **YUV pictures that came out as garbage are now right, or refused.**
+  Kit 38 on 0.35 tried every place and row length the driver took:
+  - The luma must start on 64 bytes. One that doesn't is now read from
+    the 64 before (by 16s for I420, 8s for NV12; else -EINVAL).
+  - The core takes the chroma's row length from the luma's: half (NV12:
+    the same), whatever is asked. Others are now refused, -EINVAL.
+  - The chroma may start on any 8.
+  Only RISC3D_Convert could give a luma start; both it and a YUV present
+  could give uneven rows.
+- The fuses' clock is turned on for the temperature sensor's calibration:
+  read without it, they can stop the machine. The ARMX6 leaves it on;
+  other i.MX6 machines may not.
+- A copy of a length that isn't a multiple of 4 goes by words, then bytes.
+
+**0.35 against 0.30 on the ARMX6,** riscos-mesa 20.3.5-32's gpu-glbench,
+640 x 480, frames a second, means of two runs each (30, 35, 35, 30):
+clear 74.5 to 118; cube 66 to 105; textured 65 to 104; blended 53 to 78;
+triangles 63 to 96; GLSL 64 to 102; fog 59 to 82. gpu-image: a small
+change to a 1536 x 921 frame 4.7 ms to 1.3; a 720p picture bound and
+drawn 25 to 19.7. Most of it is 0.34's waits.
+
 ## 0.35 (22 December 2026) - video right at any place on the screen
 
 0.34 ran on the ARMX6 (kit 36: Check 22, GC320 28, Video 47 and 1 failed,
