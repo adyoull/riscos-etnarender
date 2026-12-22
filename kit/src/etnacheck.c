@@ -3193,10 +3193,16 @@ vpu_test (const char *hold)
 #define SRC_ROOM (128u * 1024u)
 /* the picture written at these places, converted, and its pixels over 3
    out counted (away from the chroma blocks' edges). -1: refused */
+static int part_on;
+static uint32_t part_x, part_y, part_first, part_last;	/* the first and last wrong columns */
 static int
 source_try (uint8_t *p, uint32_t sh, uint32_t dh, uint32_t *dc, int nv12, uint32_t yo, uint32_t ys, uint32_t uo,
 	    uint32_t vo, uint32_t cs, uint32_t w, uint32_t h, uint32_t dhh)
 {
+  /* (kit 39) a part of it: from (part_x, part_y), 64 x 32 */
+  uint32_t px = part_on ? part_x : 0, py = part_on ? part_y : 0, dw = part_on ? 64 : w;
+  if (part_on)
+    dhh = dhh == h ? 32 : 64;
   memset (p, 0xee, SRC_ROOM);
   for (uint32_t y = 0; y < h; y++)
     for (uint32_t x = 0; x < w; x++)
@@ -3219,26 +3225,35 @@ source_try (uint8_t *p, uint32_t sh, uint32_t dh, uint32_t *dc, int nv12, uint32
   a.src_width = w, a.src_height = h, a.y_offset = yo, a.y_stride = ys, a.u_offset = uo, a.v_offset = vo;
   a.c_stride = cs;
   struct r3d_convert cv;
-  convert_block (&cv, &a, dh, (w + 15) & ~15u, dhh);
-  cv.dst_width = w;
+  convert_block (&cv, &a, dh, (dw + 15) & ~15u, dhh);
+  cv.dst_width = dw;
+  if (part_on)
+    cv.src_x = px, cv.src_y = py, cv.src_width = 64, cv.src_height = 32;
   uint32_t f = 0;
   if (r3d_convert_call (&cv, &f) || r3d_wait (f, 300))
     return -1;
   int wrong = 0;
+  part_first = 999, part_last = 0;
   for (uint32_t y = 0; y < dhh; y++)
-    for (uint32_t x = 0; x < w; x++)
+    for (uint32_t dx = 0; dx < dw; dx++)
       {
-	uint32_t sy = y * h / dhh;
+	uint32_t x = px + dx, sy = py + (part_on ? y * 32 / dhh : y * h / dhh);
 	if (x % 16 < 3 || x % 16 > 12 || sy % 16 < 3 || sy % 16 > 12)
 	  continue;
-	uint32_t got = dc[y * ((w + 15) & ~15u) + x] & 0xffffff;
+	uint32_t got = dc[y * ((dw + 15) & ~15u) + dx] & 0xffffff;
 	int e = 99;			/* (scaled: between two rows) */
-	for (int dy = dhh == h ? 0 : -1; dy <= (dhh == h ? 0 : 1); dy++)
+	int scaled = dhh != (part_on ? 32 : h);
+	for (int dy = scaled ? -1 : 0; dy <= scaled; dy++)
 	  {
 	    int e2 = chan_err (got, yuv_ref (0, tp_y (x, sy + (uint32_t) dy), tp_u (x, sy), tp_v (x, sy)));
 	    e = e2 < e ? e2 : e;
 	  }
-	wrong += e > 4;
+	if (e > 4)
+	  {
+	    wrong++;
+	    part_first = dx < part_first ? dx : part_first;
+	    part_last = dx > part_last ? dx : part_last;
+	  }
       }
   return wrong;
 }
@@ -3257,32 +3272,59 @@ source_test (void)
   int all = 0, refused = 0, mistaken = 0;
   for (int two = 0; two < 2; two++)
     {
-      static const char *const what[10] = { "Y starts at 64n +", "U starts at 64n +", "V starts at 64n +", "Y rows of 256 +",
+      static const char *const what[12] = { "Y starts at 64n +", "U starts at 64n +", "V starts at 64n +", "Y rows of 256 +",
 	"U, V rows of 128 +", "NV12: UV starts at 64n +", "NV12: UV rows of 256 +",
-	"Y rows 256 + 2n, U, V half", "NV12: both rows 256 +", "NV12: Y starts at 64n +" };
+	"Y rows 256 + 2n, U, V half", "NV12: both rows 256 +", "NV12: Y starts at 64n +",
+	"192 wide: Y starts at 64n +", "  and NV12" };
       say ("  %s: pixels wrong at + 0, 8, 16, 24, 32, 40, 48, 56 (-1: refused)\n",
 	   two ? "scaled to twice the height" : "at its own size");
-      for (int c = 0; c < 10; c++)
+      for (int c = 0; c < 12; c++)
 	{
 	  say ("    %-27s", what[c]);
 	  for (int k = 0; k < 8; k++)
 	    {
 	      uint32_t s = step[k];
-	      int nv = c == 5 || c == 6 || c >= 8;
+	      int nv = c == 5 || c == 6 || c == 8 || c == 9 || c == 11;
 	      uint32_t yrow = c == 3 || c == 8 ? 256 + s : c == 7 ? 256 + 2 * s : 256;
 	      uint32_t crow = c == 4 ? 128 + s : c == 6 || c == 8 ? 256 + s : c == 7 ? 128 + s : nv ? 256 : 128;
-	      int n = source_try (p, sh, dh, dc, nv, c == 0 || c == 9 ? s : 0, yrow, c == 1 || c == 5 ? U + s : U,
-				  c == 2 ? V + s : V, crow, TP_W, TP_H, two ? TP_H * 2 : TP_H);
+	      int n = source_try (p, sh, dh, dc, nv, c == 0 || c >= 9 ? s : 0, yrow, c == 1 || c == 5 ? U + s : U,
+				  c == 2 ? V + s : V, crow, c >= 10 ? 192 : TP_W, TP_H, two ? TP_H * 2 : TP_H);
 	      say (" %d", n);
 	      all += n > 0, refused += n < 0;
-	      /* (0.36) what must be taken: all but uneven rows, and I420's Y
-		 at an odd 8 */
-	      if (driver_version >= 36)
-		mistaken += (n < 0) != ((s && (c == 3 || c == 4 || c == 6)) || (c == 0 && (s & 8)));
+	      /* (0.37) what must be taken: all but uneven rows, a Y start
+		 with no room for it in the rows, and I420's at an odd 8 */
+	      if (driver_version >= 37)
+		mistaken += (n < 0) != ((s && (c == 3 || c == 4 || c == 6 || c == 0 || c == 9)) || (c == 10 && (s & 8)));
 	    }
 	  say ("\n");
 	}
     }
+  /* (kit 39) parts of the picture, with the chroma at every 8 */
+  static const uint32_t from[7][2] = { { 0, 0 }, { 2, 6 }, { 8, 0 }, { 16, 16 }, { 40, 18 }, { 64, 0 }, { 130, 30 } };
+  part_on = 1;
+  for (int nv = 0; nv < 2; nv++)
+    for (int two = 0; two < 2; two++)
+      {
+	say ("  a part, 64 x 32, %s%s: wrong with the chroma at 64n + 0, 8 ... 56 (which columns)\n", nv ? "NV12" : "I420",
+	     two ? ", twice the height" : "");
+	for (int c = 0; c < 7; c++)
+	  {
+	    part_x = from[c][0], part_y = from[c][1];
+	    say ("    from (%u,%u):", (unsigned) part_x, (unsigned) part_y);
+	    for (int k = 0; k < 8; k++)
+	      {
+		int n = source_try (p, sh, dh, dc, nv, 0, 256, U + step[k], V + step[k], nv ? 256 : 128, TP_W, TP_H,
+				    two ? TP_H * 2 : TP_H);
+		if (n > 0)
+		  say (" %d (%u-%u)", n, (unsigned) part_first, (unsigned) part_last);
+		else
+		  say (" %d", n);
+		all += n > 0, refused += n < 0;
+	      }
+	    say ("\n");
+	  }
+      }
+  part_on = 0;
   /* widths a video can have, its rows packed as a decoder might */
   static const uint32_t size[6][2] = { { 256, 64 }, { 250, 62 }, { 242, 64 }, { 234, 48 }, { 176, 64 }, { 98, 64 } };
   say ("  other widths, rows rounded up to 8 and to 64:");
@@ -3841,7 +3883,7 @@ main (int argc, char **argv)
 	fclose (out);
       return 0;
     }
-  say ("EtnaCheck (EtnaRender's hardware test kit 38)\n");
+  say ("EtnaCheck (EtnaRender's hardware test kit 39)\n");
   unsigned version = 0, model = 0, revision = 0, hz = 0;
   const char *e = sys_info (&version, &model, &revision, &hz, &stats);
   say ("1 The driver\n");

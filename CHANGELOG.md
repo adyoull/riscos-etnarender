@@ -1,5 +1,15 @@
 # Changes
 
+## 0.37 (22 December 2026) - a YUV source's luma start needs room in its rows
+
+0.36 ran on the ARMX6 (kit 38: Check 22, GC320 28, Video 49, Present 72,
+Scale 13, Waits 13, Extras 23, Source 11 and 1 failed) and is not
+delivered. Its rows rule was right; a luma start off 64 bytes left a
+wrong strip at the right edge when the picture, moved along, ran past
+the end of its rows. 0.37 takes such a start only where the rows have
+room, and refuses the rest (-EINVAL). Parts of a picture are right with
+the chroma on any 8 bytes (kit 39).
+
 ## 0.36 (22 December 2026) - where a YUV source may start, and its rows
 
 The rest of the review: what 0.33's hadn't read, and 0.34 and 0.35 again.

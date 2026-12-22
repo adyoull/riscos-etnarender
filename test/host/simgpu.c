@@ -1134,6 +1134,8 @@ g2d_vr (uint32_t start)
 	 and the chroma's rows go by the luma's */
       ya &= ~63u;
       us = vs = fmt == DE_FORMAT_NV12 ? ys : ys / 2;
+      if (hx > ys)
+	bad ("2D: a YUV source past the end of its rows", hx);
     }
   if (vertical ? dw != sw : dh != sh)
     bad ("2D: a pass that changes the other direction", vertical ? dw : dh);

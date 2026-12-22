@@ -442,8 +442,9 @@ VSYNC. RGB presents still refuse VSYNC.
 rows must be half as long as the luma's (NV12: as long), so the luma's
 are a multiple of 16; -EINVAL otherwise. Before 0.36 others were taken
 and the picture was garbage. The chroma may start on any 8 bytes; the
-luma on any 16 (I420) or 8 (NV12), 64 being best (before 0.36 anything
-but 64 was garbage).
+luma on 64, or (0.37) on any 16 (I420) or 8 (NV12) if the rows have room:
+width + (start mod 64) no more than the row length; else -EINVAL (before
+0.36 anything but 64 was garbage).
 
 RISC3D reason 13's caps (0.27): with the setting on and the core free,
 `formats` bits 5 (I420) and 6 (NV12) and `present_flags` SCALE,

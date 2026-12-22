@@ -940,9 +940,11 @@ yuv_source (struct etna_dev *gpu, int f, uint32_t handle, uint32_t fourcc, uint3
      one that doesn't is given from the 64 before, and the pass reads from
      that far along; the chroma starts as much earlier, so both agree.
      (Nothing before the picture is read: the source rectangle starts at
-     it.) I420's chroma moves half as far, so it's by 16s there */
+     it.) I420's chroma moves half as far, so it's by 16s there. (0.37)
+     The rows must have room for it: past their end the core reads the
+     wrong place (kit 38: a strip at the right edge) */
   uint32_t in = (base + y_off) & 63;
-  if (in & (nv12 ? 7 : 15))
+  if (in && ((in & (nv12 ? 7 : 15)) || in + w > ys))
     return -ETNA_EINVAL;
   src->y = base + y_off - in, src->ys = ys, src->x0 = in;
   src->u = base + u_off - (nv12 ? in : in / 2), src->v = nv12 ? 0 : base + v_off - in / 2, src->cs = cs;
