@@ -87,6 +87,12 @@ costs (a range's start, a KB, the whole cache) and shows it; the
 module measures it when it loads. `*EtnaRender` shows it as "clean
 planned with".
 
+`*EtnaRender hang on` (0.38) keeps the next job that hangs the GPU, whole:
+the registers, its BOs' addresses and its stream (up to 128 KB).
+`*EtnaRender hang save <file>` writes it and makes room for the next;
+`hang off` gives the memory back. `tools/hangdump.py` decodes the file,
+`tools/shaderdis.py` the shaders in it. BOs' contents aren't saved.
+
 `*EtnaRender counters <event> ...` selects from the command line
 (numbers or names, any case), `*EtnaRender counters` shows the totals,
 `*EtnaRender counters list` the events, `*EtnaRender counters off`
@@ -449,7 +455,18 @@ width + (start mod 64) no more than the row length; else -EINVAL (before
 RISC3D reason 13's caps (0.27): with the setting on and the core free,
 `formats` bits 5 (I420) and 6 (NV12) and `present_flags` SCALE,
 BILINEAR and BT709; with Turbo Graphics holding it, `features` bit 10
-(2D_GONE).
+(2D_GONE). (0.38) `features` bit 11 (YUV_VSYNC): YUV presents take VSYNC,
+as they have since 0.33.
+
+## Other cores' caches (0.38)
+
+A whole-cache clean works by set and way: core 0's L1 and the L2, not the
+other cores' L1s. When MWC is loaded, one done for a buffer (CPU_PREP,
+CPU_FINI, a CLEAN_SRC present, RISC3D_CPURead) also cleans the buffer by
+address, which all cores hear, so a worker may draw or read it. That
+costs about 0.86 us a KB on the ARMX6 (7 ms for 1920 x 1080 x 4); the
+"clean planned with" line shows it. Cleans of a range always reached
+every core. Write-combined buffers need none of this.
 
 ## Time
 

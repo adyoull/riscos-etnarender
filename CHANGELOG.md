@@ -1,5 +1,26 @@
 # Changes
 
+## 0.38 (24 December 2026) - other cores' caches, and a hung job kept
+
+- **Big cached buffers are right when a worker core draws or reads them**
+  (asked by riscos-mesa). Above a few hundred KB the driver cleans the
+  whole cache, which reaches core 0's L1 and the L2 but not the other
+  cores' L1s. With MWC loaded it now also cleans the buffer by address,
+  which every core hears. On the ARMX6 (kit 40's CoresTest, a worker
+  drawing or reading 1920 x 1080):
+  - 0.37: 40 of 40 presented frames had wrong pixels, and 1 of 40 read
+    back had old ones.
+  - 0.38: none of either.
+  - The cost: a whole 1920 x 1080 frame's present call goes from 4.3 ms
+    to 11.6. Small changes are cleaned by range, and cost as before.
+    Without MWC nothing changes.
+- **A hung job can be kept and saved whole:** `*EtnaRender hang on`, then
+  `*EtnaRender hang save <file>` after the hang (`hang off` gives the
+  memory back). `tools/hangdump.py` decodes it, `tools/shaderdis.py` its
+  shaders. Made for Flycast's Ridgeline, which hangs the GC2000.
+- RISC3D_GPUCaps' features bit 11, `R3D_CAPS_YUV_VSYNC`: YUV presents
+  take VSYNC (they have since 0.33; now a program can ask).
+
 ## 0.37 (22 December 2026) - a YUV source's luma start needs room in its rows
 
 0.36 ran on the ARMX6 (kit 38: Check 22, GC320 28, Video 49, Present 72,
