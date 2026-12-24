@@ -62,5 +62,6 @@ void imx6_pub_free (void);		/* (0.15) the published fences' area goes */
 
 void imx6_modules_changed (void);	/* (0.34) a module has started or gone */
 int imx6_other_cores (void);		/* (0.38) MWC is loaded */
-extern uint32_t imx6_l1_passes;
+extern uint32_t imx6_l1_passes, imx6_l1_alls;
+uint32_t imx6_l1_all_ns (void);		/* (0.39) MWC cleans every core's L1 in this; 0: it can't */
 #endif

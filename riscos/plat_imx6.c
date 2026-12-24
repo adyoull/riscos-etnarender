@@ -754,15 +754,80 @@ static struct plat_clean_cost clean_cost;
    but not noticed: only a little time lost) */
 static int mwc_state;			/* 0 not asked, 1 loaded, 2 not */
 uint32_t imx6_l1_passes;		/* (for *EtnaRender) */
+
+/* (0.39) MWC's own clean of every core's L1 by set and way, from its
+   interface level 17 (MWC_CacheOp 4): some 70 us whatever the size, where
+   a 1920 x 1080 frame by address takes 7 ms. By name, as MWC asks: its
+   chunk isn't fixed. It gives an error if a worker doesn't answer in
+   5 ms: by address then, and for good after three (until a module
+   starts), so a stopped worker doesn't cost every clean 5 ms */
+#define OS_SWINumberFromString 0x39
+static unsigned mwc_cacheop;		/* 0: not offered */
+static uint32_t mwc_l1_ns, mwc_l1_failed;
+uint32_t imx6_l1_alls;
+
+static int
+l1_clean_all_cores (void)
+{
+  if (!mwc_cacheop)
+    return 0;
+  regs r = {{ 4, 0, 0 }};
+  if (swix_regs (mwc_cacheop, &r))
+    {
+      if (++mwc_l1_failed >= 3)
+	mwc_cacheop = 0;
+      return 0;
+    }
+  imx6_l1_alls++;
+  return 1;
+}
+
+static void
+mwc_look (void)
+{
+  regs r = {{ 18, (unsigned) "MWC" }};
+  mwc_state = swix_regs (OS_Module, &r) ? 2 : 1;
+  mwc_cacheop = 0;
+  mwc_l1_failed = 0;
+  mwc_l1_ns = 100000;
+  if (mwc_state != 1)
+    return;
+  regs n = {{ 0, (unsigned) "MWC_Info" }}, c = {{ 0, (unsigned) "MWC_CacheOp" }};
+  if (swix_regs (OS_SWINumberFromString, &n) || swix_regs (OS_SWINumberFromString, &c))
+    return;
+  regs i = {{ 0 }};
+  if (swix_regs (n.r[0] & ~0x20000u, &i) || i.r[8] < 17)
+    return;
+  mwc_cacheop = c.r[0] & ~0x20000u;
+  /* what it takes here: the least of three */
+  uint32_t least = ~0u, alls = imx6_l1_alls;
+  for (int t = 0; t < 3 && mwc_cacheop; t++)
+    {
+      uint32_t t0 = plat_ticks ();
+      if (l1_clean_all_cores ())
+	{
+	  uint32_t d = plat_ticks () - t0;
+	  least = d < least ? d : least;
+	}
+    }
+  imx6_l1_alls = alls;
+  if (hal_ticks_ms && least && least != ~0u)
+    mwc_l1_ns = (uint32_t) ((uint64_t) least * 1000000u / hal_ticks_ms);
+}
+
 int
 imx6_other_cores (void)
 {
   if (!mwc_state)
-    {
-      regs r = {{ 18, (unsigned) "MWC" }};
-      mwc_state = swix_regs (OS_Module, &r) ? 2 : 1;
-    }
+    mwc_look ();
   return mwc_state == 1;
+}
+
+/* the ns an every-core clean takes; 0: not offered */
+uint32_t
+imx6_l1_all_ns (void)
+{
+  return imx6_other_cores () && mwc_cacheop ? mwc_l1_ns : 0;
 }
 
 /* the lines of p .. p + bytes out of every core's L1, into the L2 */
@@ -784,10 +849,10 @@ static void
 clean_whole (const void *p, uint32_t bytes, int for_cpu)
 {
   int cores = bytes && imx6_other_cores ();
-  if (cores && !for_cpu)
+  if (cores && !for_cpu && !l1_clean_all_cores ())
     l1_clean_inval (p, bytes);
   armop_clean_inval_all ();
-  if (cores && for_cpu)
+  if (cores && for_cpu && !l1_clean_all_cores ())
     l1_clean_inval (p, bytes);
   imx6_cache_wholes++;
 }
@@ -795,6 +860,9 @@ clean_whole (const void *p, uint32_t bytes, int for_cpu)
 uint32_t
 plat_clean_whole_ns (uint32_t bytes)
 {
+  uint32_t all = imx6_l1_all_ns ();	/* (0.39) */
+  if (all)
+    return clean_cost.whole_ns + all;
   return clean_cost.whole_ns
     + (imx6_other_cores () ? (uint32_t) (((uint64_t) bytes * clean_cost.l1_kb_ns) >> 10) : 0);
 }

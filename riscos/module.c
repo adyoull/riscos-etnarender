@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 38		/* 0.23 */
+#define VERSION 39		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -1787,6 +1787,18 @@ write_clean_cost (void)
       write0 (" (MWC is loaded: ");
       write_dec (imx6_l1_passes);
       write0 (" times)");
+      newline ();
+      write0 ("  every core's L1:     ");
+      uint32_t ns = imx6_l1_all_ns ();
+      if (ns)
+	{
+	  write_dec (ns / 1000);
+	  write0 (" us by MWC, used instead (");
+	  write_dec (imx6_l1_alls);
+	  write0 (" times)");
+	}
+      else
+	write0 ("by address (this MWC doesn't offer its own clean, or it failed)");
     }
   newline ();
 }

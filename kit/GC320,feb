@@ -3,7 +3,7 @@
 | (BT.601, BT.709, NV12), a tiled destination, scaling, onto the screen,
 | and 720p timed. Turns *EtnaRender 2d on for the test and off after.
 | Not with Turbo Graphics loaded. Appends to Results.
-RMEnsure EtnaRender 0.38 Error Run Check first
+RMEnsure EtnaRender 0.39 Error Run Check first
 WimpSlot -min 4000K -max 4000K
 Run <Obey$Dir>.EtnaCheck gc320 -o <Obey$Dir>.Results
 EtnaRender { >> <Obey$Dir>.Results }

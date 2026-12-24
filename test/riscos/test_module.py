@@ -185,6 +185,7 @@ class IMX6(Machine):
         self.task_names = {}
         self.modules = set()                      # modules loaded, by name (OS_Module 18)
         self.module_lookups = []
+        self.mwc_level, self.mwc_refuses, self.cleans = 0, False, []   # (0.39)
         self.files = {}
         self.handles = {}
         self.irq_swis = 0
@@ -531,6 +532,7 @@ class IMX6(Machine):
                 self.cache_ranges.append((r0, r1))
         elif address == ARMOP_ALL:
             self.cache_alls += 1
+            self.cleans.append("all")
         elif address == ARMOP_DSB:
             self.dsbs += 1
             self.dsb_seen = True
@@ -652,6 +654,15 @@ class IMX6(Machine):
                 return self._fail(number, 0x102, "Module '%s' not found" % name)
             out(1, 1)
             out(3, 0x20400000)
+            return
+        if base == 0x5B140 and self.mwc_level:    # (0.39) MWC_Info
+            out(8, self.mwc_level)
+            return
+        if base == 0x5B154 and self.mwc_level:    # (0.39) MWC_CacheOp
+            check(r[0] == 4, "MWC_CacheOp 4")
+            self.cleans.append("L1s")
+            if self.mwc_refuses:
+                return self._fail(number, 0x824410, "MWC: a worker didn't answer")
             return
         if base == 0x3A:                          # (0.25) OS_ValidateAddress: RMA and the caller's buffers
             ok = (emu.RMA <= r[0] <= r[1] <= emu.RMA + emu.RMA_SIZE) or (SCRATCH <= r[0] <= r[1] <= SCRATCH + 0x100000)
@@ -867,6 +878,9 @@ class IMX6(Machine):
         if base == 0x39:                          # OS_SWINumberFromString
             name = self.cstr(r[1])
             self.swi_names.append(name)
+            if self.mwc_level and name in ("MWC_Info", "MWC_CacheOp"):
+                out(0, 0x5B140 if name == "MWC_Info" else 0x5B154)
+                return
             if getattr(self, "no_risc3d", False) or getattr(self, "no_swi_names", False) \
                or name != "RISC3D_Register":
                 return self._fail(number, 0x1E6, "SWI name not known")
@@ -1356,7 +1370,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 38 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 39 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1861,7 +1875,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.38: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.39: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2321,6 +2335,33 @@ def cached():
     a0 = m.cache_alls
     r, d = ioctl(mod, f, ioc(3, 2, 16), struct.pack("<QII", 2 << 20, 0x10000, 0))
     check(r == 0 and m.cache_alls == a0 + 1 and len(m.cache_ranges) == 4, "a 2 MB cached BO: the whole cache cleaned (%d)" % (m.cache_alls - a0))
+    # (0.39) with MWC 1.20: every core's L1 by MWC's own clean, before the
+    # whole cache; an older MWC, or one that refuses, by address
+    def mwc_started():
+        m.uc.mem_write(SCRATCH + 0x5000, b"MWC\0")
+        m.call(mod.base + mod.service, {1: 0xDA, 2: SCRATCH + 0x5000, 12: m.pw})
+    def big_clean():
+        m.cleans = []
+        r, d = ioctl(mod, f, ioc(3, 2, 16), struct.pack("<QII", 2 << 20, 0x10000, 0))
+        check(r == 0, "a 2 MB cached BO")
+        got = m.cleans[:]
+        ioctl(mod, f, 0x40086409, struct.pack("<II", struct.unpack("<QII", d)[2] or struct.unpack("<QII", d)[3], 0))
+        return got
+    saved_modules = set(m.modules)
+    m.modules = saved_modules | {"MWC"}
+    for level, refuses, want in ((16, False, ["all"]), (17, False, ["L1s", "all"]), (17, True, ["all"])):
+        m.mwc_level, m.mwc_refuses = level, refuses
+        mwc_started()
+        got = big_clean()
+        if not refuses and level >= 17:
+            got = got[3:]                         # the three it timed
+        got = [x for x in got if x == "all" or not refuses]
+        check(got == want, "(0.39) MWC level %d%s: %s" % (level, " refusing" if refuses else "", got))
+        m.output = ""
+        mod.command("EtnaRender")
+        check(("us by MWC" in m.output) == (level >= 17 and not refuses), "(0.39) *EtnaRender says which\n" + m.output)
+    m.modules, m.mwc_level, m.mwc_refuses = saved_modules, 0, False
+    mwc_started()
     # (0.19) erratum 764369: every clean by range came right after the
     # DSB_ReadWrite ARMop; and pages claimed write-combined were cleaned
     # from the caches once (by range, or whole for the big claims)

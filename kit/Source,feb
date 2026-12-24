@@ -1,6 +1,6 @@
 | Source: after Video (kit 38). A YUV picture whose planes start at, and
 | whose rows are, every multiple of 8 bytes: which come out right. Appends
 | to Results.
-RMEnsure EtnaRender 0.38 Error Run Check first
+RMEnsure EtnaRender 0.39 Error Run Check first
 WimpSlot -min 6000K -max 6000K
 Run <Obey$Dir>.EtnaCheck source -o <Obey$Dir>.Results
