@@ -21,6 +21,10 @@
 - RISC3D_GPUCaps' features bit 11, `R3D_CAPS_YUV_VSYNC`: YUV presents
   take VSYNC (they have since 0.33; now a program can ask).
 
+Kit 40 on the ARMX6: all passed (Check 22, GC320 28, Video 49, Present
+72, Extras 23, Source 12, PClean 24, HangTest 14, CoresTest 3), with no
+timeouts, resets or faults outside HangTest and Ridgeline.
+
 ## 0.37 (22 December 2026) - a YUV source's luma start needs room in its rows
 
 0.36 ran on the ARMX6 (kit 38: Check 22, GC320 28, Video 49, Present 72,
