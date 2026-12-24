@@ -1,5 +1,26 @@
 # Changes
 
+## 0.39 (24 December 2026) - MWC cleans every core's cache, much faster
+
+- **With MWC 1.20 (its test 1, not released yet), 0.38's extra 7 ms for a
+  big cached frame is gone.** That MWC can clean every core's L1 at once
+  (`MWC_CacheOp` 4, interface level 17), and the driver uses it in place
+  of cleaning the buffer by address. On the ARMX6 it takes 35 us.
+  A whole 1920 x 1080 frame's present call: 11.7 ms with MWC 1.18,
+  4.3 ms with 1.20, every pixel right with both.
+- With an older MWC, or if MWC's clean gives an error, 0.39 does what
+  0.38 does. Without MWC nothing changes.
+- `*EtnaRender` says which is used ("every core's L1").
+
+Kit 41 on the ARMX6, with MWC 1.20 test 1: all passed (Check 22, GC320 28,
+Video 49, Present 72, Extras 23, Source 12, PClean 24, HangTest 14,
+CoresTest 3), with no time-outs, resets or faults outside HangTest. With
+MWC 1.18: Check and CoresTest, passed.
+
+Ridgeline's hang (0.38) was Mesa's, and is fixed in riscos-mesa
+20.3.5-37test2: a draw split over two jobs now has all its state in the
+second.
+
 ## 0.38 (24 December 2026) - other cores' caches, and a hung job kept
 
 - **Big cached buffers are right when a worker core draws or reads them**
