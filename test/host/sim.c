@@ -625,6 +625,10 @@ test_hang (void)
   int f = etna_open (gpu, 0), f2 = etna_open (gpu, 0);
   CHECK (nop_job (f) == 1 && wait_fence (f, 1, 10) == 0);
 
+  static union { struct etna_hang_save k; uint32_t w[4096]; } keep;	/* (0.38) */
+  memset (&keep, 0, sizeof keep);
+  gpu->hang_save = &keep.k;
+  gpu->hang_save_room = sizeof keep - sizeof keep.k;
   /* a stream that stalls the front end for ever (a STALL with no
      semaphore sent), and two good ones after it */
   sim.freeze_at_stall = 1;
@@ -653,6 +657,13 @@ test_hang (void)
   CHECK (hg->seq == 2 && hg->dma_address == hg->stream_va && hg->stream_bytes == 16);
   CHECK (hg->words_at && hg->words[(hg->dma_address - hg->words_at) / 4] == VIV_FE_STALL_HEADER_OP_STALL);
   CHECK (strstr (sim.last_log, "recover hung GPU"));
+  /* (0.38) kept whole when asked: the job's commands and its BOs; the first only */
+  {
+    const struct etna_hang_save *k = gpu->hang_save;
+    CHECK (k && k->magic == 0x484E5445 && k->hang.seq == 2 && k->saved_bytes == 16 && k->header_bytes == sizeof *k);
+    CHECK (((const uint32_t *) (k + 1))[0] == VIV_FE_STALL_HEADER_OP_STALL && k->model == gpu->identity.model);
+    gpu->hang_save = 0;
+  }
   /* after the reset: the front end started again, the MMU set up again,
      the pipe selected again, and the GPU works */
   CHECK (sim.starts == 2 && gpu->state == ETNA_GPU_STATE_RUNNING);
@@ -2348,7 +2359,7 @@ test_present_clean_src (void)
      range each, after one barrier (0.24) */
   r[0] = (struct drm_riscos_present_rect) { 0, 0, 16, 8, 8, 4 };
   p.rect_count = 1;
-  sim.clean_cost = (struct plat_clean_cost) { 100, 6500, 2700000, 1 };
+  sim.clean_cost = (struct plat_clean_cost) { 100, 6500, 2700000, 1, 0 };
   sim.clean_n = 0, sim.clean_dsbs = 0;
   CHECK (present (f, &p, 0) == 0 && p.out_sync);
   CHECK (sim.clean_n == 8 && sim.clean_off[0] == 4 * stride + 32 && sim.clean_len[0] == 64
@@ -2364,7 +2375,7 @@ test_present_clean_src (void)
 	 && sim.clean_dsbs == 1 && gpu->stats.present_clean_spans == 1);
   CHECK (wait_fence (f, p.out_sync, 10) == 0);
   /* (0.24) a whole cache cheaper than even that: the whole cache, no barrier */
-  sim.clean_cost = (struct plat_clean_cost) { 20000, 6500, 30000, 1 };
+  sim.clean_cost = (struct plat_clean_cost) { 20000, 6500, 30000, 1, 0 };
   sim.clean_n = 0, sim.clean_dsbs = 0, sim.clean_wholes = 0;
   CHECK (present (f, &p, 0) == 0);
   CHECK (sim.clean_n == 0 && sim.clean_dsbs == 0 && sim.clean_wholes == 1);

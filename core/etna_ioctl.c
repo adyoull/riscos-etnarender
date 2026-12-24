@@ -88,7 +88,7 @@ gem_cpu_prep (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_cpu_prep *args
      since the CPU last looked (else the CPU's copy is still right) */
   if (r == 0 && b->cached && b->cpu_stale_seq != b->last_write_seq && !b->no_cpu_reads)
     {
-      plat_cache_clean_inval (gpu, etna_bo_cpu (gpu, bo), b->npages * ETNA_PAGE);
+      plat_cache_for_cpu (gpu, etna_bo_cpu (gpu, bo), b->npages * ETNA_PAGE);
       b->cpu_stale_seq = b->last_write_seq;
       gpu->stats.cache_preps++;
     }

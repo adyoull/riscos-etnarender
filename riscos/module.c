@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 37		/* 0.23 */
+#define VERSION 38		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -145,7 +145,7 @@ ERROR_BLOCK (err_reason, 0x82400E, "RISC3D asked EtnaRender for something it doe
    which shared &81D38E in the provisional block, have their own */
 ERROR_BLOCK (err_setting, 0x824010, "EtnaRender has no setting of that name");
 ERROR_BLOCK (err_range, 0x824011, "That value is outside the setting's range");
-ERROR_BLOCK (err_syntax, 0x82400F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | cleancost | sleep on|off | memory [<keep MB> [<ahead MB>]] | upcalls on|off | irqack on|off | claimclean on|off | gpuclock 1|2|4|8 | 2d on|off|zero]");
+ERROR_BLOCK (err_syntax, 0x82400F, "Syntax: *EtnaRender [counters [list | off | <event> ...] | cache [<KB>] | cleancost | sleep on|off | memory [<keep MB> [<ahead MB>]] | upcalls on|off | irqack on|off | claimclean on|off | gpuclock 1|2|4|8 | 2d on|off|zero | hang on|off|save <file>]");
 
 /* (0.16) libgcc's division by zero would call raise(), which a module
    hasn't: the division routines (used from 0.16, for averages and the
@@ -1022,7 +1022,8 @@ driver_call_body (regs *r)
 		c.formats |= R3D_CAPS_FMT_I420
 		  | (dev->g2d.minor[0] & chipMinorFeatures0_2DPE20 ? R3D_CAPS_FMT_NV12 : 0);
 		c.present_flags |= R3D_PRESENT_SCALE | R3D_PRESENT_BILINEAR | R3D_PRESENT_BT709;
-		c.features |= R3D_CAPS_CONVERT;	/* (0.29) */
+		c.features |= R3D_CAPS_CONVERT	/* (0.29) */
+		  | R3D_CAPS_YUV_VSYNC;		/* (0.38; RISC3D's answer: not in present_flags) */
 		c.convert_layouts = 1u << R3D_LAYOUT_LINEAR;
 	      }
 	    else if (dev->g2d.state == 2)
@@ -1361,6 +1362,8 @@ mod_final (int fatal)
   /* (the GPU is left powered and clocked: turning the PU domain off
      would also turn the video codec off, which isn't ours) */
   imx6_memory_free ();
+  if (dev)
+    plat_free (dev->hang_save);		/* (0.38) */
   plat_free (dev);
   dev = 0;
   return 0;
@@ -1774,7 +1777,17 @@ write_clean_cost (void)
   write_dec (k->whole_ns / 1000);
   write0 (" us (");
   write0 (k->measured ? "measured" : "defaults: no fine clock");
-  write0 (")");
+  write0 ("); the L1s ");
+  write_dec (k->l1_kb_ns);
+  write0 (" ns a KB more");
+  if (!imx6_other_cores ())
+    write0 (", not now (no MWC)");
+  else
+    {
+      write0 (" (MWC is loaded: ");
+      write_dec (imx6_l1_passes);
+      write0 (" times)");
+    }
   newline ();
 }
 
@@ -1886,6 +1899,28 @@ show_power (const char *when, const struct imx6_power *p)
   hex ("  CCGR3 ", p->ccgr3);
   hex ("  CCGR6 ", p->ccgr6);
   hex ("  CBCMR ", p->cbcmr);
+  newline ();
+}
+
+/* (0.38) */
+#define HANG_ROOM (128u << 10)
+static void
+write_hang_save (void)
+{
+  const struct etna_hang_save *k = dev ? dev->hang_save : 0;
+  write0 ("Hung job kept:         ");
+  if (!k)
+    write0 ("no (*EtnaRender hang on keeps the next)");
+  else if (!k->magic)
+    write0 ("none yet; the next one will be");
+  else
+    {
+      write0 ("job ");
+      write_dec (k->hang.seq);
+      write0 (", ");
+      write_dec (k->saved_bytes);
+      write0 (" bytes of commands (*EtnaRender hang save <file>)");
+    }
   newline ();
 }
 
@@ -2086,6 +2121,60 @@ mod_command_body (int index, const char *tail, int argc)
 	  imx6_clean_cost_measure ();
 	  write_clean_cost ();
 	  return 0;
+	}
+      if (word_is (tail, "hang"))
+	{
+	  /* (0.38) *EtnaRender hang on|off|save <file> */
+	  const char *t = tail + 4;
+	  while (*t == ' ')
+	    t++;
+	  if (!dev)
+	    return ERR (err_syntax);
+	  if (word_is (t, "on"))
+	    {
+	      /* (asked again: ready for another) */
+	      if (!dev->hang_save)
+		dev->hang_save = plat_alloc (HANG_ROOM + sizeof *dev->hang_save);
+	      if (dev->hang_save)
+		{
+		  dev->hang_save_room = HANG_ROOM;
+		  dev->hang_save->magic = 0;
+		}
+	      write_hang_save ();
+	      return 0;
+	    }
+	  if (word_is (t, "off"))
+	    {
+	      struct etna_hang_save *k = dev->hang_save;
+	      dev->hang_save = 0;
+	      plat_free (k);
+	      write_hang_save ();
+	      return 0;
+	    }
+	  if (word_is (t, "save"))
+	    {
+	      t += 4;
+	      while (*t == ' ')
+		t++;
+	      if (*t <= ' ')
+		return ERR (err_syntax);
+	      struct etna_hang_save *k = dev->hang_save;
+	      if (!k || !k->magic)
+		{
+		  write_hang_save ();
+		  return 0;
+		}
+	      /* OS_File 10: type Data (the name ends at the command's end) */
+	      regs o = {{ 10, (unsigned) t, 0xFFD, 0, (unsigned) k, (unsigned) k + k->header_bytes + k->saved_bytes }};
+	      void *e = swix_regs (OS_File, &o);
+	      if (!e)
+		{
+		  write0 ("The hung job written; *EtnaRender hang on keeps the next.");
+		  newline ();
+		}
+	      return e;
+	    }
+	  return ERR (err_syntax);
 	}
       if (word_is (tail, "cache"))
 	{
@@ -2519,6 +2608,8 @@ mod_command_body (int index, const char *tail, int argc)
   show_hang ("First hang", &s->first_hang);
   if (s->timeouts > 1)
     show_hang ("Last hang", &s->last_hang);
+  if (s->timeouts || dev->hang_save)
+    write_hang_save ();
   for (unsigned i = imx6_log_next > IMX6_LOG ? imx6_log_next - IMX6_LOG : 0; i < imx6_log_next; i++)
     {
       write0 ("Log: ");

@@ -202,6 +202,22 @@ struct etna_hang
   uint32_t words[8];			/* the command words around dma_address */
 };
 
+/* (0.38) A hung job kept whole, for whoever wrote its commands: made by
+   *EtnaRender hang on, filled by the first hang after, written to a file
+   by *EtnaRender hang save. tools/hangdump.py reads it */
+#define ETNA_HANG_BOS 128
+struct etna_hang_save
+{
+  uint32_t magic;			/* "ETNH"; 0: nothing kept yet */
+  uint32_t version;			/* 1 */
+  uint32_t header_bytes;		/* the stream starts there */
+  uint32_t saved_bytes;			/* of the stream (all of it, if there was room) */
+  struct etna_hang hang;
+  uint32_t model, revision;
+  uint32_t nbos;			/* the job's BOs (the first ETNA_HANG_BOS) */
+  struct { uint32_t va, bytes, handle, flags; } bo[ETNA_HANG_BOS];
+};
+
 /* EtnaRender_Info r8 points here: add to the end only */
 struct etna_stats
 {
@@ -440,6 +456,8 @@ struct etna_dev
   uint32_t pages_used;
   struct etna_file files[ETNA_MAX_FILES];
   struct etna_stats stats;
+  struct etna_hang_save *hang_save;	/* (0.38) room for a hung job (0: not asked for) */
+  uint32_t hang_save_room;		/* bytes of stream it has room for */
 
   /* (0.26) the 2D core (etna_2d.c) */
   struct etna2d

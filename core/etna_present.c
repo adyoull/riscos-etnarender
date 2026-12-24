@@ -1144,9 +1144,9 @@ present_clean (struct etna_dev *gpu, int f, uint32_t handle, int raster, uint32_
     plan_ns = k->range_ns + (((uint64_t) size * k->kb_ns) >> 10), plan_ranges = 1;
   if (!plan_ranges)
     return 0;
-  if (plan_ns >= k->whole_ns || plan_ranges > 256 * 16)
+  if (plan_ns >= plat_clean_whole_ns (size) || plan_ranges > 256 * 16)
     {
-      plat_cache_clean_inval_whole (gpu);
+      plat_cache_clean_inval_whole (gpu, cpu, size, 0);
       gpu->stats.present_clean_wholes++;
       return 0;
     }
@@ -1344,9 +1344,9 @@ etna_cpu_read (struct etna_dev *gpu, const void *p, uint32_t bytes)
     return -ETNA_EFAULT;
   const struct plat_clean_cost *k = plat_clean_cost ();
   uint64_t ns = k->range_ns + (((uint64_t) bytes * k->kb_ns) >> 10);
-  if (ns >= k->whole_ns)
+  if (ns >= plat_clean_whole_ns (bytes))
     {
-      plat_cache_clean_inval_whole (gpu);
+      plat_cache_clean_inval_whole (gpu, p, bytes, 1);
       gpu->stats.cpu_read_wholes++;
       return 0;
     }

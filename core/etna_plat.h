@@ -56,11 +56,20 @@ struct plat_clean_cost
 {
   uint32_t range_ns, kb_ns, whole_ns;
   uint32_t measured;			/* 0: the defaults */
+  uint32_t l1_kb_ns;			/* (0.38) a KB of the L1s by address, beside a whole clean */
 };
 const struct plat_clean_cost *plat_clean_cost (void);
 void plat_cache_range_dsb (void);
 void plat_cache_clean_inval_range (struct etna_dev *gpu, const void *p, uint32_t bytes);
-void plat_cache_clean_inval_whole (struct etna_dev *gpu);
+/* (0.38) The whole cache, for the sake of these bytes. It works by set
+   and way: this core's L1 and the shared L2. When other cores may run a
+   program's threads (MWC), the bytes are cleaned from every L1 by
+   address too: before (the CPU's writes on their way to the GPU), or
+   after (the GPU's on their way to the CPU) */
+void plat_cache_clean_inval_whole (struct etna_dev *gpu, const void *p, uint32_t bytes, int for_cpu);
+uint32_t plat_clean_whole_ns (uint32_t bytes);	/* what that costs now */
+/* (0.38) as plat_cache_clean_inval, for the CPU to read what the GPU wrote */
+void plat_cache_for_cpu (struct etna_dev *gpu, const void *p, uint32_t bytes);
 /* (0.13) the same, safe in the interrupt (no SWI, not timed) */
 void plat_cache_clean_inval_irq (struct etna_dev *gpu, const void *p, uint32_t bytes);
 /* after claim: the page's physical address (MMU version 1's entries are

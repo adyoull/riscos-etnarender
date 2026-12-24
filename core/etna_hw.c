@@ -1087,6 +1087,33 @@ etna_record_hang (struct etna_dev *gpu, struct etna_job *job)
   if (!gpu->stats.first_hang.seq)
     gpu->stats.first_hang = h;
   gpu->stats.last_hang = h;
+  /* (0.38) the job kept whole, once */
+  struct etna_hang_save *k = gpu->hang_save;
+  if (k && !k->magic)
+    {
+      k->version = 1;
+      k->header_bytes = sizeof *k;
+      k->hang = h;
+      k->model = gpu->identity.model;
+      k->revision = gpu->identity.revision;
+      k->nbos = 0;
+      for (u32 i = 0; i < job->nbos && i < ETNA_HANG_BOS; i++)
+	{
+	  struct etna_bo *b = &gpu->bos[job->bos[i]];
+	  k->bo[i].va = etna_bo_iova (gpu, job->bos[i]);
+	  k->bo[i].bytes = b->npages * ETNA_PAGE;
+	  k->bo[i].handle = b->handle;
+	  k->bo[i].flags = b->cached | b->imported << 1;
+	  k->nbos++;
+	}
+      u32 at = h.stream_va - gpu->cmdbuf_iova, n = h.stream_bytes < gpu->hang_save_room ? h.stream_bytes : gpu->hang_save_room;
+      if (at < gpu->cmd_bytes && n <= gpu->cmd_bytes - at)
+	{
+	  memcpy (k + 1, &gpu->cmd[at / 4], n);
+	  k->saved_bytes = n;
+	}
+      k->magic = 0x484E5445;		/* "ETNH" */
+    }
 }
 
 /* Linux's etnaviv_gpu_recover_hang: the GPU reset and set up again; the

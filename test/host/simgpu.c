@@ -813,11 +813,25 @@ plat_cache_threshold (void)
   return 1u << 20;
 }
 
+/* (0.38) */
+void
+plat_cache_for_cpu (struct etna_dev *gpu, const void *p, uint32_t bytes)
+{
+  plat_cache_clean_inval (gpu, p, bytes);
+}
+
+uint32_t
+plat_clean_whole_ns (uint32_t bytes)
+{
+  const struct plat_clean_cost *k = plat_clean_cost ();
+  return k->whole_ns + (uint32_t) (((uint64_t) bytes * k->l1_kb_ns) >> 10);
+}
+
 /* (0.24) */
 const struct plat_clean_cost *
 plat_clean_cost (void)
 {
-  static const struct plat_clean_cost defaults = { 20000, 6500, 2700000, 0 };
+  static const struct plat_clean_cost defaults = { 20000, 6500, 2700000, 0, 0 };
   return sim.clean_cost.whole_ns ? &sim.clean_cost : &defaults;
 }
 
@@ -834,9 +848,9 @@ plat_cache_clean_inval_range (struct etna_dev *gpu, const void *p, uint32_t byte
 }
 
 void
-plat_cache_clean_inval_whole (struct etna_dev *gpu)
+plat_cache_clean_inval_whole (struct etna_dev *gpu, const void *p, uint32_t bytes, int for_cpu)
 {
-  (void) gpu;
+  (void) gpu, (void) p, (void) bytes, (void) for_cpu;
   sim.cache_ops++;
   sim.clean_wholes++;
 }

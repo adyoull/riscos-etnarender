@@ -69,6 +69,7 @@ struct r3d_present
 #define R3D_DRIVER_CPU_READ 15		/* (RISC3D 0.18) r1 = file, r2 = address, r3 = length: the CPU
 					   is about to read what the GPU wrote there */
 #define R3D_FLAG_CPU_READ (1u << 10)	/* at RISC3D_Register: reason 15 answered */
+#define R3D_CAPS_YUV_VSYNC (1u << 11)	/* features: YUV presents take VSYNC (EtnaRender 0.38) */
 #define R3D_CAPS_IN_FENCE (1u << 7)	/* features: IN_FENCE taken; fences good from any file */
 #define R3D_CAPS_CPU_READ (1u << 8)	/* features: RISC3D_CPURead answered */
 

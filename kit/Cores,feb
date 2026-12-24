@@ -1,0 +1,7 @@
+| Cores: after Check (kit 40). Big cached buffers drawn and read by a
+| thread on another core (MWC): whether everything reaches the GPU, and
+| comes back. Needs RISC3D 0.19 or later, UnixLib 5.0.3.13 or later, MWC
+| and a 32 bpp screen. Writes over part of the screen. Appends to Results.
+EtnaRender 2d on
+WimpSlot -min 16000K -max 16000K
+Run <Obey$Dir>.CoresTest -o <Obey$Dir>.Results

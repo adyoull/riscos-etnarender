@@ -746,6 +746,59 @@ plat_cache_ok (void)
    ARMX6 that is about 490 KB. A threshold given to *EtnaRender cache is
    kept to exactly */
 static struct plat_clean_cost clean_cost;
+
+/* (0.38) Are there other cores that may hold a program's lines? MWC runs
+   threads there. Its workers and core 0 have ACTLR.SMP and FW on, so an
+   operation by address reaches every core's L1; one by set and way
+   reaches only this one's. Asked again when a module starts. (MWC gone
+   but not noticed: only a little time lost) */
+static int mwc_state;			/* 0 not asked, 1 loaded, 2 not */
+uint32_t imx6_l1_passes;		/* (for *EtnaRender) */
+int
+imx6_other_cores (void)
+{
+  if (!mwc_state)
+    {
+      regs r = {{ 18, (unsigned) "MWC" }};
+      mwc_state = swix_regs (OS_Module, &r) ? 2 : 1;
+    }
+  return mwc_state == 1;
+}
+
+/* the lines of p .. p + bytes out of every core's L1, into the L2 */
+static void
+l1_clean_inval (const void *p, uint32_t bytes)
+{
+  uintptr_t a = (uintptr_t) p & ~(uintptr_t) 31, e = (uintptr_t) p + bytes;
+  range_dsb ();				/* (764369) */
+  for (; a < e; a += 32)
+    __asm__ volatile ("mcr p15, 0, %0, c7, c14, 1" :: "r" (a) : "memory");	/* DCCIMVAC */
+  __asm__ volatile ("dsb sy" ::: "memory");
+  imx6_l1_passes++;
+}
+
+/* The CPU's writes go down before the L2 is cleaned to memory. The
+   GPU's come up after the L2 has let go of its old lines, or an L1 could
+   fetch one back in between */
+static void
+clean_whole (const void *p, uint32_t bytes, int for_cpu)
+{
+  int cores = bytes && imx6_other_cores ();
+  if (cores && !for_cpu)
+    l1_clean_inval (p, bytes);
+  armop_clean_inval_all ();
+  if (cores && for_cpu)
+    l1_clean_inval (p, bytes);
+  imx6_cache_wholes++;
+}
+
+uint32_t
+plat_clean_whole_ns (uint32_t bytes)
+{
+  return clean_cost.whole_ns
+    + (imx6_other_cores () ? (uint32_t) (((uint64_t) bytes * clean_cost.l1_kb_ns) >> 10) : 0);
+}
+
 static int
 whole_is_best (uint32_t bytes)
 {
@@ -754,21 +807,17 @@ whole_is_best (uint32_t bytes)
   if (cache_threshold_given || !clean_cost.measured)
     return 0;
   uint64_t ns = clean_cost.range_ns + (((uint64_t) bytes * clean_cost.kb_ns) >> 10);
-  return ns >= 2 * (uint64_t) clean_cost.whole_ns;
+  return ns >= 2 * (uint64_t) plat_clean_whole_ns (bytes);
 }
 
-void
-plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)
+static void
+clean_inval (const void *p, uint32_t bytes, int for_cpu)
 {
-  (void) gpu;
   if (!plat_cache_ok () || !bytes)
     return;
   uint32_t t0 = plat_time_cs ();
   if (whole_is_best (bytes))
-    {
-      armop_clean_inval_all ();
-      imx6_cache_wholes++;
-    }
+    clean_whole (p, bytes, for_cpu);
   else
     {
       range_dsb ();
@@ -776,6 +825,20 @@ plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)
       imx6_cache_ranges++;
     }
   imx6_cache_cs += plat_time_cs () - t0;
+}
+
+void
+plat_cache_clean_inval (struct etna_dev *gpu, const void *p, uint32_t bytes)
+{
+  (void) gpu;
+  clean_inval (p, bytes, 0);
+}
+
+void
+plat_cache_for_cpu (struct etna_dev *gpu, const void *p, uint32_t bytes)
+{
+  (void) gpu;
+  clean_inval (p, bytes, 1);
 }
 
 /* ---- (0.24) a present's clean, planned by cost ---- */
@@ -800,18 +863,16 @@ plat_cache_clean_inval_range (struct etna_dev *gpu, const void *p, uint32_t byte
 }
 
 void
-plat_cache_clean_inval_whole (struct etna_dev *gpu)
+plat_cache_clean_inval_whole (struct etna_dev *gpu, const void *p, uint32_t bytes, int for_cpu)
 {
   (void) gpu;
-  if (!plat_cache_ok ())
-    return;
-  armop_clean_inval_all ();
-  imx6_cache_wholes++;
+  if (plat_cache_ok ())
+    clean_whole (p, bytes, for_cpu);
 }
 
 /* The defaults, where nothing was measured: from Strada's ARMX6 run of
    0.23 (174 ranges and 430 KB in 6.3 ms; the whole cache 2.7 ms) */
-static struct plat_clean_cost clean_cost = { 20000, 6500, 2700000, 0 };
+static struct plat_clean_cost clean_cost = { 20000, 6500, 2700000, 0, 1000 };
 
 const struct plat_clean_cost *
 plat_clean_cost (void)
@@ -841,7 +902,7 @@ imx6_clean_cost_measure (void)
   if (!buf)
     return 0;
   uint8_t *b = (uint8_t *) (((uintptr_t) buf + 31) & ~(uintptr_t) 31);
-  uint32_t one = ~0u, many = ~0u, whole = ~0u;
+  uint32_t one = ~0u, many = ~0u, whole = ~0u, l1 = ~0u;
   for (int t = 0; t < 5; t++)
     {
       memset (b, t, CC_BYTES);
@@ -857,6 +918,11 @@ imx6_clean_cost_measure (void)
 	armop_clean_inval_range (b + i, b + i + 1024);
       d = plat_ticks () - t0;
       many = d < many ? d : many;
+      memset (b, t + 3, CC_BYTES);
+      t0 = plat_ticks ();
+      l1_clean_inval (b, CC_BYTES);	/* (0.38) */
+      d = plat_ticks () - t0;
+      l1 = d < l1 ? d : l1;
       memset (b, t + 2, CC_BYTES);
       t0 = plat_ticks ();
       armop_clean_inval_all ();
@@ -874,6 +940,7 @@ imx6_clean_cost_measure (void)
   clean_cost.range_ns = range_ns ? range_ns : 1;
   clean_cost.kb_ns = kb_ns ? kb_ns : 1;
   clean_cost.whole_ns = whole_ns;
+  clean_cost.l1_kb_ns = ticks_ns (l1) / 64;
   clean_cost.measured = 1;
   return 1;
 }
@@ -885,10 +952,7 @@ plat_cache_clean_inval_irq (struct etna_dev *gpu, const void *p, uint32_t bytes)
   if (!plat_cache_ok () || !bytes)
     return;
   if (whole_is_best (bytes))
-    {
-      armop_clean_inval_all ();
-      imx6_cache_wholes++;
-    }
+    clean_whole (p, bytes, 0);
   else
     {
       range_dsb ();
@@ -1460,6 +1524,7 @@ static int no_other_2d;			/* (0.34) looked, and there was none; asked again when
 void
 imx6_modules_changed (void)
 {
+  mwc_state = 0;			/* (0.38) */
   no_other_2d = 0;
 }
 

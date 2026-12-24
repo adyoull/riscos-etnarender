@@ -1,4 +1,4 @@
-EtnaRender test kit 39 (EtnaRender 0.37, 22 December 2026)
+EtnaRender test kit 40 (EtnaRender 0.38, 24 December 2026)
 =========================================================
 
 EtnaRender is a driver for the 3D graphics processor in i.MX6 computers
@@ -183,6 +183,9 @@ at, and whose rows are, every multiple of 8 bytes, at its own size and
 scaled. What the core can't do must be refused, and the rest be right.
 Kit 39 (EtnaRender 0.37) adds parts of the picture to Source, and a
 luma start with room in the rows for it.
+Kit 40 (EtnaRender 0.38) adds Cores: a big cached frame drawn by a
+thread on another core (MWC) and presented, and one the GPU writes and
+that thread reads. Every pixel is checked.
 
 What VPU tests (kit 29)
 

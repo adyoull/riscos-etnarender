@@ -3,7 +3,7 @@
 | read back by the ARM, and parts of it read back by the processor, as
 | EtnaRender 0.13 does to present one. Takes a few seconds. Appends to
 | Results.
-RMEnsure EtnaRender 0.37 Error Run Check first
+RMEnsure EtnaRender 0.38 Error Run Check first
 WimpSlot -min 12000K -max 12000K
 Run <Obey$Dir>.EtnaCheck split -o <Obey$Dir>.Results
 EtnaRender { >> <Obey$Dir>.Results }
