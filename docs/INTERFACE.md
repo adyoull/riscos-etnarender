@@ -465,8 +465,11 @@ other cores' L1s. When MWC is loaded, one done for a buffer (CPU_PREP,
 CPU_FINI, a CLEAN_SRC present, RISC3D_CPURead) also cleans the buffer by
 address, which all cores hear, so a worker may draw or read it. That
 costs about 0.86 us a KB on the ARMX6 (7 ms for 1920 x 1080 x 4); the
-"clean planned with" line shows it. Cleans of a range always reached
-every core. Write-combined buffers need none of this.
+"clean planned with" line shows it. (0.39) Where MWC's interface level is
+17 or more (MWC 1.20), its own clean of every core's L1 (`MWC_CacheOp` 4)
+is used instead: about 0.07 ms whatever the size. If it gives an error,
+by address; after three errors, by address until a module starts. Cleans
+of a range always reached every core. Write-combined buffers need none of this.
 
 ## Time
 
