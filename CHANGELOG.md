@@ -21,6 +21,14 @@
 - Stats 134 to 138: refusals (addresses, memory, handles), page moves given
   up, the most pages lent at once.
 
+Kit 42 on the ARMX6: a 1920 x 1080 frame lent 60 times over, and drawn
+through the last and the first: right with 0.40; 0.39 refuses the 31st.
+Check 22, GC320 28, Video 49, Present 72, Extras 23, Source 12, PClean 24
+and HangTest 14: all passed. CoresTest's tests on another core weren't
+run: MWC's workers were held there by the page move described above. The
+page move that never ends, the wait for both cores, and MWC's clean tried
+again are tested on the models only.
+
 ## 0.39 (24 December 2026) - MWC cleans every core's cache, much faster
 
 - **With MWC 1.20 (its test 1, not released yet), 0.38's extra 7 ms for a
