@@ -353,21 +353,30 @@ int
 etna_bo_create (struct etna_dev *gpu, uint32_t bytes, uint32_t flags, int *bo_out)
 {
   if (bytes == 0 || bytes > gpu->area_pages * ETNA_PAGE)
-    return bytes ? -ETNA_ENOMEM : -ETNA_EINVAL;
+    {
+      gpu->stats.refused_addresses += bytes != 0;
+      return bytes ? -ETNA_ENOMEM : -ETNA_EINVAL;
+    }
   uint32_t n = (bytes + ETNA_PAGE - 1) / ETNA_PAGE, first;
   int bo;
   for (bo = 1; bo < ETNA_MAX_BOS; bo++)
     if (!gpu->bos[bo].used)
       break;
   if (bo == ETNA_MAX_BOS)
-    return -ETNA_ENOMEM;
+    {
+      gpu->stats.refused_slots++;
+      return -ETNA_ENOMEM;
+    }
   /* (0.09) ETNA_BO_CACHED is honoured when the platform can keep the
      caches right (Linux maps it cached and syncs it in CPU_PREP and
      CPU_FINI); otherwise, and for WC and UNCACHED, write-combined */
   int cached = (flags & ETNA_BO_CACHED) && plat_cache_ok ();
   int pooled = find_pooled (gpu, n, cached, &first);
   if (!pooled && !find_pages (gpu, n, &first, 1) && !find_pages (gpu, n, &first, 0))
-    return -ETNA_ENOMEM;
+    {
+      gpu->stats.refused_addresses++;
+      return -ETNA_ENOMEM;
+    }
   if (back_pages (gpu, first, n, cached))
     {
       /* RISC OS had too little: the kept pages elsewhere go back, and
@@ -376,6 +385,7 @@ etna_bo_create (struct etna_dev *gpu, uint32_t bytes, uint32_t flags, int *bo_ou
       if (!find_pages (gpu, n, &first, 0) || back_pages (gpu, first, n, cached))
 	{
 	  etna_pool_trim (gpu, etna_pool_keep (gpu));
+	  gpu->stats.refused_memory++;
 	  return -ETNA_ENOMEM;
 	}
     }
@@ -419,30 +429,35 @@ etna_bo_create (struct etna_dev *gpu, uint32_t bytes, uint32_t flags, int *bo_ou
   return 0;
 }
 
-/* (0.15) kept pages first..first+n-1 back (an import's GPU addresses) */
-static void
-unpool_range (struct etna_dev *gpu, uint32_t first, uint32_t n)
+/* (0.40) n GPU addresses together for an import, page by page from the
+   area's end. Imports took theirs from the area until 0.39, though they
+   need none of RISC OS's: Strada's tabs filled its 256 MB with some 100
+   MB of the machine's memory in it, and buffers were refused */
+static int
+find_import (struct etna_dev *gpu, uint32_t n, uint32_t *first)
 {
-  for (uint32_t p = first; p < first + n;)
+  uint32_t run = 0;
+  for (uint32_t p = 0; p < gpu->import_space; p++)
     {
-      if (!bit (gpu->page_backed, p))
+      if (!(p & 31) && gpu->import_map[p >> 5] == ~0u)
 	{
-	  p++;
+	  run = 0;
+	  p += 31;
 	  continue;
 	}
-      uint32_t k = 1;
-      while (p + k < first + n && bit (gpu->page_backed, p + k)
-	     && bit (gpu->page_backed_cached, p + k) == bit (gpu->page_backed_cached, p))
-	k++;
-      unpool (gpu, p, k);
-      p += k;
+      run = bit (gpu->import_map, p) ? 0 : run + 1;
+      if (run >= n)
+	{
+	  *first = gpu->area_pages + p + 1 - n;
+	  return 1;
+	}
     }
+  return 0;
 }
 
 /* (0.15) Linux's etnaviv_gem_new_userptr, and V3DRender's import (its
    0.11): the program's own memory, page-aligned, in the GPU's address
-   space. A run of the area's pages gives it GPU addresses (they are
-   never claimed or mapped for the CPU), and the GPU's MMU points them
+   space (0.40: addresses of its own, not the area's), and the GPU's MMU points them
    at the memory's physical pages, found now in the caller's context.
    Linux pins the pages; RISC OS has no pinning, but says before it
    moves any (etna_pages_unsafe). Cached unless the program says the CPU
@@ -457,14 +472,20 @@ etna_bo_import (struct etna_dev *gpu, uintptr_t cpu, uint32_t bytes, uint32_t fl
       || (flags & ~(ETNA_IMPORT_UNCACHED | ETNA_IMPORT_NO_CPU_WRITES | ETNA_IMPORT_NO_CPU_READS)))
     return -ETNA_EINVAL;
   uint32_t n = bytes / ETNA_PAGE, first;
-  if (n >= gpu->area_pages)
-    return -ETNA_ENOMEM;
   int bo;
   for (bo = 1; bo < ETNA_MAX_BOS; bo++)
     if (!gpu->bos[bo].used)
       break;
   if (bo == ETNA_MAX_BOS)
-    return -ETNA_ENOMEM;
+    {
+      gpu->stats.refused_slots++;
+      return -ETNA_ENOMEM;
+    }
+  if (!find_import (gpu, n, &first))
+    {
+      gpu->stats.refused_addresses++;
+      return -ETNA_ENOMEM;
+    }
   uint32_t *pa = plat_alloc (n * sizeof *pa);
   if (!pa)
     return -ETNA_ENOMEM;
@@ -474,16 +495,13 @@ etna_bo_import (struct etna_dev *gpu, uintptr_t cpu, uint32_t bytes, uint32_t fl
 	plat_free (pa);
 	return -ETNA_EFAULT;
       }
-  if (!find_pages (gpu, n, &first, 1) && !find_pages (gpu, n, &first, 0))
-    {
-      plat_free (pa);
-      return -ETNA_ENOMEM;
-    }
-  unpool_range (gpu, first, n);
   int cached = !(flags & ETNA_IMPORT_UNCACHED) && plat_cache_ok ();
   if (cached)				/* the CPU's writes to memory, for the GPU */
     plat_cache_clean_inval (gpu, (const void *) cpu, bytes);
-  mark (gpu, first, n, 1);
+  set_bits (gpu->import_map, first - gpu->area_pages, n, 1);
+  gpu->import_pages += n;
+  if (gpu->import_pages > gpu->stats.import_pages_most)
+    gpu->stats.import_pages_most = gpu->import_pages;
   struct etna_bo *b = &gpu->bos[bo];
   memset (b, 0, sizeof *b);
   b->used = 1;
@@ -517,25 +535,33 @@ etna_bo_import (struct etna_dev *gpu, uintptr_t cpu, uint32_t bytes, uint32_t fl
    overwrote render control lists, 21 Nov 2026). RISC OS says before
    (Service_PagesUnsafe) and after (Service_PagesSafe), as for any DMA. */
 
+/* (0.40) its pages among pa[] marked as moving (bit 0), for
+   etna_pages_lost */
 static int
-bo_uses (const struct etna_bo *b, const uint32_t *pa, uint32_t n)
+bo_uses (struct etna_bo *b, const uint32_t *pa, uint32_t n)
 {
+  int hit = 0;
   for (uint32_t i = 0; i < b->npages; i++)
     for (uint32_t j = 0; j < n; j++)
-      if (b->pa[i] == pa[j])
-	return 1;
-  return 0;
+      if (b->pa[i] && (b->pa[i] & ~1u) == pa[j])
+	{
+	  b->pa[i] |= 1;
+	  hit = 1;
+	}
+  return hit;
 }
 
 int
 etna_pages_unsafe (struct etna_dev *gpu, const uint32_t *pa, uint32_t n)
 {
   int hit = 0;
-  for (int bo = 1; bo < ETNA_MAX_BOS && !hit; bo++)
+  for (int bo = 1; bo < ETNA_MAX_BOS; bo++)
     if (gpu->bos[bo].used && gpu->bos[bo].imported && gpu->bos[bo].pa)
-      hit = bo_uses (&gpu->bos[bo], pa, n);
+      hit |= bo_uses (&gpu->bos[bo], pa, n);
   if (!hit)
     return 0;
+  if (gpu->hold)
+    return 1;				/* (0.40: more of the same move; nothing has started since) */
   gpu->hold = 1;
   gpu->stats.page_moves++;
   /* the jobs on the GPU now finish; the interrupt is looked for here,
@@ -569,7 +595,7 @@ etna_pages_moved (struct etna_dev *gpu, const uint32_t *old, const uint32_t *new
       int changed = 0;
       for (uint32_t i = 0; i < b->npages; i++)
 	for (uint32_t j = 0; j < n; j++)
-	  if (b->pa[i] == old[j] && old[j] != new_[j])
+	  if (b->pa[i] && (b->pa[i] & ~1u) == old[j] && old[j] != new_[j])
 	    {
 	      b->pa[i] = new_[j];
 	      etnaviv_iommuv1_map (gpu, GPU_MEM_START + (b->first + i) * ETNA_PAGE, new_[j]);
@@ -585,11 +611,52 @@ etna_pages_moved (struct etna_dev *gpu, const uint32_t *old, const uint32_t *new
     }
 }
 
+/* (0.40) The marks off. Lost: those pages may be anyone's now, so the
+   GPU's MMU has the bad page in their place, for good */
+static void
+unmark_moving (struct etna_dev *gpu, int lost)
+{
+  for (int bo = 1; bo < ETNA_MAX_BOS; bo++)
+    {
+      struct etna_bo *b = &gpu->bos[bo];
+      if (!b->used || !b->imported || !b->pa)
+	continue;
+      for (uint32_t i = 0; i < b->npages; i++)
+	if (b->pa[i] & 1)
+	  {
+	    b->pa[i] = lost ? 0 : b->pa[i] & ~1u;
+	    if (lost)
+	      etnaviv_iommuv1_unmap (gpu, GPU_MEM_START + (b->first + i) * ETNA_PAGE);
+	  }
+    }
+  if (lost)
+    {
+      plat_barrier ();
+      gpu->mmu_flush_seq++;
+    }
+}
+
+/* (0.40) RISC OS said pages were moving and never said they were safe
+   (its copy aborted: Multicore saw it on the ARMX6, 28 Dec 2026), and
+   the call that moved them has gone. Until now every job then waited
+   for the next page move of any program to end */
+void
+etna_pages_lost (struct etna_dev *gpu)
+{
+  if (!gpu->hold)
+    return;
+  gpu->stats.moves_lost++;
+  unmark_moving (gpu, 1);
+  plat_log (gpu, "RISC OS never finished moving pages; the GPU goes on", 0);
+  etna_pages_safe (gpu);
+}
+
 void
 etna_pages_safe (struct etna_dev *gpu)
 {
   if (!gpu->hold)
     return;
+  unmark_moving (gpu, 0);
   gpu->hold = 0;
   unsigned s = plat_irq_off ();
   etna_pump (gpu);
@@ -625,7 +692,8 @@ etna_bo_put (struct etna_dev *gpu, int bo)
       b->pa = 0;
       plat_irq_restore (s);
       plat_free (pa);
-      mark (gpu, b->first, b->npages, 0);
+      set_bits (gpu->import_map, b->first - gpu->area_pages, b->npages, 0);
+      gpu->import_pages -= b->npages;
       b->used = 0;
       return;
     }
@@ -646,7 +714,13 @@ etna_bo_init (struct etna_dev *gpu)
   gpu->page_backed = plat_alloc ((gpu->area_pages + 31) / 32 * 4);	/* (0.15) */
   gpu->page_backed_cached = plat_alloc ((gpu->area_pages + 31) / 32 * 4);
   gpu->scratch = plat_alloc (ETNA_MAX_STREAM);
-  return gpu->page_map && gpu->page_backed && gpu->page_backed_cached && gpu->scratch
+  /* (0.40) the imports' addresses: after the area's, below the screen's */
+  uint32_t room = (ETNA_SCREEN_IOVA - GPU_MEM_START) / ETNA_PAGE;
+  room = gpu->area_pages < room ? room - gpu->area_pages : 0;
+  gpu->import_space = (room < ETNA_IMPORT_SPACE / ETNA_PAGE ? room : ETNA_IMPORT_SPACE / ETNA_PAGE) & ~31u;
+  gpu->import_pages = 0;
+  gpu->import_map = plat_alloc (gpu->import_space / 32 * 4 + 4);
+  return gpu->import_map && gpu->page_map && gpu->page_backed && gpu->page_backed_cached && gpu->scratch
     ? 0 : -ETNA_ENOMEM;
 }
 
@@ -669,6 +743,8 @@ etna_bo_fini (struct etna_dev *gpu)
     etna_pool_trim (gpu, 0);
   gpu->pool_max = max, gpu->pool_reserve = ahead;
   plat_free (gpu->page_map);
+  plat_free (gpu->import_map);
+  gpu->import_map = 0;
   plat_free (gpu->page_backed);
   plat_free (gpu->page_backed_cached);
   plat_free (gpu->scratch);
@@ -705,6 +781,32 @@ etna_open (struct etna_dev *gpu, uint32_t owner)
 
 /* The file's handles go; BOs that jobs still use last until those jobs
    are reaped. */
+/* (0.15) an imported BO's memory goes back to the program when its
+   handle closes: the GPU's last use of it has to have ended first
+   (V3DRender 0.60: up to 2 s; then it's let go all the same). (0.40)
+   Both cores' last uses: last_seq is only the newest, and the 3D core
+   can end its work before older work of the 2D core's has */
+void
+etna_import_idle (struct etna_dev *gpu, int bo)
+{
+  struct etna_bo *b = &gpu->bos[bo];
+  if (!b->imported)
+    return;
+  uint32_t t = plat_time_cs () + 200, waited = 0, seq;
+  struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
+  if (b->last_seq && !etna_fence_done (gpu, b->last_seq))
+    {
+      waited = 1;
+      etna_wait_fence (gpu, b->last_seq, &ts);
+    }
+  if ((seq = etna_2d_bo_pending (gpu, bo)))
+    {
+      waited = 1;
+      etna_wait_fence (gpu, seq, &ts);
+    }
+  gpu->stats.import_waits += waited;
+}
+
 void
 etna_close (struct etna_dev *gpu, int f)
 {
@@ -722,16 +824,8 @@ etna_close (struct etna_dev *gpu, int f)
   for (int h = 0; h < ETNA_MAX_HANDLES; h++)
     if (file->handles[h])
       {
-	struct etna_bo *b = &gpu->bos[file->handles[h]];
-	if (b->imported && b->last_seq && !etna_fence_done (gpu, b->last_seq))
-	  {
-	    /* (0.15) the program's memory: the GPU's last use ends first
-	       (up to 2 s) */
-	    gpu->stats.import_waits++;
-	    uint32_t t = plat_time_cs () + 200;
-	    struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
-	    etna_wait_fence (gpu, b->last_seq, &ts);
-	  }
+	/* (0.15) the program's memory: the GPU's last use ends first */
+	etna_import_idle (gpu, file->handles[h]);
 	etna_bo_put (gpu, file->handles[h]);
       }
   plat_free (file->handles);

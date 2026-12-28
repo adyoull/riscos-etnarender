@@ -182,7 +182,7 @@ class Machine:
         """Call addr in SVC mode with r0-r12 from regs (dict); return
         (registers r0-r12, V flag, C flag)."""
         regs = dict(regs or {})
-        sp = STACK_BASE + STACK_SIZE
+        sp = STACK_BASE + STACK_SIZE - getattr(self, "svc_depth", 0)   # (0.40) what called it has pushed
         for i, reg in enumerate(REGS):
             self.uc.reg_write(reg, regs.get(i, 0x77770000 + i))
         self.uc.reg_write(UC_ARM_REG_SP, sp)

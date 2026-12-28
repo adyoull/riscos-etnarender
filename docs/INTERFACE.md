@@ -439,6 +439,9 @@ VSync event has come in the last 5 cs (a display driver that raises
 none), the work starts at once. Stats 130 VSYNC presents, 131 their
 screen work started at the event, 132 started at once (no events), 133
 (0.34) presents whose pieces each went straight onto the screen.
+(0.40) 134 buffers and imports refused for want of GPU addresses, 135 of
+RISC OS's memory, 136 of handles; 137 page moves given up; 138 the most
+pages imported at once.
 (0.34) If work it needs is lost, so is it: -EIO from the wait. Before a
 mode change, screen work not begun is dropped and its fence passes.
 A driver before 0.33 gives -EOPNOTSUPP (95): present again without
@@ -468,7 +471,8 @@ costs about 0.86 us a KB on the ARMX6 (7 ms for 1920 x 1080 x 4); the
 "clean planned with" line shows it. (0.39) Where MWC's interface level is
 17 or more (MWC 1.20), its own clean of every core's L1 (`MWC_CacheOp` 4)
 is used instead: about 0.07 ms whatever the size. If it gives an error,
-by address; after three errors, by address until a module starts. Cleans
+by address; after three errors together, by address for 10 s, then tried
+again (0.40; until a module started, in 0.39). Cleans
 of a range always reached every core. Write-combined buffers need none of this.
 
 ## Time
@@ -596,6 +600,9 @@ RISC3D 0.14's shape, V3DRender's keys:
   (both page-aligned), r4 flags (1 the CPU doesn't cache it, 2 the CPU
   never writes it, 4 the CPU never reads it) -> r0 = 0 or -errno, r1
   the handle, r2 its GPU address.
+- (0.40) The GPU addresses are from 1 GB kept for imports, after the
+  buffers' own: importing takes none of the buffer memory (`EtnaRender$Size`,
+  256 MB unless set before the module loads).
 - The memory gets GPU addresses and the GPU's MMU points them at its
   physical pages, found at the import in the caller's context. It is
   never copied or zeroed. Cached (unless flag 1): cleaned at the import;
@@ -605,7 +612,8 @@ RISC3D 0.14's shape, V3DRender's keys:
 - RISC OS may move a page (Service_PagesUnsafe(64), PagesSafe(64)): with
   an import's page in the list, no job starts and the running ones are
   waited for (about a second at most); then the MMU's entries follow
-  the pages and jobs go on.
+  the pages and jobs go on. (0.40) If RISC OS never says they're safe,
+  jobs go on after 3 s, with the bad page in place of those pages.
 - GEM_CLOSE (and the file's close) waits up to 2 s for the GPU's last
   use of an import before the memory is the program's alone again.
 

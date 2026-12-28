@@ -1,5 +1,26 @@
 # Changes
 
+## 0.40 (28 December 2026) - programs' own pictures take no buffer room; page moves that never end
+
+- **The 256 MB for buffers is for buffers alone** (Strada, 25 Dec: pages
+  black with a few tabs open). Memory a program lends the GPU (GEM_USERPTR,
+  RISC3D_Import) took its GPU addresses from the same 256 MB, though it
+  needs none of RISC OS's. It now has 1 GB of the GPU's addresses to
+  itself. `*EtnaRender` shows what is lent, and counts refusals by reason:
+  GPU addresses, RISC OS's memory, handles.
+- **A page move that RISC OS never finishes no longer holds the GPU**
+  (Multicore, 28 Dec: the kernel aborted between Service_PagesUnsafe and
+  Service_PagesSafe). Jobs waited until some later page move ended. After
+  3 s, and once the call that moved the pages has gone, the driver goes on
+  without those pages: the GPU sees its bad page in their place.
+- **Closing a lent picture waits for both GPU cores' work on it.** Only the
+  newest was waited for.
+- **MWC's clean of every core is tried again** 10 s after three failures
+  together; it was given up until a module started. Failures that aren't
+  together no longer add up.
+- Stats 134 to 138: refusals (addresses, memory, handles), page moves given
+  up, the most pages lent at once.
+
 ## 0.39 (24 December 2026) - MWC cleans every core's cache, much faster
 
 - **With MWC 1.20 (its test 1, not released yet), 0.38's extra 7 ms for a

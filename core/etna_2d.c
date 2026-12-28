@@ -586,6 +586,23 @@ etna_2d_fence_state (struct etna_dev *gpu, uint32_t seq)
   return -1;
 }
 
+/* (0.40) */
+uint32_t
+etna_2d_bo_pending (struct etna_dev *gpu, int bo)
+{
+  struct etna2d *g = &gpu->g2d;
+  for (uint32_t n = g->count; n-- > 0;)
+    {
+      const struct g2d_job *j = job_at (g, n);
+      if (j->state == 3)
+	continue;
+      for (int k = 0; k < 4; k++)
+	if (j->bo[k] == bo)
+	  return j->seq;
+    }
+  return 0;
+}
+
 uint32_t
 etna_2d_oldest_pending (struct etna_dev *gpu)
 {

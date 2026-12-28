@@ -759,25 +759,34 @@ uint32_t imx6_l1_passes;		/* (for *EtnaRender) */
    interface level 17 (MWC_CacheOp 4): some 70 us whatever the size, where
    a 1920 x 1080 frame by address takes 7 ms. By name, as MWC asks: its
    chunk isn't fixed. It gives an error if a worker doesn't answer in
-   5 ms: by address then, and for good after three (until a module
-   starts), so a stopped worker doesn't cost every clean 5 ms */
+   5 ms: by address then. After three together, by address for 10 s and
+   then one more try (0.40; until 0.39, for good: a worker is late now
+   and then over a long session), so a stopped worker doesn't cost every
+   clean 5 ms */
 #define OS_SWINumberFromString 0x39
 static unsigned mwc_cacheop;		/* 0: not offered */
-static uint32_t mwc_l1_ns, mwc_l1_failed;
+static uint32_t mwc_l1_ns, mwc_l1_failed, mwc_l1_again;	/* failures together; not before this time (cs) */
 uint32_t imx6_l1_alls;
+
+static int
+l1_all_offered (void)
+{
+  return mwc_cacheop && (mwc_l1_failed < 3 || (int32_t) (plat_time_cs () - mwc_l1_again) >= 0);
+}
 
 static int
 l1_clean_all_cores (void)
 {
-  if (!mwc_cacheop)
+  if (!l1_all_offered ())
     return 0;
   regs r = {{ 4, 0, 0 }};
   if (swix_regs (mwc_cacheop, &r))
     {
       if (++mwc_l1_failed >= 3)
-	mwc_cacheop = 0;
+	mwc_l1_again = plat_time_cs () + 1000;
       return 0;
     }
+  mwc_l1_failed = 0;
   imx6_l1_alls++;
   return 1;
 }
@@ -801,7 +810,7 @@ mwc_look (void)
   mwc_cacheop = c.r[0] & ~0x20000u;
   /* what it takes here: the least of three */
   uint32_t least = ~0u, alls = imx6_l1_alls;
-  for (int t = 0; t < 3 && mwc_cacheop; t++)
+  for (int t = 0; t < 3; t++)
     {
       uint32_t t0 = plat_ticks ();
       if (l1_clean_all_cores ())
@@ -827,7 +836,7 @@ imx6_other_cores (void)
 uint32_t
 imx6_l1_all_ns (void)
 {
-  return imx6_other_cores () && mwc_cacheop ? mwc_l1_ns : 0;
+  return imx6_other_cores () && l1_all_offered () ? mwc_l1_ns : 0;
 }
 
 /* the lines of p .. p + bytes out of every core's L1, into the L2 */

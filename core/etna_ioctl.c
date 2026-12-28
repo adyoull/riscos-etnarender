@@ -38,7 +38,10 @@ gem_new (struct etna_dev *gpu, int f, struct drm_etnaviv_gem_new *args)
     if (!file->handles[h])
       break;
   if (h == ETNA_MAX_HANDLES)
-    return -ETNA_ENOMEM;
+    {
+      gpu->stats.refused_slots++;
+      return -ETNA_ENOMEM;
+    }
   int bo, ret = etna_bo_create (gpu, (uint32_t) args->size, args->flags, &bo);
   if (ret)
     return ret;
@@ -195,21 +198,6 @@ fences (struct etna_dev *gpu, int f, struct drm_riscos_fences *a)
   return 0;
 }
 
-/* (0.15) an imported BO's memory goes back to the program when its
-   handle closes: the GPU's last use of it has to have ended first
-   (V3DRender 0.60: up to 2 s; then it's let go all the same) */
-static void
-import_idle (struct etna_dev *gpu, int bo)
-{
-  struct etna_bo *b = &gpu->bos[bo];
-  if (!b->imported || !b->last_seq || etna_fence_done (gpu, b->last_seq))
-    return;
-  gpu->stats.import_waits++;
-  uint32_t t = plat_time_cs () + 200;
-  struct drm_etnaviv_timespec ts = { t / 100, (int64_t) (t % 100) * 10000000 };
-  etna_wait_fence (gpu, b->last_seq, &ts);
-}
-
 /* (0.15) a BO made for the file a handle: 0 or -errno */
 static int
 give_handle (struct etna_dev *gpu, int f, int bo, uint32_t *handle)
@@ -220,7 +208,10 @@ give_handle (struct etna_dev *gpu, int f, int bo, uint32_t *handle)
     if (!file->handles[h])
       break;
   if (h == ETNA_MAX_HANDLES)
-    return -ETNA_ENOMEM;
+    {
+      gpu->stats.refused_slots++;
+      return -ETNA_ENOMEM;
+    }
   gpu->bos[bo].file = (int16_t) f;
   file->handles[h] = (uint16_t) bo;
   gpu->bos[bo].handle = (uint32_t) h + 1;
@@ -281,7 +272,7 @@ gem_close (struct etna_dev *gpu, int f, struct drm_gem_close *args)
   int bo = etna_lookup_bo (gpu, f, args->handle);
   if (!bo)
     return -ETNA_EINVAL;
-  import_idle (gpu, bo);			/* (0.15) */
+  etna_import_idle (gpu, bo);			/* (0.15) */
   gpu->files[f].handles[args->handle - 1] = 0;
   if (!gpu->bos[bo].imported)
     gpu->files[f].pages -= gpu->bos[bo].npages;

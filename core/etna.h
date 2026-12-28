@@ -167,8 +167,10 @@ struct etna_bo
   uint32_t handle;			/* (0.15) its handle in its file (0: none, a driver's own) */
   uint32_t mark;			/* (0.34) the last submit that listed it (gpu->submit_mark) */
   /* (0.15) a program's own memory (GEM_USERPTR, RISC3D_Import): the
-     area's pages first.. give it GPU addresses only (never claimed or
-     mapped for the CPU); the GPU's MMU points them at pa[] */
+     GPU's MMU points its addresses at pa[] (bit 0 set while RISC OS
+     moves that page; 0: lost). (0.40) The addresses, pages first.., are
+     from the imports' own space after the area's, which takes none of
+     RISC OS's */
   uint8_t imported;
   uint8_t no_cpu_writes, no_cpu_reads;	/* promises: skip that cache work */
   uintptr_t cpu;			/* the program's address */
@@ -319,6 +321,11 @@ struct etna_stats
   uint32_t g2d_vsync_started;		/* (131) their screen work started at the blank */
   uint32_t g2d_vsync_none;		/* (132) ... started at once: no VSync events coming */
   uint32_t g2d_presents_direct;		/* (0.34, word 133) presents in pieces, each straight onto the screen */
+  uint32_t refused_addresses;		/* (0.40, word 134) buffers and imports refused: no GPU addresses together */
+  uint32_t refused_memory;		/* (135) ... RISC OS had no memory for them */
+  uint32_t refused_slots;		/* (136) ... too many of them */
+  uint32_t moves_lost;			/* (137) page moves RISC OS never ended: given up */
+  uint32_t import_pages_most;		/* (138) the most pages imported at once */
 };
 
 /* (0.13) A present's ragged edges, copied by the CPU once its job has
@@ -327,6 +334,7 @@ struct etna_stats
    put the blocks round each edge into the slot's BO (linear, the
    screen's format), so the program may draw into its frame again at
    once; each piece is then a plain copy from there to the screen. */
+#define ETNA_IMPORT_SPACE 0x40000000u	/* (0.40) GPU addresses for imports: 1 GB, after the area's */
 #define ETNA_SLEEP_SLOTS 32		/* (0.15) poll words a file */
 #define ETNA_AHEAD_CHUNK 256u		/* (0.15) pages claimed ahead at a time: 1 MB */
 #define ETNA_AHEAD_IDLE_CS 5		/* ... once no program has called for this long */
@@ -453,6 +461,9 @@ struct etna_dev
   /* buffers */
   struct etna_bo bos[ETNA_MAX_BOS];	/* [0] unused */
   uint32_t *page_map;			/* a bit per page: in use */
+  uint32_t *import_map;			/* (0.40) the same for the imports' addresses, after the area's */
+  uint32_t import_space;		/* pages of them */
+  uint32_t import_pages;		/* in use */
   uint32_t pages_used;
   struct etna_file files[ETNA_MAX_FILES];
   struct etna_stats stats;
@@ -653,6 +664,8 @@ int etna_import_r3d (struct etna_dev *gpu, int f, uintptr_t cpu, uint32_t bytes,
 int etna_pages_unsafe (struct etna_dev *gpu, const uint32_t *pa, uint32_t n);
 void etna_pages_moved (struct etna_dev *gpu, const uint32_t *old, const uint32_t *new_, uint32_t n);
 void etna_pages_safe (struct etna_dev *gpu);
+void etna_pages_lost (struct etna_dev *gpu);	/* (0.40) Safe isn't coming */
+void etna_import_idle (struct etna_dev *gpu, int bo);
 uint32_t etna_bo_iova (struct etna_dev *gpu, int bo);
 void *etna_bo_cpu (struct etna_dev *gpu, int bo);
 int etna_open (struct etna_dev *gpu, uint32_t owner);	/* file (from 0) or -errno */
@@ -743,6 +756,7 @@ void etna_2d_irq (struct etna_dev *gpu);
 void etna_2d_service (struct etna_dev *gpu);
 void etna_2d_kick (struct etna_dev *gpu);	/* interrupts off */
 int etna_2d_fence_state (struct etna_dev *gpu, uint32_t seq);
+uint32_t etna_2d_bo_pending (struct etna_dev *gpu, int bo);	/* (0.40) its newest 2D work not ended; 0: none */
 uint32_t etna_2d_oldest_pending (struct etna_dev *gpu);	/* 0: none */
 /* (0.27) RISC3D's YUV present (reason 9, a YU12 or NV12 source): the
    GC320 converts and scales onto the screen, async; *fence its number */

@@ -2325,11 +2325,63 @@ test_import (void)
   cp.handle = h;
   ops = sim.cache_ops;
   CHECK (etna_ioctl (gpu, f, IOC (W, DRM_ETNAVIV_GEM_CPU_PREP, cp), &cp) == 0 && sim.cache_ops == ops);
+  CHECK (gpu->stats.imports == 5);	/* (0.27: two more above) */
+
+  /* (0.40) RISC OS never says the pages are safe: the jobs go on without
+     them, a late Safe changes nothing, and the next move is as ever */
+  CHECK (etna_import_r3d (gpu, f, (uintptr_t) mem, 4 * ETNA_PAGE, 0, &h, &iova) == 0);
+  bo = etna_lookup_bo (gpu, f, h);
+  uint32_t first = gpu->bos[bo].first, was[4], going, gone_to = 0x3f000000;
+  memcpy (was, gpu->bos[bo].pa, sizeof was);
+  going = was[2];
+  CHECK (sim.pt[first + 2] == going);
+  CHECK (etna_pages_unsafe (gpu, &going, 1) == 1 && gpu->hold);
+  fence = rs_clear (f, h, 0, 16, 4, 1);
+  plat_irq_restore (plat_irq_off ());
+  CHECK (!etna_fence_done (gpu, (uint32_t) fence));
+  etna_pages_lost (gpu);
+  CHECK (!gpu->hold && gpu->stats.moves_lost == 1 && wait_fence (f, (uint32_t) fence, 10) == 0);
+  CHECK (sim.pt[first + 2] == SIM_BAD_PA && sim.pt[first + 1] == was[1]
+	 && sim.pt[first + 3] == was[3]);
+  etna_pages_moved (gpu, &going, &gone_to, 1);
+  etna_pages_safe (gpu);
+  CHECK (sim.pt[first + 2] == SIM_BAD_PA);
+  etna_pages_lost (gpu);			/* nothing outstanding */
+  CHECK (gpu->stats.moves_lost == 1);
+  going = was[1];
+  CHECK (etna_pages_unsafe (gpu, &going, 1) == 1);
+  etna_pages_moved (gpu, &going, &going, 1);	/* it stayed where it was */
+  etna_pages_safe (gpu);
+  CHECK (sim.pt[first + 1] == going && gpu->bos[bo].pa[1] == going);
+
+  /* (0.40) imports take none of the area's addresses: more of them than
+     the area is big, and a buffer of nearly all of it still fits */
+  uint32_t many[24], used0 = gpu->import_pages;
+  for (int i = 0; i < 24; i++)
+    {
+      CHECK (etna_import_r3d (gpu, f, (uintptr_t) sim.user_mem, SIM_USER_BYTES, ETNA_IMPORT_UNCACHED, &many[i], &iova) == 0);
+      CHECK (iova >= GPU_MEM_START + gpu->area_pages * ETNA_PAGE && iova + SIM_USER_BYTES <= ETNA_SCREEN_IOVA);
+    }
+  CHECK (gpu->import_pages - used0 == 24 * SIM_USER_BYTES / ETNA_PAGE && gpu->import_pages > gpu->area_pages);
+  struct drm_etnaviv_gem_new big = { (uint64_t) (gpu->area_pages - 64) * ETNA_PAGE, ETNA_BO_WC, 0 };
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_NEW, big), &big) == 0 && gpu->stats.refused_addresses == 0);
+  struct drm_etnaviv_gem_new more = { 128 * ETNA_PAGE, ETNA_BO_WC, 0 };
+  CHECK (etna_ioctl (gpu, f, IOC (RW, DRM_ETNAVIV_GEM_NEW, more), &more) == -ETNA_ENOMEM && gpu->stats.refused_addresses == 1);
+  CHECK (close_bo (f, big.handle) == 0);
+  /* the GPU draws through the last one's addresses */
+  fence = rs_clear (f, many[23], 0, 64, 16, 0x24682468);
+  CHECK (fence > 0 && wait_fence (f, (uint32_t) fence, 10) == 0 && *(uint32_t *) sim.user_mem == 0x24682468);
+  /* freed, the same addresses are used again */
+  uint32_t third = gpu->bos[etna_lookup_bo (gpu, f, many[3])].first;
+  CHECK (close_bo (f, many[3]) == 0);
+  CHECK (etna_import_r3d (gpu, f, (uintptr_t) sim.user_mem, SIM_USER_BYTES, ETNA_IMPORT_UNCACHED, &h, &iova) == 0
+	 && gpu->bos[etna_lookup_bo (gpu, f, h)].first == third);
   etna_close (gpu, f);
+  CHECK (gpu->import_pages == 0);
   etna_fini (gpu);
   free (sim.user_mem);
   sim.user_mem = 0;
-  CHECK (gpu->stats.imports == 5 && sim.errors == 0);	/* (0.27: two more above) */
+  CHECK (sim.errors == 0);
 }
 
 /* (0.23) DRM_RISCOS_PRESENT_CLEAN_SRC (Strada's ask, 20 Dec 2026): a
@@ -2623,7 +2675,16 @@ test_2d_review (void)
   sim.g2d.on_wait_only = 0;		/* (it ends while that waits) */
   CHECK (etna_pages_unsafe (gpu, &pa, 1) == 1 && gpu->g2d.running < 0 && etna_fence_done (gpu, a));
   etna_pages_safe (gpu);
-  close_bo (gf, up.handle);
+  /* (0.40) 2D work on it still under way, and newer 3D work on it that
+     has ended: closing it waits for the 2D core too */
+  sim.g2d.on_wait_only = 1;
+  CHECK (present_whole (0, 0, 0, &a) == 0 && gpu->g2d.running >= 0 && !etna_fence_done (gpu, a));
+  int ibo = etna_lookup_bo (gpu, gf, up.handle);
+  CHECK (etna_2d_bo_pending (gpu, ibo) == a);
+  gpu->bos[ibo].last_seq = 0;		/* (as if the 3D core's, done) */
+  uint32_t waits0 = gpu->stats.import_waits;
+  CHECK (close_bo (gf, up.handle) == 0 && etna_fence_done (gpu, a) && gpu->stats.import_waits == waits0 + 1);
+  sim.g2d.on_wait_only = 0;
   free (sim.user_mem);
   sim.user_mem = 0;
 

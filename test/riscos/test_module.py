@@ -1370,7 +1370,7 @@ def main():
     check(m.swi_names == ["RISC3D_Register"], "RISC3D's SWI found by name")
 
     out, e = mod.swi(0)
-    check(e is None and out[0] == 39 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
+    check(e is None and out[0] == 40 and out[1] == 0x2000 and out[2] == 0x5108, "EtnaRender_Info")
     check(out[3] == 132000000, "core clock from CBCMR: 528 MHz / 4 = %d" % out[3])
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0 and m.cstr(out[7]) == "etnaviv", "... sizes, name")
     stats = out[8]
@@ -1875,7 +1875,7 @@ def first_use():
           and "revision &5108" in steps and "8 RISC3D" in steps and "registered with RISC3D" in steps
           and steps[-1] == "ready", "... and goes on to ready:\n" + log())
     check(not any(s.startswith(("5 ", "6 ", "7 ")) for s in steps), "... without memory, set-up or interrupt")
-    check(all(l.split(" cs  EtnaRender 0.39: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
+    check(all(l.split(" cs  EtnaRender 0.40: ")[0].isdigit() for l in log().splitlines()), "each line timed and versioned")
     out, e = mod.swi(0)
     check(e is None and (out[1], out[2], out[3]) == (0x2000, 0x5108, 132000000), "Info knows the core and its clock")
     check(out[4] == 256 << 20 and out[5] == 0 and out[6] == 0, "... and the address space it will ask for")
@@ -2360,6 +2360,12 @@ def cached():
         m.output = ""
         mod.command("EtnaRender")
         check(("us by MWC" in m.output) == (level >= 17 and not refuses), "(0.39) *EtnaRender says which\n" + m.output)
+    # (0.40) it refused more than three times: by address for 10 s, then
+    # tried again, and used for good once it answers
+    m.mwc_refuses = False
+    check(big_clean() == ["all"], "(0.40) not asked again at once")
+    m.time += 1100
+    check(big_clean() == ["L1s", "all"] and big_clean() == ["L1s", "all"], "(0.40) asked again after 10 s, and used")
     m.modules, m.mwc_level, m.mwc_refuses = saved_modules, 0, False
     mwc_started()
     # (0.19) erratum 764369: every clean by range came right after the
@@ -2963,6 +2969,33 @@ def presents():
     mod.command("EtnaRender")
     check("Imports:               3 taken; RISC OS moved their pages 1 times (2 pages)" in m.output,  # (0.23: one more, released)
           "*EtnaRender: the imports\n" + "".join(l + "\n" for l in m.output.splitlines() if "Imports" in l))
+
+    # (0.40) RISC OS never says they're safe: after 3 s the ticker asks
+    # for a callback, which gives the move up once the call it was in has
+    # gone (the SVC stack shallower)
+    ent = pt["base"] + ((iova - 0x80000000) >> 12) * 4
+    m.uc.mem_write(blk, struct.pack("<3I", 0, USER, 0x3A000000))
+    m.svc_depth = 512
+    m.call(mod.base + mod.service, {0: 0, 1: 0x8E, 2: blk, 3: 1, 12: m.pw})
+    m.svc_depth = 0
+    m.run_callbacks()
+    m.ticker()
+    m.run_callbacks()
+    check(m.word(ent) == 0x3A000000, "(0.40) not given up at once")
+    m.time += 400
+    m.ticker()
+    check(len(m.callbacks) == 1, "(0.40) after 3 s a callback is asked for (%s)" % m.callbacks)
+    m.svc_depth = 1024
+    m.run_callbacks()
+    check(m.word(ent) == 0x3A000000, "(0.40) still inside the call that moves them: left alone")
+    m.svc_depth = 0
+    m.ticker()
+    m.run_callbacks()
+    check(m.word(ent) != 0x3A000000, "(0.40) the call gone: the GPU goes on without the page (&%X)" % m.word(ent))
+    m.output = ""
+    mod.command("EtnaRender")
+    check("page moves RISC OS never finished: 1 " in m.output, "(0.40) *EtnaRender says so\n" + m.output)
+    check("of RISC OS's memory" in m.output and "imported now" in m.output, "(0.40) refusals and imports shown")
 
     # the status
     m.output = ""

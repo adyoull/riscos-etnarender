@@ -64,7 +64,7 @@
 #include "risc3d/r3d_present.h"
 #include "imx6_sensors.h"
 
-#define VERSION 39		/* 0.23 */
+#define VERSION 40		/* 0.23 */
 #define SWI_BASE 0x5B040
 #define OS_Find			0x0D
 #define OS_Args			0x09
@@ -571,6 +571,21 @@ struct counters_block
   uint64_t values[32];
 };
 
+static int in64;			/* (0.15) inside a 64-bit page move */
+
+/* (0.40) When a page move began that holds the GPU's jobs, and the SVC
+   stack in its service call. Its end should follow in the same SWI; if
+   it hasn't in 3 s, a callback looks: with the stack shallower than it
+   was then, that SWI has gone (Multicore's test in MWC 1.26). */
+#define MOVE_OVERDUE_CS 300
+static uint32_t move_cs, move_sp;
+
+static int
+move_overdue (void)
+{
+  return dev->hold && plat_time_cs () - move_cs >= MOVE_OVERDUE_CS;
+}
+
 /* (0.15) The ticker, every 5 cs while the GPU is set up (SVC mode,
    interrupts off: ticker_entry): waits parked in OS_UpCall 6 whose
    deadlines have passed are woken; memory due to be claimed ahead asks
@@ -589,7 +604,7 @@ ticker_c (void)
     }
   etna_sleep_deadlines (dev);
   etna_2d_tick (dev);			/* (0.34) */
-  if (!callback_pending && !in_call && etna_pool_ahead_due (dev))
+  if (!callback_pending && (move_overdue () || (!in_call && etna_pool_ahead_due (dev))))
     {
       regs r = {{ (unsigned) callback_entry, (unsigned) private_word }};
       if (!swix_regs (OS_AddCallBack, &r))
@@ -638,6 +653,12 @@ void
 callback_c (void)
 {
   callback_pending = 0;
+  volatile uint32_t here = 0;
+  if (dev && inited && move_overdue () && (uint32_t) &here > move_sp)
+    {
+      in64 = 0;
+      etna_pages_lost (dev);
+    }
   if (dev && inited && !in_call)
     etna_pool_ahead (dev);
 }
@@ -1209,7 +1230,6 @@ mod_swi_body (unsigned number, regs *r)
    low/high). A 64-bit pair surrounds the 32-bit one, which then lists
    only some of the same pages. In pieces, through static buffers: no RMA
    claim while RISC OS is moving pages. */
-static int in64;
 #define PAGES_PIECE 64
 static uint32_t pages_a[PAGES_PIECE], pages_b[PAGES_PIECE];
 
@@ -1226,13 +1246,20 @@ pages_unsafe (const uint32_t *blk, uint32_t n, int words)
 {
   if (!n || !blk)
     return;
+  volatile uint32_t here = 0;
+  int held = dev->hold;
   for (uint32_t i0 = 0; i0 < n; i0 += PAGES_PIECE)
     {
       uint32_t k = n - i0 < PAGES_PIECE ? n - i0 : PAGES_PIECE;
       for (uint32_t i = 0; i < k; i++)
 	pages_a[i] = block_pa (blk + (i0 + i) * words, words);
-      if (etna_pages_unsafe (dev, pages_a, k))
-	return;				/* held: the rest needn't be looked at */
+      if (etna_pages_unsafe (dev, pages_a, k) && !held)
+	{
+	  /* (0.40: the rest looked at too, for etna_pages_lost) */
+	  held = 1;
+	  move_cs = plat_time_cs ();
+	  move_sp = (uint32_t) &here;
+	}
     }
 }
 
@@ -1798,7 +1825,7 @@ write_clean_cost (void)
 	  write0 (" times)");
 	}
       else
-	write0 ("by address (this MWC doesn't offer its own clean, or it failed)");
+	write0 ("by address (this MWC doesn't offer its own clean, or it failed just now)");
     }
   newline ();
 }
@@ -2431,6 +2458,21 @@ mod_command_body (int index, const char *tail, int argc)
     }
   newline ();
   line ("  in use (KB):         ", dev->pages_used * 4);
+  write0 ("  programs' own (KB):  ");	/* (0.40) */
+  write_dec (dev->import_pages * 4);
+  write0 (" imported now, the most ");
+  write_dec (s->import_pages_most * 4);
+  write0 (" of ");
+  write_dec (dev->import_space * 4);
+  newline ();
+  write0 ("  refused:             ");
+  write_dec (s->refused_addresses);
+  write0 (" for want of GPU addresses, ");
+  write_dec (s->refused_memory);
+  write0 (" of RISC OS's memory, ");
+  write_dec (s->refused_slots);
+  write0 (" of handles");
+  newline ();
   hex ("Linear window base:    ", dev->memory_base);
   newline ();
   hex ("Command memory at:     ", dev->cmd_pa);
@@ -2482,6 +2524,13 @@ mod_command_body (int index, const char *tail, int argc)
   write0 (" pages); ");
   write_dec (s->import_waits);
   write0 (" closed while the GPU still used them");
+  if (s->moves_lost)
+    {
+      newline ();
+      write0 ("  page moves RISC OS never finished: ");
+      write_dec (s->moves_lost);
+      write0 (" (the GPU went on without those pages)");
+    }
   newline ();
   write0 ("Waits:                 ");	/* (0.15) */
   write0 (no_upcalls ? "upcalls OFF (waits poll), " : "upcalls on, ");	/* (0.18) */
