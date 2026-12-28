@@ -8,11 +8,14 @@
    2. it reads that part, the GPU converts a picture over the whole
       frame, RISC3D_CPURead says the CPU is about to read, and it reads
       again: whether it sees the new pixels;
-   3. what a whole frame's present, and its call alone, cost.
+   3. what a whole frame's present, and its call alone, cost;
+   4. (kit 42) the frame lent to the GPU 60 times over, 475 MB of GPU
+      addresses, and each of the last and first drawn through: EtnaRender
+      0.39 and before had 256 MB for these and its buffers together.
    Runs with older EtnaRenders too, to compare. Writes over part of the
    screen, then asks the Wimp to redraw. Needs *EtnaRender 2d on for 2.
 
-   CoresTest [-o file]
+   CoresTest [-i] [-o file]	(-i: only 3 and 4, no thread)
 
    After V3DRender's CacheTest.
    SPDX-License-Identifier: GPL-2.0-only
@@ -237,6 +240,39 @@ read_there (void)
   result (!bad && !same, "converted by the GPU, read on another core: the new pixels");
 }
 
+static void
+lent_many (uint32_t bytes)
+{
+  static unsigned h[60];
+  unsigned n = 0, mine = handle;
+  int e = 0;
+  while (n < 60 && !(e = r3d ("RISC3D_Import", ctx, (unsigned) (uintptr_t) frame, bytes, 0, &h[n])))
+    n++;
+  fprintf (out, "  the frame lent %u times of 60 (%u MB of GPU addresses)", n, n * (bytes >> 12) / 256);
+  fprintf (out, e ? ", then %d\n" : "\n", e);
+  unsigned wrong = 0;
+  for (unsigned k = 0; k < 2 && n; k++)
+    {
+      handle = h[k ? 0 : n - 1];
+      memset (frame, 0, bytes);
+      int g = convert (k ? 200 : 90);
+      if (!g)
+	g = r3d ("RISC3D_CPURead", ctx, (unsigned) (uintptr_t) frame, bytes, 0, 0);
+      uint32_t c = frame[0] & 0xFFFFFFu;
+      for (uint32_t i = 0; i < FW * FH; i++)
+	wrong += (frame[i] & 0xFFFFFFu) != c;
+      if (g || !c)
+	{
+	  fprintf (out, "  drawing through it gave %d, colour &%X%s\n", g, (unsigned) c, g == -19 ? " (*EtnaRender 2d on?)" : "");
+	  wrong++;
+	}
+    }
+  handle = mine;
+  while (n)
+    r3d ("RISC3D_Release", ctx, h[--n], 0, 0, 0);
+  result (!e && !wrong, "lent 60 times, and drawn through the last and the first");
+}
+
 static void *
 pages (uint32_t bytes)
 {
@@ -248,8 +284,11 @@ int
 main (int argc, char **argv)
 {
   out = stdout;
+  int no_thread = 0;
   for (int i = 1; i < argc; i++)
-    if (!strcmp (argv[i], "-o") && i + 1 < argc)
+    if (!strcmp (argv[i], "-i"))
+      no_thread = 1;
+    else if (!strcmp (argv[i], "-o") && i + 1 < argc)
       out = fopen (argv[++i], "a");
   if (!out)
     return 1;
@@ -261,7 +300,7 @@ main (int argc, char **argv)
     }
   (void) file;
   ctx = (unsigned) e;
-  fprintf (out, "Big cached buffers and other cores (CoresTest, kit 40)\n");
+  fprintf (out, "Big cached buffers and other cores (CoresTest, kit 42)\n");
   uint32_t bytes = (PITCH * FH + 4095) & ~4095u;
   frame = pages (bytes);
   yuv = pages (8192);
@@ -276,7 +315,10 @@ main (int argc, char **argv)
   unsigned v[6];
   if (_swix (OS_ReadVduVariables, _INR (0, 1), vars, v))
     return 1;
-  if (v[2] == 5 && v[3] + 1 >= DX + WW && v[4] + 1 >= DY + WH)
+  memset (yuv, 0x80, 64 * 64 * 3 / 2);
+  if (no_thread)
+    fprintf (out, "  no thread asked for: the other core's tests left out\n");
+  else if (v[2] == 5 && v[3] + 1 >= DX + WW && v[4] + 1 >= DY + WH)
     {
       pthread_t t;
       pthread_mwc_default_np (1);
@@ -305,6 +347,7 @@ main (int argc, char **argv)
   fprintf (out, "  a whole 1920 x 1080 frame presented: the call %u us, to the end of the wait %u us\n",
 	   (unsigned) (call / 20), (unsigned) (all / 20));
   result (!bad, "whole frames presented");
+  lent_many (bytes);
   r3d ("RISC3D_Release", ctx, handle, 0, 0, 0);
   r3d ("RISC3D_Release", ctx, yuv_handle, 0, 0, 0);
   r3d ("RISC3D_Close", ctx, 0, 0, 0, 0);
